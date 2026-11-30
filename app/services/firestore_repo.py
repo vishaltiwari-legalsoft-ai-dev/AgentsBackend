@@ -2200,14 +2200,50 @@ def claim_inbox_model_probe(*, now: datetime, until: datetime) -> bool:
     return _apply(transaction)
 
 
-def close_inbox_model_breaker(*, now: datetime, probe_result: str = "ok") -> None:
-    """The probe got an answer: the breaker closes for every user. ``since``
-    and ``reason`` are cleared so the panel shows nothing; ``closed_at`` and
-    ``status`` stay for the record."""
-    _inbox_model_breaker_ref().set({
-        "open": False, "open_until": None, "since": None, "reason": None,
-        "closed_at": now.isoformat(), "probe_result": probe_result, "updated_at": _now(),
-    }, merge=True)
+def inbox_model_probe_still_ours(
+    current: Optional[dict[str, Any]], *, probe_at: str, open_until: str,
+) -> bool:
+    """Is the breaker still exactly as this probe's claim left it — open, with
+    the claim's ``probe_at`` and ``open_until``? A refusal that re-armed it
+    meanwhile moved ``open_until``; a later claim moved ``probe_at``. Pure,
+    so the a12 fake store applies the same rule."""
+    doc = current or {}
+    return (
+        bool(doc.get("open"))
+        and str(doc.get("probe_at") or "") == probe_at
+        and str(doc.get("open_until") or "") == open_until
+    )
+
+
+def close_inbox_model_breaker(
+    *, now: datetime, probe_at: datetime, open_until: datetime, probe_result: str = "ok",
+) -> bool:
+    """The probe got an answer: close the breaker for every user — only if it
+    is still the state the probe claimed (:func:`claim_inbox_model_probe`
+    stamped ``probe_at`` and ``open_until``), read and written in ONE
+    transaction. ``False``, and nothing written, when a refusal re-armed it
+    while the probe ran: that refusal is newer than the probe's answer. On a
+    close, ``since`` and ``reason`` are cleared so the panel shows nothing;
+    ``closed_at`` (which starts the per-message window, ``pipeline``) and
+    ``status`` stay for the record. Same emulator caveat as the lease."""
+    ref = _inbox_model_breaker_ref()
+    transaction = _db().transaction()
+
+    @firestore.transactional
+    def _apply(txn) -> bool:
+        snap = ref.get(transaction=txn)
+        if not inbox_model_probe_still_ours(
+            snap.to_dict() if snap.exists else None,
+            probe_at=probe_at.isoformat(), open_until=open_until.isoformat(),
+        ):
+            return False
+        txn.update(ref, {
+            "open": False, "open_until": None, "since": None, "reason": None,
+            "closed_at": now.isoformat(), "probe_result": probe_result, "updated_at": _now(),
+        })
+        return True
+
+    return _apply(transaction)
 
 
 def inbox_message_doc_id(user_id: str, message_id: str) -> str:

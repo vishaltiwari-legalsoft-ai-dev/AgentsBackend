@@ -89,11 +89,18 @@ class FakeStore:
         self.model_breaker.update(open_until=until.isoformat(), probe_at=now.isoformat(), probe_result=None)
         return True
 
-    def close_inbox_model_breaker(self, *, now, probe_result="ok"):
+    def close_inbox_model_breaker(self, *, now, probe_at, open_until, probe_result="ok"):
+        """Closed only while it is still the probe's claim — the real rule."""
+        if not firestore_repo.inbox_model_probe_still_ours(
+            self.model_breaker, probe_at=probe_at.isoformat(), open_until=open_until.isoformat()
+        ):
+            self.events.append("breaker:close refused")
+            return False
         self.model_breaker = {**(self.model_breaker or {}), "open": False, "open_until": None,
                               "since": None, "reason": None, "closed_at": now.isoformat(),
                               "probe_result": probe_result}
         self.events.append("breaker:close")
+        return True
 
     def get_inbox_connection(self, user_id):
         return copy.deepcopy(self.connections.get(user_id))
@@ -3395,16 +3402,25 @@ def _provider_error(status: int, body: dict | None = None) -> openai.APIStatusEr
 
 
 class ScriptedLLM(FakeLLM):
-    """:class:`FakeLLM` whose every call raises ``error`` while it is set."""
+    """:class:`FakeLLM` whose every call raises ``error`` while it is set, and
+    whose calls for a subject in ``refuse`` raise that subject's error. Every
+    conversation it is handed is kept."""
 
     def __init__(self):
         super().__init__()
         self.error: Exception | None = None
+        self.refuse: dict[str, Exception] = {}
+        self.conversations: list[list] = []
 
     def invoke(self, conversation):
+        self.conversations.append(conversation)
         if self.error is not None:
             self.invocations += 1
             raise self.error
+        for subject, error in self.refuse.items():
+            if f"Subject: {subject}" in conversation[1].content:
+                self.invocations += 1
+                raise error
         return super().invoke(conversation)
 
 
@@ -3444,13 +3460,30 @@ def test_401_402_403_refuse_the_account_at_once_and_log_the_platform_alert_line(
     assert len(lines) == 1
     assert f"status={status}" in lines[0] and "status_class=4xx" in lines[0]
     assert "outcome=account_refused" in lines[0]
-    # The line the platform PAGE alert greps, across every agent: exact text.
-    alert = [r for r in caplog.records if r.getMessage().startswith("provider_error ")]
-    assert [r.getMessage() for r in alert] == [
-        f"provider_error provider=openrouter status={status} agent=a12"
-    ]
-    assert alert[0].levelno == _logging.ERROR
+    assert "provider_error" not in caplog.text, "the shared model's callback writes that, once"
     assert SHARED_KEY not in caplog.text and "Paralegal" not in caplog.text
+
+
+def test_a12s_refusals_write_the_platform_alert_line_once_through_the_shared_model(
+    monkeypatch, caplog
+):
+    """The PAGE alert keys off ``provider_error`` across every agent. a12's
+    model is built by ``get_llm``, whose callback writes it with agent=a12:
+    one line per refusal, none for a moderation 403 or a 5xx."""
+    monkeypatch.delenv("INBOX_OFFLINE", raising=False)
+    monkeypatch.setattr(firestore_repo, "get_app_config", lambda: {"openrouter_api_key": "sk-or-TEST"})
+    hooks = [cb for cb in summarise.build_llm().callbacks or [] if hasattr(cb, "on_llm_error")]
+    assert len(hooks) == 1 and hooks[0].agent == "a12"
+    flagged = _provider_error(403, {"message": "Input was flagged", "metadata": {"reasons": ["x"]}})
+    with caplog.at_level(_logging.INFO):
+        for error in (_provider_error(401), _provider_error(402), _provider_error(403), flagged,
+                      _provider_error(503)):
+            hooks[0].on_llm_error(error)
+    assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("provider_error")] == [
+        f"provider_error provider=openrouter status={status} agent=a12 surface=llm"
+        for status in (401, 402, 403)
+    ]
+    assert "sk-or-TEST" not in caplog.text
 
 
 @pytest.mark.parametrize("status", [429, 500, 502, 503])
@@ -3463,7 +3496,6 @@ def test_429_and_5xx_stay_one_messages_call_failure_with_the_status_logged(statu
     line = next(r.getMessage() for r in caplog.records if "model call failed" in r.getMessage())
     assert f"status={status}" in line and f"status_class={status // 100}xx" in line
     assert "outcome=call_failed" in line
-    assert "provider_error" not in caplog.text, "a blip is not an account refusal: no page"
 
 
 def test_a_timeout_has_no_status_and_is_a_call_failure():
@@ -3485,7 +3517,6 @@ def test_a_moderation_403_is_this_messages_needs_review_not_the_accounts_refusal
     with caplog.at_level(_logging.INFO, logger="agentos.inbox.summarise"):
         verdict = summarise.summarise(_message("m1"), llm=llm)
     assert isinstance(verdict, Rejected) and verdict.reason == summarise.FLAGGED_REASON
-    assert "provider_error" not in caplog.text
 
 
 def test_a12_resolves_the_one_shared_key_as_every_agent_override_then_environment(
@@ -3539,7 +3570,6 @@ def test_a_402_on_the_first_message_writes_no_row_charges_no_attempt_and_opens_t
         "probe_at": None, "probe_result": None, "closed_at": None,
     }
     assert "a12 model breaker OPEN: status=402" in caplog.text
-    assert "provider_error provider=openrouter status=402 agent=a12" in caplog.text
     assert SHARED_KEY not in caplog.text and UID not in caplog.text
 
 
@@ -3582,13 +3612,23 @@ def test_a_provider_error_on_a_retry_is_not_an_attempt_and_a_later_answer_still_
     assert (tracked["status"], tracked["attempts"], tracked["retry_due"]) == ("ok", 2, False)
 
 
-def test_a_row_blank_because_the_provider_failed_starts_at_zero_attempts(connected, mailbox, sheet, model):
-    mailbox.messages = {"a": _message("a", subject="BOOM"), "b": _message("b", subject="GARBLE")}
-    mailbox.history_added = ["a", "b"]
-    pipeline.fire(UID, email=EMAIL, now=NOW)
-    flaky, unreadable = connected.messages[f"{UID}__a"], connected.messages[f"{UID}__b"]
-    assert (flaky["status"], flaky["attempts"], flaky["retry_due"]) == ("needs_review", 0, True)
-    assert (unreadable["status"], unreadable["attempts"]) == ("needs_review", 1), "a reply is an attempt"
+def test_a_row_blank_because_the_provider_failed_starts_at_zero_attempts(
+    connected, mailbox, sheet, scripted
+):
+    """Only a TRANSIENT failure is free. A reply the model got wrong, a 4xx
+    about the request, and an untyped failure are all charged."""
+    scripted.refuse["FLAKY"] = _provider_error(503)
+    scripted.refuse["BADREQ"] = _provider_error(400)
+    mailbox.messages = {
+        "a": _message("a", subject="FLAKY"), "b": _message("b", subject="GARBLE"),
+        "c": _message("c", subject="BADREQ"), "d": _message("d", subject="BOOM"),
+    }
+    mailbox.history_added = ["a", "b", "c", "d"]
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.ok is True and report.new_rows == 4
+    attempts = {m: connected.messages[f"{UID}__{m}"]["attempts"] for m in "abcd"}
+    assert attempts == {"a": 0, "b": 1, "c": 1, "d": 1}
+    assert all(connected.messages[f"{UID}__{m}"]["status"] == "needs_review" for m in "abcd")
 
 
 def test_the_retriage_does_not_give_up_on_a_row_the_provider_failed(connected, mailbox, sheet, scripted):
@@ -3692,7 +3732,9 @@ def test_the_panel_shows_the_global_model_breaker_and_when_mail_is_next_tried(co
     }
     assert shown["next_poll_at"] == (NOW + MODEL_COOLOFF).isoformat()
     assert pipeline.status_payload("anyone-else", now=NOW)["model_breaker"]["open"] is True, "global"
-    connected.close_inbox_model_breaker(now=NOW + MODEL_COOLOFF)
+    due = NOW + MODEL_COOLOFF
+    assert connected.claim_inbox_model_probe(now=due, until=due + MODEL_COOLOFF)
+    assert connected.close_inbox_model_breaker(now=due, probe_at=due, open_until=due + MODEL_COOLOFF)
     assert pipeline.status_payload(UID, now=NOW + MODEL_COOLOFF)["model_breaker"] == {
         "open": False, "open_until": None, "reason": None, "since": None, "status": None,
     }
@@ -3788,3 +3830,202 @@ def test_the_fire_deadline_reaches_the_gmail_reads_too(connected, mailbox, sheet
     assert report.ok is True and seen == [1100.0]
     assert google_http.current_deadline() is None, "cleared when the fire ends"
     assert sheet_writer.within_deadline is google_http.within_deadline, "one scope for both"
+
+
+# --------------------------------------------------------------------------- #
+# Pinned 2026-12-01 (review of fd72f5d): the breaker must not loop. A tiny
+# probe passed while real calls were still refused (a low-balance 402 is about
+# the request's size), and one email a model will not take paused every inbox,
+# the probe passed, the same email was refused, and round again. And a close
+# raced a refusal that re-armed the breaker while the probe ran.
+# --------------------------------------------------------------------------- #
+
+def _closed_by_a_probe(store, at: datetime) -> None:
+    """The breaker as a probe that got an answer at ``at`` left it."""
+    store.open_inbox_model_breaker(now=at - MODEL_COOLOFF, until=at, reason="r", status=402)
+    assert store.claim_inbox_model_probe(now=at, until=at + MODEL_COOLOFF)
+    assert store.close_inbox_model_breaker(now=at, probe_at=at, open_until=at + MODEL_COOLOFF)
+
+
+def test_a12_sends_an_explicit_max_tokens_and_keeps_its_reasoning_effort(monkeypatch):
+    monkeypatch.delenv("INBOX_OFFLINE", raising=False)
+    monkeypatch.setattr(firestore_repo, "get_app_config", lambda: {"openrouter_api_key": "sk-or-TEST"})
+    llm = summarise.build_llm()
+    from langchain_core.messages import HumanMessage as _Human
+
+    payload = llm._get_request_payload([_Human(content="u")])
+    assert payload["max_completion_tokens"] == summarise.triage.MAX_TOKENS
+    assert payload["extra_body"]["max_tokens"] == summarise.triage.MAX_TOKENS
+    assert 100 < summarise.triage.MAX_TOKENS <= 1000, "sized to the reply, not the model's maximum"
+    from app.services import openrouter
+
+    kept = openrouter.fast_reasoning_body(payload["model"]) or {}
+    assert {key: payload["extra_body"][key] for key in kept} == kept, "the reasoning effort survives"
+
+
+def test_the_probe_is_as_large_as_any_real_call_and_goes_through_the_same_model(store, scripted):
+    from inbox_triage_agent import triage
+
+    store.open_inbox_model_breaker(now=NOW, until=NOW, reason="r", status=402)
+    gate = pipeline.model_gate(NOW + timedelta(seconds=1))
+    assert gate.open is False and scripted.invocations == 1
+    (sent,) = scripted.conversations
+    real_system, real_user = triage.build_prompt(
+        from_header="Rathore Legal <gm@rathorelegal.in>", to_header="her@firm.com",
+        date_header="Thu, 17 Sep 2026 10:05:00 +0530", subject="Paralegal search",
+        body=triage.clean_body("word " * 5000), nonce=triage.make_nonce(),
+    )
+    assert sent[0].content == real_system, "the real system prompt"
+    assert len(sent[1].content) >= len(real_user), "at least the largest real email"
+
+
+def test_a_refusal_within_a_cool_off_of_a_good_probe_is_that_messages_row_not_a_new_pause(
+    connected, mailbox, sheet, scripted, caplog
+):
+    _closed_by_a_probe(connected, NOW - timedelta(minutes=1))
+    scripted.refuse["POISON"] = _provider_error(403)  # a shape moderation detection does not know
+    mailbox.messages = {"p": _message("p", subject="POISON"), "b": _message("b")}
+    mailbox.history_added = ["p", "b"]
+    with caplog.at_level(_logging.WARNING):
+        report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.ok is True and report.model_refused is False and report.new_rows == 2
+    assert connected.model_breaker["open"] is False, "every other inbox keeps polling"
+    poison = connected.messages[f"{UID}__p"]
+    assert (poison["status"], poison["attempts"], poison["retry_due"]) == ("needs_review", 1, True)
+    assert poison["refused_status"] == 403
+    assert connected.messages[f"{UID}__b"]["status"] == "ok"
+    assert connected.connections[UID]["checkpoint"]["history_id"] == "900", "the fire continued"
+    decision = [r.getMessage() for r in caplog.records if "left closed" in r.getMessage()]
+    assert len(decision) == 1 and "refused status=403" in decision[0]
+
+
+def test_a_message_refused_alone_before_is_read_that_way_again_however_late(
+    connected, mailbox, sheet, scripted
+):
+    """Long after the window, the poison email's retries still cannot open the
+    breaker: it is exhausted at its three tries, and nobody else waits."""
+    _closed_by_a_probe(connected, NOW - timedelta(days=1))
+    scripted.refuse["POISON"] = _provider_error(403)
+    mailbox.messages = {"p": _message("p", subject="POISON")}
+    sheet.rows = {"p": 3}
+    connected.messages[f"{UID}__p"] = {
+        "user_id": UID, "message_id": "p", "status": "needs_review", "attempts": 1,
+        "retry_due": True, "sheet_row": 3, "refused_status": 403,
+    }
+    for later in (0, 5, 10):
+        report = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=later))
+        assert report.ok is True and report.model_refused is False
+    poison = connected.messages[f"{UID}__p"]
+    assert (poison["attempts"], poison["retry_due"]) == (4, False)
+    assert connected.model_breaker["open"] is False
+
+
+def test_outside_the_window_an_unknown_refusal_is_the_account_again(connected, mailbox, sheet, scripted):
+    _closed_by_a_probe(connected, NOW - MODEL_COOLOFF - timedelta(seconds=1))
+    scripted.refuse["POISON"] = _provider_error(402)
+    mailbox.messages = {"p": _message("p", subject="POISON")}
+    mailbox.history_added = ["p"]
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.model_refused is True and connected.model_breaker["open"] is True
+    assert connected.messages == {} and sheet.inserted == []
+
+
+def test_a_refusal_that_re_arms_the_breaker_while_the_probe_runs_is_not_overwritten_by_the_close(
+    store, scripted, caplog
+):
+    store.open_inbox_model_breaker(now=NOW, until=NOW + MODEL_COOLOFF, reason="r", status=402)
+    due = NOW + MODEL_COOLOFF
+    real_invoke = scripted.invoke
+
+    def probe_while_a_fire_is_refused(conversation):
+        # A fire that started before the breaker opened is refused now.
+        store.open_inbox_model_breaker(
+            now=due + timedelta(seconds=5), until=due + timedelta(seconds=5) + MODEL_COOLOFF,
+            reason="refused again", status=402,
+        )
+        return real_invoke(conversation)
+    scripted.invoke = probe_while_a_fire_is_refused
+
+    with caplog.at_level(_logging.WARNING, logger="agentos.inbox.pipeline"):
+        gate = pipeline.model_gate(due)
+    assert gate.open is True and gate.probed is True
+    assert store.model_breaker["open"] is True and store.model_breaker["reason"] == "refused again"
+    assert "breaker:close refused" in store.events and "breaker:close" not in store.events
+    assert "re-armed the breaker while it ran" in caplog.text
+
+    rule = firestore_repo.inbox_model_probe_still_ours
+    claimed = {"open": True, "probe_at": due.isoformat(), "open_until": (due + MODEL_COOLOFF).isoformat()}
+    assert rule(claimed, probe_at=due.isoformat(), open_until=(due + MODEL_COOLOFF).isoformat())
+    assert not rule({**claimed, "open": False}, probe_at=due.isoformat(),
+                    open_until=(due + MODEL_COOLOFF).isoformat())
+    assert not rule(None, probe_at=due.isoformat(), open_until=due.isoformat())
+
+
+
+# --------------------------------------------------------------------------- #
+# Pinned 2026-12-01 (tester): only transient failures are free. A 4xx that is
+# neither the account's nor moderation — an upstream content-policy 400, a
+# 413, a 422 — is an answer about that request: charged, so it exhausts at
+# its three tries, and not counted toward the fire-wide trip, so a run of
+# such rows cannot abandon every fire and keep new mail off the sheet.
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("status", [400, 404, 413, 422])
+def test_any_other_4xx_is_this_messages_charged_needs_review(status, caplog):
+    llm = ScriptedLLM()
+    llm.error = _provider_error(status)
+    with caplog.at_level(_logging.WARNING, logger="agentos.inbox.summarise"):
+        verdict = summarise.summarise(_message("m1"), llm=llm)
+    assert isinstance(verdict, Rejected) and f"HTTP {status}" in verdict.reason
+    assert llm.invocations == 1, "no re-ask of a request the provider rejected"
+    assert "outcome=request_refused" in caplog.text
+
+
+@pytest.mark.parametrize("error, transient", [
+    (TimeoutError("read timed out"), True),
+    (ConnectionResetError("reset"), True),
+    (_provider_error(408), True),
+    (_provider_error(429), True),
+    (_provider_error(500), True),
+    (RuntimeError("no idea"), False),
+])
+def test_only_timeouts_connection_errors_408_429_and_5xx_are_transient(error, transient):
+    llm = ScriptedLLM()
+    llm.error = error
+    with pytest.raises(ModelCallFailed) as caught:
+        summarise.summarise(_message("m1"), llm=llm)
+    assert caught.value.transient is transient
+
+
+def test_a_repeating_400_exhausts_at_three_tries_instead_of_being_asked_forever(
+    connected, mailbox, sheet, scripted
+):
+    scripted.refuse["POISON"] = _provider_error(400)
+    mailbox.messages = {"p": _message("p", subject="POISON")}
+    mailbox.history_added = ["p"]
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    mailbox.history_added = []
+    for later in range(1, 8):
+        pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5 * later))
+    poison = connected.messages[f"{UID}__p"]
+    assert (poison["attempts"], poison["retry_due"]) == (4, False)
+    assert scripted.invocations == 4, "asked once and three later tries, then never again"
+
+
+def test_three_rows_a_policy_keeps_rejecting_never_trip_the_fire_or_block_new_mail(
+    connected, mailbox, sheet, scripted
+):
+    scripted.refuse["POISON"] = _provider_error(400)
+    sheet.rows = {"p1": 2, "p2": 3, "p3": 4}
+    for i in (1, 2, 3):
+        mailbox.messages[f"p{i}"] = _message(f"p{i}", subject="POISON")
+        connected.messages[f"{UID}__p{i}"] = {
+            "user_id": UID, "message_id": f"p{i}", "status": "needs_review", "attempts": 0,
+            "retry_due": True, "sheet_row": i + 1,
+        }
+    mailbox.messages["a1"] = _message("a1")
+    mailbox.history_added = ["a1"]
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.ok is True and report.new_rows == 1, report.error
+    assert sheet.inserted[0][ID] == "a1"
+    assert all(connected.messages[f"{UID}__p{i}"]["attempts"] == 1 for i in (1, 2, 3))

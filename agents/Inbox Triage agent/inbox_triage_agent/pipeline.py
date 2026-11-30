@@ -373,12 +373,37 @@ def model_gate(now: datetime | None = None) -> ModelGate:
             exc, until.isoformat(),
         )
         return ModelGate(open=True, probed=True, view=model_breaker_view(written))
-    firestore_repo.close_inbox_model_breaker(now=now)
+    if not firestore_repo.close_inbox_model_breaker(now=now, probe_at=now, open_until=until):
+        # A refusal re-armed it while the probe ran; that answer is newer.
+        logger.warning(
+            "a12 model breaker kept OPEN: the probe got an answer, but a refusal re-armed the "
+            "breaker while it ran; the next probe decides"
+        )
+        return ModelGate(
+            open=True, probed=True, view=model_breaker_view(firestore_repo.get_inbox_model_breaker()),
+        )
     logger.warning(
         "a12 model breaker CLOSED: the probe got an answer; polling resumes for every inbox "
         "(open since %s, status=%s)", previous.get("since"), previous.get("status"),
     )
     return ModelGate(open=False, probed=True)
+
+
+def _per_message_until(doc: dict | None) -> datetime | None:
+    """Until when a refusal is one message's, not the account's: one cool-off
+    after the last probe that got an answer (``closed_at``). The probe sent a
+    call as large as a real one and was answered, so a real call refused
+    inside that window is about that call — an email a model or a content
+    policy will not take — and pausing every inbox for it would loop: the
+    probe passes, the same email is refused, the breaker opens again.
+    ``None`` while the breaker is open, or when no probe has closed it."""
+    doc = doc or {}
+    if doc.get("open") or doc.get("probe_result") != "ok":
+        return None
+    closed = _parse_iso(doc.get("closed_at"))
+    if closed is None:
+        return None
+    return closed + timedelta(seconds=_model_breaker_cooloff_seconds())
 
 
 def _open_model_breaker(exc: ModelRefused, now: datetime) -> str:
@@ -879,11 +904,22 @@ class _Work:
     sent_stamped: int = 0
     worktree_rows: int = 0
     model_failures: int = 0
-    #: Ids whose ``needs_review`` this fire came from a provider error (a
-    #: timeout, 429, 5xx) rather than from the model's reply. Never charged
-    #: as an attempt: a new row starts at 0, a retry keeps its count, and the
-    #: re-triage does not give up on it.
+    #: Ids whose ``needs_review`` this fire came from a TRANSIENT provider
+    #: failure (a timeout, a connection error, 408, 429, 5xx) rather than an
+    #: answer. Never charged as an attempt: a new row starts at 0, a retry
+    #: keeps its count, and the re-triage does not give up on it. Any other
+    #: 4xx is an answer about the request and is charged (``summarise``).
     call_failed: set[str] = field(default_factory=set)
+    #: The fire's start, and the end of the window in which a refusal is one
+    #: message's (:func:`_per_message_until`); ``None`` outside one.
+    now: datetime | None = None
+    per_message_until: datetime | None = None
+    #: Ids a refusal was already read as theirs alone on an earlier fire (the
+    #: tracking document's ``refused_status``): read the same way again,
+    #: whenever it comes, so one email can never open the breaker for all.
+    known_refused: set[str] = field(default_factory=set)
+    #: Ids refused as theirs alone this fire, with the status, for the record.
+    refused: dict[str, int] = field(default_factory=dict)
     unreached: bool = False
 
     def out_of_time(self) -> bool:
@@ -899,6 +935,14 @@ class _Work:
         self.seen.add(message_id)
         return True
 
+    def refusal_is_per_message(self, message_id: str) -> bool:
+        if message_id in self.known_refused:
+            return True
+        return (
+            self.per_message_until is not None and self.now is not None
+            and self.now < self.per_message_until
+        )
+
     def triage(self, message_id: str) -> RowFacts | None:
         """Fetch and summarise one message; ``None`` if it no longer exists."""
         try:
@@ -907,11 +951,24 @@ class _Work:
             return None
         self.messages_read += 1
         try:
-            # A ModelRefused (401/402/403) is not caught here: it is the whole
-            # account, so it abandons the fire before any row exists.
+            # A ModelRefused (401/402/403) is the whole account — it abandons
+            # the fire before any row exists — unless it is read as this
+            # message's alone (:meth:`refusal_is_per_message`).
             verdict: Verdict | Rejected = summarise.summarise(message, llm=self.llm)
             self.model_failures = 0
             self.call_failed.discard(message_id)  # the latest call for an id decides
+        except ModelRefused as exc:
+            if not self.refusal_is_per_message(message_id):
+                raise
+            logger.warning(
+                "a12 %s: refused status=%s %s; read as this message's needs_review, the model "
+                "breaker is left closed", message_id, exc.status,
+                "again (refused alone before)" if message_id in self.known_refused
+                else "within one cool-off of a probe that got an answer",
+            )
+            self.refused[message_id] = exc.status
+            self.call_failed.discard(message_id)  # an answer about this message: an attempt
+            verdict = Rejected(f"The provider refused this message (HTTP {exc.status}).")
         except ModelCallFailed as exc:
             self.model_failures += 1
             if self.model_failures >= MODEL_FAILURE_TRIP:
@@ -919,7 +976,10 @@ class _Work:
                     f"The model failed on {MODEL_FAILURE_TRIP} messages in a row; "
                     "this poll was abandoned and nothing was written."
                 ) from exc
-            self.call_failed.add(message_id)
+            if exc.transient:  # no answer: retried for free
+                self.call_failed.add(message_id)
+            else:  # an untyped failure is charged, like before 12-01
+                self.call_failed.discard(message_id)
             verdict = Rejected(str(exc))
         return _facts(message, verdict)
 
@@ -1050,6 +1110,7 @@ def fire(
         # fire's. Not this user's failure: the refusal was reported once.
         report.skipped = SKIPPED_MODEL_BREAKER
         return report
+    per_message_until = _per_message_until(breaker)
     reserve = _reserve_seconds(doc)
     if budget_seconds - reserve < MIN_WORK_SECONDS:
         # Nothing taken, nothing asked of Google: a share smaller than what
@@ -1077,7 +1138,7 @@ def fire(
         with sheet_writer.within_deadline(started + budget_seconds):
             _fire_leased(
                 user_id, doc, report, email=email, deadline=started + budget_seconds, now=now,
-                lease=lease,
+                lease=lease, per_message_until=per_message_until,
             )
     except LeaseLost:
         # Not a failure and not this fire's to record: the document belongs
@@ -1159,7 +1220,7 @@ def _panel_reason(exc: BaseException) -> str:
 
 def _fire_leased(
     user_id: str, doc: dict, report: FireReport, *, email: str, deadline: float, now: datetime,
-    lease: _Lease,
+    lease: _Lease, per_message_until: datetime | None = None,
 ) -> None:
     doc = _ensure_sheet_checked(user_id, doc, now, email=email, hold=lease)
     sheet = doc.get("sheet") or {}
@@ -1185,6 +1246,7 @@ def _fire_leased(
         user_id=user_id, gmail=gmail, llm=llm,
         deadline=deadline - reserve,
         address=str((doc.get("gmail") or {}).get("address") or ""),
+        now=now, per_message_until=per_message_until,
     )
     id_map = _read_id_map(user_id, spreadsheet_id, sheets, email=email, hold=lease)
     if id_map is None:
@@ -1283,6 +1345,10 @@ def _persist(
             facts, attempts=attempts, sheet_row=row, address=work.address
         )
     message_docs.update(work.retry_docs)
+    for message_id, status in work.refused.items():
+        if message_id in message_docs:
+            # Read as this message's alone: so it is read that way again.
+            message_docs[message_id]["refused_status"] = status
     if message_docs:
         firestore_repo.save_inbox_messages(user_id, message_docs)
 
@@ -1499,7 +1565,11 @@ def _retry(work: _Work, due: list[dict], now: datetime) -> None:
     """Re-ask the rows the model could not read. The row is found through the
     id map read this fire — never the remembered ``sheet_row`` — because she
     reorders the sheet freely. Only a reply counts as an attempt; a provider
-    error leaves the row due, at the same count, for the next fire."""
+    error leaves the row due, at the same count, for the next fire. A row a
+    refusal was already read as its own is read that way again."""
+    work.known_refused.update(
+        str(entry.get("message_id") or "") for entry in due if entry.get("refused_status")
+    )
     for entry in due:
         if work.out_of_time():
             break

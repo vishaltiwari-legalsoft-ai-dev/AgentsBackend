@@ -984,3 +984,345 @@ def test_nobody_connected_reads_no_breaker_and_probes_nothing(monkeypatch, store
     monkeypatch.setattr(summarise, "build_llm", lambda: pytest.fail("no probe without users"))
     resp = client.post("/api/inbox/cron/poll", headers={"x-cron-key": "test-only-key"})
     assert resp.status_code == 200 and store.probe_claims == [] and trail == []
+
+
+
+# --------------------------------------------------------------------------- #
+# Pinned 2026-12-01: the tester's integration walk, ported. The REAL cron,
+# pipeline, ``build_llm`` -> ``get_llm`` -> ``ChatOpenAI`` -> openai SDK, with
+# OpenRouter faked at the transport (``httpx2.HTTPTransport.handle_request``,
+# under the SDK's own retry and error mapping). Gmail and Sheets are per-user
+# fakes; the store is test_pipeline's FakeStore. Walk: outage (402) -> the
+# breaker opens -> fires skipped -> the probe re-arms -> top-up -> the probe
+# closes (a concurrent gate during it neither probes nor closes) -> the
+# backlog drains, every message exactly once, checkpoints held then advanced.
+# --------------------------------------------------------------------------- #
+
+import json as _json  # noqa: E402
+import logging as _logging  # noqa: E402
+
+import httpx2  # noqa: E402
+
+from inbox_triage_agent import gmail_client  # noqa: E402
+
+from .test_pipeline import ID, NOW, FakeMailbox, FakeSheet, _reply  # noqa: E402
+
+WALK_KEY = "sk-or-integration-fake-0001"
+WALK_CRON = {"x-cron-key": "test-only-key"}
+WALK_USERS = {"ua": "a@legalsoft.com", "ub": "b@legalsoft.com"}
+PROBE_SUBJECT = "Routine reachability check"
+
+
+class HistoryMailbox(FakeMailbox):
+    """Gmail history that honours the checkpoint: only ids added AFTER the
+    history id asked for come back, so a checkpoint wrongly advanced during
+    the outage would lose mail — which is what the walk must catch."""
+
+    def __init__(self):
+        super().__init__()
+        self.log: list[tuple[int, str]] = []
+        self.history_id = "800"
+
+    def arrive(self, *ids: str) -> None:
+        for mid in ids:
+            self.messages[mid] = _message(mid)
+            hid = int(self.history_id) + 1
+            self.log.append((hid, mid))
+            self.history_id = str(hid)
+
+    def history_since(self, svc, history_id):
+        self.events.append("history")
+        return [m for h, m in self.log if h > int(history_id)], self.history_id
+
+
+class FakeOpenRouter:
+    """The chat-completions endpoint. ``mode`` decides each answer."""
+
+    def __init__(self):
+        self.mode = "402"
+        self.calls: list[str] = []  # "probe" | the message's subject
+        self.auth_ok: list[bool] = []
+        self.max_tokens: list = []
+        self.during_probe = None  # run while a probe is in flight
+        self.per_subject: dict[str, tuple[int, dict]] = {}
+
+    def __call__(self, transport, request: httpx2.Request) -> httpx2.Response:
+        if request.url.host != "openrouter.ai":
+            raise AssertionError(f"unexpected network call to {request.url.host}")
+        payload = _json.loads(request.content)
+        user = payload["messages"][-1]["content"]
+        is_probe = f"Subject: {PROBE_SUBJECT}" in user
+        self.calls.append("probe" if is_probe else user.split("Subject: ", 1)[-1].split("\n", 1)[0])
+        self.auth_ok.append(request.headers.get("authorization") == f"Bearer {WALK_KEY}")
+        self.max_tokens.append(payload.get("max_tokens"))
+        if is_probe and self.during_probe is not None:
+            hook, self.during_probe = self.during_probe, None
+            hook()
+        for subject, (status, body) in self.per_subject.items():
+            if not is_probe and f"Subject: {subject}" in user:
+                return httpx2.Response(status, json=body, request=request)
+        if self.mode == "402":
+            return httpx2.Response(402, request=request, json={"error": {
+                "code": 402,
+                "message": "Insufficient credits. Add more using https://openrouter.ai/settings/credits",
+            }})
+        return httpx2.Response(200, request=request, json={
+            "id": "gen-1", "object": "chat.completion", "created": 0, "model": payload["model"],
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": _reply()}}],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+        })
+
+
+class _WalkClock:
+    def __init__(self):
+        self.t = NOW
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.fixture()
+def world(monkeypatch):
+    store = FakeStore()
+    for name in STORE_SEAMS:
+        monkeypatch.setattr(firestore_repo, name, getattr(store, name))
+    monkeypatch.setattr(firestore_repo, "get_app_config", lambda: {})
+    monkeypatch.setattr(run_tracking, "record_activity", lambda user, **kw: None)
+    monkeypatch.setattr(settings, "allowed_email_domains", "legalsoft.com")
+    monkeypatch.setattr(settings, "geo_only_emails", "")
+    monkeypatch.setattr(settings, "openrouter_api_key", WALK_KEY, raising=False)
+    monkeypatch.delenv("INBOX_OFFLINE", raising=False)
+    monkeypatch.setenv("INBOX_CRON_KEY", "test-only-key")
+    monkeypatch.delenv("INBOX_MODEL_BREAKER_COOLOFF_SECONDS", raising=False)
+
+    clock = _WalkClock()
+    monkeypatch.setattr(pipeline, "_utcnow", clock)
+    monkeypatch.setattr(inbox, "_rotation_offset", lambda count, now=None: (
+        int(clock.t.timestamp() // pipeline.POLL_INTERVAL_SECONDS) % count if count else 0))
+
+    boxes = {uid: HistoryMailbox() for uid in WALK_USERS}
+    sheets = {f"sheet-{uid}": FakeSheet() for uid in WALK_USERS}
+    for uid, email in WALK_USERS.items():
+        store.users[email] = {"id": uid, "email": email}
+        doc = _connected_doc()
+        doc["refresh_token_enc"] = f"sealed-{uid}"
+        doc["sheet"]["id"] = f"sheet-{uid}"
+        doc["sheet"]["checked_for"] = email
+        doc["gmail"]["address"] = email
+        store.connections[uid] = doc
+        sheets[f"sheet-{uid}"].check_result = SheetCheck("ok", "Her inbox", "", "ours", "already")
+
+    monkeypatch.setattr(gmail_oauth, "open_", lambda sealed: sealed.replace("sealed-", ""))
+    monkeypatch.setattr(gmail_oauth, "credentials", lambda plain, access_token=None: plain)
+    monkeypatch.setattr(gmail_oauth, "refresh", lambda creds: None)
+    monkeypatch.setattr(gmail_client, "service", lambda creds: creds)  # the service is the user id
+    for name in ("profile", "history_since", "list_inbox", "list_inbox_pairs",
+                 "list_sent_pairs", "stamp", "fetch"):
+        monkeypatch.setattr(gmail_client, name,
+                            lambda svc, *a, _n=name, **k: getattr(boxes[svc], _n)(svc, *a, **k))
+    monkeypatch.setattr(sheet_writer, "service", lambda: "sheets-service")
+    monkeypatch.setattr(sheet_writer, "service_account_email", lambda: "hub@x.iam.gserviceaccount.com")
+    for name in ("check", "id_rows", "blank_action_ids", "write_rows", "read_inbox", "write_worktree"):
+        monkeypatch.setattr(sheet_writer, name,
+                            lambda sid, *a, _n=name, **k: getattr(sheets[sid], _n)(sid, *a, **k))
+    from marketing_research_agent import sources_registry
+
+    monkeypatch.setattr(sources_registry, "find_source", lambda sid: None)
+
+    router = FakeOpenRouter()
+    monkeypatch.setattr(httpx2.HTTPTransport, "handle_request",
+                        lambda transport, request: router(transport, request))
+    return store, boxes, sheets, router, clock
+
+
+def _walk_ids(sheet: FakeSheet) -> list[str]:
+    return [row[ID] for row in sheet.inserted]
+
+
+def _walk_cron():
+    resp = client.post("/api/inbox/cron/poll", headers=WALK_CRON)
+    return resp.status_code, resp.json()
+
+
+def test_outage_breaker_probe_recovery_and_the_backlog_drains_exactly_once(world, caplog):
+    store, boxes, sheets, router, clock = world
+    boxes["ua"].arrive("a1", "a2")
+    boxes["ub"].arrive("b1")
+    caplog.set_level(_logging.INFO)
+
+    # 1. Outage: the first fired user is refused on its FIRST message; nothing lands.
+    status, body = _walk_cron()
+    assert status == 503 and body["status"] == "model_unavailable", body
+    assert router.calls == ["Paralegal search"] and all(router.auth_ok), "one call, no SDK retry"
+    assert router.max_tokens == [1000], "an explicit max_tokens on the wire"
+    assert body["failed"] == 1 and body["skipped"] == 1 and body["ok"] == 0
+    assert store.messages == {} and all(s.inserted == [] for s in sheets.values())
+    assert {u: store.connections[u]["checkpoint"]["history_id"] for u in WALK_USERS} == {"ua": "800", "ub": "800"}
+    assert store.model_breaker["open"] is True and store.model_breaker["status"] == 402
+    since = store.model_breaker["since"]
+    for u in WALK_USERS:
+        err = (store.connections[u].get("last_poll") or {}).get("error") or ""
+        assert "openrouter.ai/settings" not in err, "no provider URL on the panel"
+    assert "openrouter.ai/settings" not in caplog.text and WALK_KEY not in caplog.text
+
+    # 2. Cooling off: mail keeps arriving; no model call, no lease, still 503.
+    leases = list(store.lease_attempts)
+    for minutes, new in ((5, "a3"), (10, None)):
+        clock.t = NOW + timedelta(minutes=minutes)
+        if new:
+            boxes["ua"].arrive(new)
+        status, body = _walk_cron()
+        assert status == 503 and body["skipped"] == 2, body
+    assert len(router.calls) == 1 and store.lease_attempts == leases
+
+    # 3. Cool-off over, account still dead: exactly one probe, re-armed, episode kept.
+    clock.t = NOW + timedelta(minutes=15)
+    status, body = _walk_cron()
+    assert status == 503 and router.calls[1:] == ["probe"], router.calls
+    assert store.model_breaker["since"] == since
+    assert store.model_breaker["open_until"] == (clock.t + timedelta(seconds=900)).isoformat()
+    for minutes in (20, 25):
+        clock.t = NOW + timedelta(minutes=minutes)
+        assert _walk_cron()[0] == 503
+    assert router.calls.count("probe") == 1
+
+    # 4. Topped up. While the probe is in flight a SECOND cron fire reads the
+    #    gate: it must neither probe nor close (the claim is already taken).
+    router.mode = "ok"
+    clock.t = NOW + timedelta(minutes=30)
+    concurrent: list = []
+    router.during_probe = lambda: concurrent.append(pipeline.model_gate(clock.t))
+    status, body = _walk_cron()
+    assert concurrent and concurrent[0].open is True and concurrent[0].probed is False
+    assert router.calls.count("probe") == 2, "one probe per cool-off, even with two fires"
+    assert status == 200 and body["status"] == "ok", body
+    assert store.model_breaker["open"] is False
+
+    # 5. The backlog drained in that same fire: every message exactly once.
+    assert sorted(_walk_ids(sheets["sheet-ua"])) == ["a1", "a2", "a3"]
+    assert _walk_ids(sheets["sheet-ub"]) == ["b1"]
+    assert store.connections["ua"]["checkpoint"]["history_id"] == boxes["ua"].history_id
+    assert store.connections["ub"]["checkpoint"]["history_id"] == boxes["ub"].history_id
+    for key, doc in store.messages.items():
+        assert doc["attempts"] == 1 and doc.get("retry_due") is not True, (key, doc)
+
+    # 6. Next fires: nothing new -> no call, no duplicate; new mail -> once.
+    calls = len(router.calls)
+    clock.t = NOW + timedelta(minutes=35)
+    status, body = _walk_cron()
+    assert status == 200 and len(router.calls) == calls
+    clock.t = NOW + timedelta(minutes=40)
+    boxes["ua"].arrive("a4")
+    assert _walk_cron()[0] == 200
+    assert sorted(_walk_ids(sheets["sheet-ua"])) == ["a1", "a2", "a3", "a4"]
+    assert _walk_ids(sheets["sheet-ub"]) == ["b1"]
+    alerts = [r for r in caplog.records
+              if r.getMessage() == "provider_error provider=openrouter status=402 agent=a12 surface=llm"]
+    assert len(alerts) == 2, "the first refusal and the failed probe, once each, nothing per user"
+
+
+def test_a_moderation_403_through_the_real_sdk_is_one_row_not_an_outage(world):
+    store, boxes, sheets, router, clock = world
+    router.mode = "ok"
+    router.per_subject["FLAGGED"] = (403, {"error": {
+        "code": 403, "message": "Your chosen model requires moderation and your input was flagged",
+        "metadata": {"reasons": ["harassment"], "flagged_input": "...", "provider_name": "x"}}})
+    boxes["ua"].messages["f1"] = _message("f1", subject="FLAGGED")
+    boxes["ua"].log.append((801, "f1"))
+    boxes["ua"].arrive("a1")
+    status, body = _walk_cron()
+    assert status == 200, body
+    assert store.model_breaker is None, "one flagged email must not pause every inbox"
+    assert sorted(_walk_ids(sheets["sheet-ua"])) == ["a1", "f1"]
+    assert store.messages["ua__f1"]["status"] == "needs_review"
+
+
+def test_an_account_403_through_the_real_sdk_opens_the_breaker(world):
+    store, boxes, sheets, router, clock = world
+    router.mode = "ok"
+    router.per_subject["Paralegal"] = (403, {"error": {"code": 403, "message": "Key limit exceeded (total limit)"}})
+    boxes["ua"].arrive("a1")
+    status, body = _walk_cron()
+    assert status == 503 and store.model_breaker["status"] == 403
+    assert store.messages == {} and _walk_ids(sheets["sheet-ua"]) == []
+
+
+def test_a_repeating_400_through_the_real_sdk_exhausts_instead_of_being_asked_forever(world):
+    store, boxes, sheets, router, clock = world
+    router.mode = "ok"
+    router.per_subject["POISON"] = (400, {"error": {"code": 400, "message": "Provider returned error: invalid_prompt"}})
+    boxes["ua"].messages["p1"] = _message("p1", subject="POISON")
+    boxes["ua"].log.append((801, "p1"))
+    boxes["ua"].history_id = "801"
+    _walk_cron()
+    for k in range(1, 8):
+        clock.t = NOW + timedelta(minutes=5 * k)
+        _walk_cron()
+    doc = store.messages["ua__p1"]
+    assert (doc["attempts"], doc["retry_due"]) == (4, False), doc
+    assert router.calls.count("POISON") == 4, "asked once and three later tries, then never again"
+    assert store.model_breaker is None
+
+
+def test_three_rows_a_policy_keeps_rejecting_never_keep_new_mail_off_the_sheet(world):
+    store, boxes, sheets, router, clock = world
+    router.mode = "ok"
+    router.per_subject["POISON"] = (400, {"error": {"code": 400, "message": "Provider returned error: invalid_prompt"}})
+    for i in (1, 2, 3):
+        boxes["ua"].messages[f"p{i}"] = _message(f"p{i}", subject="POISON")
+    sheets["sheet-ua"].rows = {"p1": 2, "p2": 3, "p3": 4}
+    for i in (1, 2, 3):
+        store.messages[f"ua__p{i}"] = {"user_id": "ua", "message_id": f"p{i}", "status": "needs_review",
+                                       "attempts": 0, "retry_due": True, "sheet_row": i + 1}
+    boxes["ua"].arrive("a1")
+    status, body = _walk_cron()
+    assert status == 200, body
+    assert "a1" in _walk_ids(sheets["sheet-ua"]), store.connections["ua"]["last_poll"]
+
+
+def test_a_refusal_in_the_backfill_after_new_mail_was_summarised_writes_nothing_then_drains_once(world):
+    """Mid-batch: new mail a1 is summarised, then the backfill's first message
+    is refused. Nothing may land (no half-written sheet), the checkpoint holds,
+    and after recovery a1 and the backfill land once."""
+    store, boxes, sheets, router, clock = world
+    router.mode = "ok"
+    router.per_subject["DEAD"] = (402, {"error": {"code": 402, "message": "Insufficient credits"}})
+    boxes["ua"].arrive("a1")
+    boxes["ua"].messages["bf1"] = _message("bf1", subject="DEAD")
+    boxes["ua"].listing = ["bf1"]
+    status, body = _walk_cron()
+    assert status == 503, body
+    assert router.calls[:2] == ["Paralegal search", "DEAD"], router.calls
+    assert _walk_ids(sheets["sheet-ua"]) == [] and store.messages == {}
+    assert store.connections["ua"]["checkpoint"]["history_id"] == "800"
+    assert (store.connections["ua"].get("backfill") or {}).get("cursor") in (None, "")
+
+    router.per_subject.clear()
+    clock.t = NOW + timedelta(minutes=15)
+    status, body = _walk_cron()
+    assert status == 200, body
+    assert sorted(_walk_ids(sheets["sheet-ua"])) == ["a1", "bf1"]
+    clock.t = NOW + timedelta(minutes=20)
+    _walk_cron()
+    assert sorted(_walk_ids(sheets["sheet-ua"])) == ["a1", "bf1"], "no duplicate on the next fire"
+
+
+def test_a_gate_that_loses_the_probe_claim_never_probes(world, monkeypatch):
+    """Two cron fires both read ``probe_due``; the store's transaction lets one
+    claim. The LOSER must not call the model — pinned because ignoring the
+    claim's answer survived the suite (only the store rule was pinned)."""
+    store, boxes, sheets, router, clock = world
+    store.open_inbox_model_breaker(now=NOW, until=NOW + timedelta(seconds=900), reason="r", status=402)
+    clock.t = NOW + timedelta(seconds=901)
+    assert firestore_repo.inbox_model_breaker_state(store.model_breaker, clock.t) == "probe_due"
+    real_claim = store.claim_inbox_model_probe
+
+    def lose_the_race(*, now, until):
+        real_claim(now=now, until=until)  # the other fire's claim lands first ...
+        return False  # ... so this one is told it lost
+    monkeypatch.setattr(firestore_repo, "claim_inbox_model_probe", lose_the_race)
+    router.mode = "ok"
+    gate = pipeline.model_gate(clock.t)
+    assert gate.open is True and gate.probed is False
+    assert router.calls == [], "the loser of the claim made a model call"
