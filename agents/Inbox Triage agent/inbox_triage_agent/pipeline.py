@@ -409,18 +409,12 @@ def _per_message_until(doc: dict | None) -> datetime | None:
 def _open_model_breaker(exc: ModelRefused, now: datetime) -> str:
     """One fire was refused: open the breaker for every connection and return
     the sentence ``last_poll`` carries. A store failure is logged and does not
-    hide the refusal — the fire still reports it, and the cron still stops.
-    The refused message becomes the suspect (a probe that then answers is
-    evidence about it), unless a second distinct refusal proved the account
-    down — then there is no suspect."""
+    hide the refusal — the fire still reports it, and the cron still stops."""
     cooloff = _model_breaker_cooloff_seconds()
     until = now + timedelta(seconds=cooloff)
     reason = _model_breaker_reason(exc, cooloff)
-    suspect = None if getattr(exc, "distinct", False) else getattr(exc, "message_key", None)
     try:
-        firestore_repo.open_inbox_model_breaker(
-            now=now, until=until, reason=reason, status=exc.status, suspect=suspect,
-        )
+        firestore_repo.open_inbox_model_breaker(now=now, until=until, reason=reason, status=exc.status)
     except Exception:  # noqa: BLE001 — the refusal is still reported; say this too
         logger.exception("a12: could not store the open model breaker")
     logger.error(
@@ -916,23 +910,16 @@ class _Work:
     #: keeps its count, and the re-triage does not give up on it. Any other
     #: 4xx is an answer about the request and is charged (``summarise``).
     call_failed: set[str] = field(default_factory=set)
-    #: The fire's start, the end of the post-probe window
-    #: (:func:`_per_message_until`; ``None`` outside one), and the model
-    #: breaker as this fire read it — kept current with what it writes.
+    #: The fire's start, and the end of the window in which a refusal is one
+    #: message's (:func:`_per_message_until`); ``None`` outside one.
     now: datetime | None = None
     per_message_until: datetime | None = None
-    breaker: dict = field(default_factory=dict)
     #: Ids a refusal was already read as theirs alone on an earlier fire (the
-    #: tracking document's ``refused_status``): read the same way again.
+    #: tracking document's ``refused_status``): read the same way again,
+    #: whenever it comes, so one email can never open the breaker for all.
     known_refused: set[str] = field(default_factory=set)
     #: Ids refused as theirs alone this fire, with the status, for the record.
     refused: dict[str, int] = field(default_factory=dict)
-    #: Every distinct id refused this fire, and the ones held back: refused
-    #: in the window with no verdict yet — not written, not charged, and the
-    #: checkpoint / backfill cursor does not move past them.
-    refused_ids: set[str] = field(default_factory=set)
-    held: set[str] = field(default_factory=set)
-    answer_noted: bool = False
     unreached: bool = False
 
     def out_of_time(self) -> bool:
@@ -948,84 +935,16 @@ class _Work:
         self.seen.add(message_id)
         return True
 
-    def suspect_key(self, message_id: str) -> str:
-        return f"{user_label(self.user_id)}:{message_id}"
-
-    def in_window(self) -> bool:
+    def refusal_is_per_message(self, message_id: str) -> bool:
+        if message_id in self.known_refused:
+            return True
         return (
             self.per_message_until is not None and self.now is not None
             and self.now < self.per_message_until
         )
 
-    def on_refusal(self, message_id: str, exc: ModelRefused) -> Rejected | None:
-        """Decide whose a refusal is. Returns the message's ``Rejected`` when
-        the verdict stands (it is that message's alone), ``None`` when it is
-        held back, and raises — the account, the breaker opens — otherwise.
-
-        * a second DISTINCT message refused in one fire, or in the window
-          while another is the suspect: the account (and no suspect);
-        * a message refused alone before, or the suspect again once the
-          account has answered since it was refused: its own;
-        * the first refusal in the window: held — the suspect;
-        * anything else: the account, with this message as the suspect.
-
-        Nothing refused in the window is written or charged until its verdict
-        stands (tester, 2026-12-01: an account that died again right after a
-        good probe burned every message within one cool-off)."""
-        key = self.suspect_key(message_id)
-        exc.message_key = key
-        exc.distinct = bool(self.refused_ids - {message_id})
-        self.refused_ids.add(message_id)
-        if exc.distinct:
-            raise exc
-        if message_id in self.known_refused or (
-            self.breaker.get("suspect") == key
-            and firestore_repo.inbox_model_suspect_cleared(self.breaker)
-        ):
-            logger.warning(
-                "a12 %s: refused status=%s %s; read as this message's needs_review, the model "
-                "breaker is left closed", message_id, exc.status,
-                "again (refused alone before)" if message_id in self.known_refused
-                else "again after the account answered",
-            )
-            self.refused[message_id] = exc.status
-            self.call_failed.discard(message_id)  # an answer about this message: an attempt
-            return Rejected(f"The provider refused this message (HTTP {exc.status}).")
-        if self.in_window():
-            outcome = firestore_repo.hold_inbox_model_suspect(key=key, now=self.now)
-            if outcome == firestore_repo.SUSPECT_DISTINCT:
-                exc.distinct = True
-                raise exc
-            if outcome == firestore_repo.SUSPECT_HELD:
-                self.breaker.update(
-                    suspect=key, suspect_since=self.now.isoformat(), suspect_answered_at=None,
-                )
-            self.held.add(message_id)
-            logger.warning(
-                "a12 %s: refused status=%s within one cool-off of a probe that got an answer; "
-                "held back (not written, not charged) until it is known whose it is",
-                message_id, exc.status,
-            )
-            return None
-        raise exc
-
-    def note_answer(self, message_id: str) -> None:
-        """The account answered: evidence about a held suspect, written once."""
-        key = self.suspect_key(message_id)
-        if self.answer_noted or not firestore_repo.answered_inbox_model_suspect(
-            self.breaker, key=key, now=self.now or _utcnow()
-        ):
-            return
-        self.answer_noted = True
-        self.breaker["suspect_answered_at"] = (self.now or _utcnow()).isoformat()
-        try:
-            firestore_repo.note_inbox_model_answer(key=key, now=self.now or _utcnow())
-        except Exception:  # noqa: BLE001 — evidence only; the next answer writes it again
-            logger.exception("a12: could not record an answer against the held suspect")
-
     def triage(self, message_id: str) -> RowFacts | None:
-        """Fetch and summarise one message; ``None`` if it no longer exists,
-        or if it was held back (then it is in :attr:`held`)."""
+        """Fetch and summarise one message; ``None`` if it no longer exists."""
         try:
             message = gmail_client.fetch(self.gmail, message_id)
         except MessageGone:
@@ -1033,17 +952,23 @@ class _Work:
         self.messages_read += 1
         try:
             # A ModelRefused (401/402/403) is the whole account — it abandons
-            # the fire before any row exists — unless :meth:`on_refusal` reads it
-            # as this message's alone, or holds it back.
+            # the fire before any row exists — unless it is read as this
+            # message's alone (:meth:`refusal_is_per_message`).
             verdict: Verdict | Rejected = summarise.summarise(message, llm=self.llm)
             self.model_failures = 0
             self.call_failed.discard(message_id)  # the latest call for an id decides
-            self.note_answer(message_id)
         except ModelRefused as exc:
-            rejected = self.on_refusal(message_id, exc)
-            if rejected is None:
-                return None
-            verdict = rejected
+            if not self.refusal_is_per_message(message_id):
+                raise
+            logger.warning(
+                "a12 %s: refused status=%s %s; read as this message's needs_review, the model "
+                "breaker is left closed", message_id, exc.status,
+                "again (refused alone before)" if message_id in self.known_refused
+                else "within one cool-off of a probe that got an answer",
+            )
+            self.refused[message_id] = exc.status
+            self.call_failed.discard(message_id)  # an answer about this message: an attempt
+            verdict = Rejected(f"The provider refused this message (HTTP {exc.status}).")
         except ModelCallFailed as exc:
             self.model_failures += 1
             if self.model_failures >= MODEL_FAILURE_TRIP:
@@ -1213,7 +1138,7 @@ def fire(
         with sheet_writer.within_deadline(started + budget_seconds):
             _fire_leased(
                 user_id, doc, report, email=email, deadline=started + budget_seconds, now=now,
-                lease=lease, per_message_until=per_message_until, breaker=breaker,
+                lease=lease, per_message_until=per_message_until,
             )
     except LeaseLost:
         # Not a failure and not this fire's to record: the document belongs
@@ -1295,7 +1220,7 @@ def _panel_reason(exc: BaseException) -> str:
 
 def _fire_leased(
     user_id: str, doc: dict, report: FireReport, *, email: str, deadline: float, now: datetime,
-    lease: _Lease, per_message_until: datetime | None = None, breaker: dict | None = None,
+    lease: _Lease, per_message_until: datetime | None = None,
 ) -> None:
     doc = _ensure_sheet_checked(user_id, doc, now, email=email, hold=lease)
     sheet = doc.get("sheet") or {}
@@ -1321,7 +1246,7 @@ def _fire_leased(
         user_id=user_id, gmail=gmail, llm=llm,
         deadline=deadline - reserve,
         address=str((doc.get("gmail") or {}).get("address") or ""),
-        now=now, per_message_until=per_message_until, breaker=dict(breaker or {}),
+        now=now, per_message_until=per_message_until,
     )
     id_map = _read_id_map(user_id, spreadsheet_id, sheets, email=email, hold=lease)
     if id_map is None:
@@ -1341,10 +1266,6 @@ def _fire_leased(
         if not work.take(message_id):
             continue
         facts = work.triage(message_id)
-        if message_id in work.held:
-            # Not written: the checkpoint stays, and the next fire reads it again.
-            checkpoint_advances = False
-            continue
         if facts:
             work.add_new(facts)
 
@@ -1663,8 +1584,6 @@ def _retry(work: _Work, due: list[dict], now: datetime) -> None:
             }
             continue
         facts = work.triage(message_id)
-        if message_id in work.held:
-            continue  # held back: the tracking document stays exactly as it was
         if facts is None:
             work.retry_docs[message_id] = {
                 **_tracking(_placeholder(message_id), attempts=attempts, sheet_row=row),
@@ -1707,17 +1626,15 @@ def _retriage(work: _Work, retriage: dict, spreadsheet_id: str, sheets) -> None:
             break
         worked += 1
         facts = work.triage(message_id)
-        if message_id in work.held or (facts is not None and message_id in work.call_failed):
-            continue  # no answer about it yet: asked again next fire, not given up on
+        if facts is not None and message_id in work.call_failed:
+            continue  # the provider failed: asked again next fire, not given up on
         if facts is None or facts.category == NEEDS_REVIEW:
             skipped.append(message_id)  # the old row stays exactly as it was
             continue
         work.updated_rows[work.id_map[message_id]] = facts
         work.retriaged += 1
     retriage["skipped"] = skipped[-RETRIAGE_SKIP_CAP:]
-    unfinished = worked < len(pending) or any(
-        m in work.call_failed or m in work.held for m in pending
-    )
+    unfinished = worked < len(pending) or any(m in work.call_failed for m in pending)
     retriage["state"] = RETRIAGE_RUNNING if unfinished else RETRIAGE_DONE
 
 
@@ -2080,9 +1997,6 @@ def _backfill(work: _Work, backfill: dict, now: datetime) -> None:
                 break
             if work.take(message_id):
                 facts = work.triage(message_id)
-                if message_id in work.held:
-                    page_complete = False  # the cursor stays; the page is listed again
-                    break
                 if facts:
                     work.add_new(facts)
             handled += 1
