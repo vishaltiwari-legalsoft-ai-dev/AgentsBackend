@@ -72,14 +72,27 @@ class FakeStore:
     def get_inbox_model_breaker(self):
         return copy.deepcopy(self.model_breaker)
 
-    def open_inbox_model_breaker(self, *, now, until, reason, status, probe_result=None):
-        """The real write, through the real (pure) rule for ``since``."""
+    def open_inbox_model_breaker(self, *, now, until, reason, status, probe_result=None, **suspect):
+        """The real write, through the real (pure) rules for ``since`` and the suspect."""
         self.model_breaker = firestore_repo.opened_inbox_model_breaker(
             self.model_breaker, now=now, until=until, reason=reason, status=status,
-            probe_result=probe_result,
+            probe_result=probe_result, **suspect,
         )
         self.events.append("breaker:open")
         return copy.deepcopy(self.model_breaker)
+
+    def hold_inbox_model_suspect(self, *, key, now):
+        outcome, patch = firestore_repo.held_inbox_model_suspect(self.model_breaker, key=key, now=now)
+        if patch:
+            self.model_breaker = {**(self.model_breaker or {}), **patch}
+        self.events.append(f"breaker:hold:{outcome}")
+        return outcome
+
+    def note_inbox_model_answer(self, *, key, now):
+        patch = firestore_repo.answered_inbox_model_suspect(self.model_breaker, key=key, now=now)
+        if patch:
+            self.model_breaker = {**(self.model_breaker or {}), **patch}
+            self.events.append("breaker:answered")
 
     def claim_inbox_model_probe(self, *, now, until):
         """One claim per cool-off, by the real rule."""
@@ -410,7 +423,7 @@ STORE_SEAMS = (
     "take_inbox_lease", "renew_inbox_lease", "release_inbox_lease",
     "list_connected_inbox_user_ids",
     "get_inbox_model_breaker", "open_inbox_model_breaker", "claim_inbox_model_probe",
-    "close_inbox_model_breaker",
+    "close_inbox_model_breaker", "hold_inbox_model_suspect", "note_inbox_model_answer",
 )
 
 
@@ -3568,6 +3581,9 @@ def test_a_402_on_the_first_message_writes_no_row_charges_no_attempt_and_opens_t
         "open": True, "open_until": (NOW + MODEL_COOLOFF).isoformat(), "since": NOW.isoformat(),
         "reason": report.error, "status": 402, "last_refusal_at": NOW.isoformat(),
         "probe_at": None, "probe_result": None, "closed_at": None,
+        # The message that opened it: a probe that then answers is evidence about it.
+        "suspect": f"{pipeline.user_label(UID)}:a", "suspect_since": NOW.isoformat(),
+        "suspect_answered_at": None,
     }
     assert "a12 model breaker OPEN: status=402" in caplog.text
     assert SHARED_KEY not in caplog.text and UID not in caplog.text
@@ -3882,19 +3898,31 @@ def test_the_probe_is_as_large_as_any_real_call_and_goes_through_the_same_model(
 def test_a_refusal_within_a_cool_off_of_a_good_probe_is_that_messages_row_not_a_new_pause(
     connected, mailbox, sheet, scripted, caplog
 ):
+    """One email a policy will not take, beside mail that is answered: held
+    (unwritten, uncharged) the first time; refused again after the account
+    answered, its own needs_review row. Every other inbox keeps polling."""
     _closed_by_a_probe(connected, NOW - timedelta(minutes=1))
     scripted.refuse["POISON"] = _provider_error(403)  # a shape moderation detection does not know
     mailbox.messages = {"p": _message("p", subject="POISON"), "b": _message("b")}
     mailbox.history_added = ["p", "b"]
     with caplog.at_level(_logging.WARNING):
         report = pipeline.fire(UID, email=EMAIL, now=NOW)
-    assert report.ok is True and report.model_refused is False and report.new_rows == 2
+    assert report.ok is True and report.model_refused is False and report.new_rows == 1
     assert connected.model_breaker["open"] is False, "every other inbox keeps polling"
+    assert f"{UID}__p" not in connected.messages, "held: not written, not charged"
+    assert connected.messages[f"{UID}__b"]["status"] == "ok"
+    assert connected.connections[UID]["checkpoint"]["history_id"] == "800", "held back: re-read"
+    assert connected.model_breaker["suspect"].endswith(":p")
+    assert connected.model_breaker["suspect_answered_at"], "b's answer is evidence about p"
+    assert "held back" in caplog.text
+
+    report = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert report.ok is True and report.new_rows == 1 and report.model_refused is False
     poison = connected.messages[f"{UID}__p"]
     assert (poison["status"], poison["attempts"], poison["retry_due"]) == ("needs_review", 1, True)
     assert poison["refused_status"] == 403
-    assert connected.messages[f"{UID}__b"]["status"] == "ok"
-    assert connected.connections[UID]["checkpoint"]["history_id"] == "900", "the fire continued"
+    assert connected.connections[UID]["checkpoint"]["history_id"] == "900", "now it moves"
+    assert [row[ID] for row in sheet.inserted] == ["b", "p"], "each once"
     decision = [r.getMessage() for r in caplog.records if "left closed" in r.getMessage()]
     assert len(decision) == 1 and "refused status=403" in decision[0]
 
@@ -4029,3 +4057,57 @@ def test_three_rows_a_policy_keeps_rejecting_never_trip_the_fire_or_block_new_ma
     assert report.ok is True and report.new_rows == 1, report.error
     assert sheet.inserted[0][ID] == "a1"
     assert all(connected.messages[f"{UID}__p{i}"]["attempts"] == 1 for i in (1, 2, 3))
+
+
+
+def test_an_account_that_dies_again_right_after_a_good_probe_writes_and_charges_nothing(
+    connected, mailbox, sheet, scripted
+):
+    """Tester, 2026-12-01: the probe fits, then EVERY call is refused (a low
+    balance shared by all agents). The first refusal is held; the second
+    distinct one is the account: the breaker opens, the checkpoint holds, and
+    nothing is written blank or charged."""
+    _closed_by_a_probe(connected, NOW - timedelta(minutes=1))
+    scripted.error = _provider_error(402)
+    mailbox.messages = {f"m{i}": _message(f"m{i}") for i in range(1, 6)}
+    mailbox.history_added = [f"m{i}" for i in range(1, 6)]
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.model_refused is True and report.ok is False
+    assert scripted.invocations == 2 and mailbox.fetched == ["m1", "m2"]
+    assert connected.messages == {} and sheet.inserted == []
+    assert connected.connections[UID]["checkpoint"]["history_id"] == "800"
+    assert connected.model_breaker["open"] is True and connected.model_breaker["suspect"] is None
+
+
+def test_a_second_distinct_refusal_in_the_window_in_another_inbox_is_the_account_too(
+    connected, mailbox, sheet, scripted
+):
+    _closed_by_a_probe(connected, NOW - timedelta(minutes=1))
+    connected.model_breaker.update(suspect="someone-else:x1", suspect_since=NOW.isoformat())
+    scripted.error = _provider_error(402)
+    mailbox.messages = {"m1": _message("m1")}
+    mailbox.history_added = ["m1"]
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.model_refused is True and connected.model_breaker["open"] is True
+    assert connected.messages == {} and sheet.inserted == []
+
+
+def test_a_lone_poison_email_on_a_quiet_night_stops_looping_once_a_probe_answers(
+    connected, mailbox, sheet, scripted
+):
+    """No other mail anywhere to vouch for the account: the email that opened
+    the breaker is the suspect, and the probe that answers after it is the
+    evidence — its next refusal is its own row, not another pause."""
+    scripted.refuse["POISON"] = _provider_error(403)
+    mailbox.messages = {"p": _message("p", subject="POISON")}
+    mailbox.history_added = ["p"]
+    first = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert first.model_refused is True and connected.model_breaker["suspect"].endswith(":p")
+
+    due = NOW + MODEL_COOLOFF
+    assert pipeline.model_gate(due).open is False, "the probe answers"
+    report = pipeline.fire(UID, email=EMAIL, now=due + timedelta(minutes=1))
+    assert report.ok is True and report.model_refused is False and report.new_rows == 1
+    poison = connected.messages[f"{UID}__p"]
+    assert (poison["attempts"], poison["refused_status"]) == (1, 403)
+    assert connected.model_breaker["open"] is False

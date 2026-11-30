@@ -1326,3 +1326,25 @@ def test_a_gate_that_loses_the_probe_claim_never_probes(world, monkeypatch):
     gate = pipeline.model_gate(clock.t)
     assert gate.open is True and gate.probed is False
     assert router.calls == [], "the loser of the claim made a model call"
+
+
+
+def test_an_account_that_dies_again_right_after_a_good_probe_burns_no_rows(world):
+    """Tester, 2026-12-01 (ported): the probe gets an answer, then EVERY real
+    call is refused. No message may be written blank or charged, however many
+    fires pass: each window's second distinct refusal re-opens the breaker."""
+    store, boxes, sheets, router, clock = world
+    store.open_inbox_model_breaker(now=NOW, until=NOW + timedelta(seconds=900), reason="r", status=402)
+    router.mode = "ok"  # the probe gets an answer ...
+    router.per_subject["Paralegal"] = (402, {"error": {"code": 402, "message": "Insufficient credits"}})
+    boxes["ua"].arrive("m1", "m2", "m3", "m4", "m5")
+    report = []
+    for minutes in (15, 20, 25, 30, 35):
+        clock.t = NOW + timedelta(minutes=minutes)
+        status, body = _walk_cron()
+        docs = {k.split("__")[1]: (d["status"], d["attempts"], d.get("retry_due"))
+                for k, d in store.messages.items()}
+        report.append((minutes, status, bool((store.model_breaker or {}).get("open")),
+                       len(_walk_ids(sheets["sheet-ua"])), docs))
+    assert not [r for r in report if r[3] or r[4]], "\n".join(map(str, report))
+    assert store.connections["ua"]["checkpoint"]["history_id"] == "800"

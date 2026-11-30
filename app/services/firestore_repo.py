@@ -2126,17 +2126,78 @@ def get_inbox_model_breaker() -> Optional[dict[str, Any]]:
     return doc.to_dict() if doc.exists else None
 
 
+#: ``suspect`` on the breaker document (2026-12-01): the ONE message whose
+#: refusal is not yet known to be its own or the account's, as
+#: ``"<user handle>:<gmail message id>"``. Its verdict stands — it is read as
+#: that message's alone — only once the account has answered since it was
+#: refused (``suspect_answered_at``: another message got an answer; or a probe
+#: closed the breaker after ``suspect_since``). A second distinct message
+#: refused in the post-probe window is the account, and clears it.
+_KEEP_SUSPECT = object()
+SUSPECT_HELD = "held"
+SUSPECT_SAME = "same"
+SUSPECT_DISTINCT = "distinct"
+
+
+def inbox_model_suspect_cleared(current: Optional[dict[str, Any]]) -> bool:
+    """Has the account answered since the suspect was refused — another
+    message, or a probe that closed the breaker after it? Pure."""
+    doc = current or {}
+    since = _parse_moment(doc.get("suspect_since"))
+    if not doc.get("suspect") or since is None:
+        return False
+    if doc.get("suspect_answered_at"):
+        return True
+    closed = _parse_moment(doc.get("closed_at"))
+    return closed is not None and doc.get("probe_result") == "ok" and closed > since
+
+
+def held_inbox_model_suspect(
+    current: Optional[dict[str, Any]], *, key: str, now: datetime,
+) -> tuple[str, Optional[dict[str, Any]]]:
+    """``(outcome, patch)`` for a refusal of ``key`` inside the post-probe
+    window: the first becomes the suspect (``held``); the suspect again is
+    ``same``; any other message is ``distinct`` — the account. Pure."""
+    suspect = (current or {}).get("suspect")
+    if not suspect:
+        return SUSPECT_HELD, {
+            "suspect": key, "suspect_since": now.isoformat(), "suspect_answered_at": None,
+        }
+    return (SUSPECT_SAME if suspect == key else SUSPECT_DISTINCT), None
+
+
+def answered_inbox_model_suspect(
+    current: Optional[dict[str, Any]], *, key: str, now: datetime,
+) -> Optional[dict[str, Any]]:
+    """The patch that records the account answering ``key`` while another
+    message is the suspect, or ``None`` when there is nothing to record. Pure."""
+    doc = current or {}
+    if doc.get("suspect") and doc.get("suspect") != key and not doc.get("suspect_answered_at"):
+        return {"suspect_answered_at": now.isoformat()}
+    return None
+
+
 def opened_inbox_model_breaker(
     current: Optional[dict[str, Any]], *, now: datetime, until: datetime, reason: str,
-    status: Optional[int], probe_result: Optional[str] = None,
+    status: Optional[int], probe_result: Optional[str] = None, suspect: Any = _KEEP_SUSPECT,
 ) -> dict[str, Any]:
     """The document an open (or a re-arm) writes, pure for the same reason as
     :func:`inbox_model_breaker_state`. ``since`` is the start of the episode:
     kept when the breaker was already open, so a re-armed breaker still says
-    when the outage began."""
+    when the outage began. ``suspect`` is the message that opened it (so a
+    probe that then answers is evidence about that message), ``None`` to
+    clear it (the account itself was proven down), or left as it was."""
     doc = current or {}
     since = doc.get("since") if doc.get("open") and doc.get("since") else now.isoformat()
+    if suspect is _KEEP_SUSPECT:
+        suspect_fields = {k: doc.get(k) for k in ("suspect", "suspect_since", "suspect_answered_at")}
+    else:
+        suspect_fields = {
+            "suspect": suspect, "suspect_since": now.isoformat() if suspect else None,
+            "suspect_answered_at": None,
+        }
     return {
+        **suspect_fields,
         "open": True,
         "open_until": until.isoformat(),
         "since": since,
@@ -2151,7 +2212,7 @@ def opened_inbox_model_breaker(
 
 def open_inbox_model_breaker(
     *, now: datetime, until: datetime, reason: str, status: Optional[int],
-    probe_result: Optional[str] = None,
+    probe_result: Optional[str] = None, suspect: Any = _KEEP_SUSPECT,
 ) -> dict[str, Any]:
     """Open the global a12 model breaker until ``until`` — or re-arm it, keeping
     the episode's ``since`` — read and written in ONE transaction so two fires
@@ -2167,12 +2228,48 @@ def open_inbox_model_breaker(
         snap = ref.get(transaction=txn)
         written = opened_inbox_model_breaker(
             snap.to_dict() if snap.exists else None, now=now, until=until, reason=reason,
-            status=status, probe_result=probe_result,
+            status=status, probe_result=probe_result, suspect=suspect,
         )
         txn.set(ref, {**written, "updated_at": _now()})
         return written
 
     return _apply(transaction)
+
+
+def hold_inbox_model_suspect(*, key: str, now: datetime) -> str:
+    """:func:`held_inbox_model_suspect`, read and written in ONE transaction,
+    so two fires refused at once cannot both become "the only one"."""
+    ref = _inbox_model_breaker_ref()
+    transaction = _db().transaction()
+
+    @firestore.transactional
+    def _apply(txn) -> str:
+        snap = ref.get(transaction=txn)
+        outcome, patch = held_inbox_model_suspect(
+            snap.to_dict() if snap.exists else None, key=key, now=now,
+        )
+        if patch:
+            txn.set(ref, {**patch, "updated_at": _now()}, merge=True)
+        return outcome
+
+    return _apply(transaction)
+
+
+def note_inbox_model_answer(*, key: str, now: datetime) -> None:
+    """:func:`answered_inbox_model_suspect`, in ONE transaction."""
+    ref = _inbox_model_breaker_ref()
+    transaction = _db().transaction()
+
+    @firestore.transactional
+    def _apply(txn) -> None:
+        snap = ref.get(transaction=txn)
+        patch = answered_inbox_model_suspect(
+            snap.to_dict() if snap.exists else None, key=key, now=now,
+        )
+        if patch:
+            txn.set(ref, {**patch, "updated_at": _now()}, merge=True)
+
+    _apply(transaction)
 
 
 def claim_inbox_model_probe(*, now: datetime, until: datetime) -> bool:
