@@ -76,6 +76,8 @@ CRITICAL_BALANCE_USD = 1.0
 SERPER_WARN_CREDITS = 500
 
 LEVEL_OK, LEVEL_WARN, LEVEL_CRITICAL, LEVEL_UNKNOWN = "ok", "warn", "critical", "unknown"
+#: A reading reported for the record that never drives the overall level.
+LEVEL_INFO = "info"
 #: ``unknown`` ranks below ``warn``: an invisible balance is the configured
 #: state and must never outrank a real warning in the overall level.
 _SEVERITY = {LEVEL_OK: 0, LEVEL_UNKNOWN: 1, LEVEL_WARN: 2, LEVEL_CRITICAL: 3}
@@ -194,8 +196,15 @@ def openrouter_balance(now: dt.datetime | None = None) -> dict:
 
 
 def gemini_reachability() -> dict:
-    """Does the native Gemini key still get answers? One output token."""
-    out: dict[str, Any] = {"provider": "gemini", "http": None, "level": LEVEL_OK, "reason": ""}
+    """Does the native Gemini key still get answers? One output token.
+
+    Informational only (``level=info``, logged at INFO, never part of the
+    overall level): GEO polls Gemini through OpenRouter, the native key is
+    only a fallback, and the owner decided (2026-12-01) not to restore Google
+    billing — so a 402 here is a known, accepted state, not a morning email.
+    ``gemini_native`` and ``http`` still say exactly what Google answered."""
+    out: dict[str, Any] = {"provider": "gemini", "gemini_native": "not_configured",
+                           "http": None, "level": LEVEL_INFO, "reason": ""}
     key = runtime_config.get("gemini_api_key")
     if not key:
         out["reason"] = "not configured"
@@ -212,13 +221,15 @@ def gemini_reachability() -> dict:
         )
         out["http"] = resp.status_code
     except Exception as exc:  # noqa: BLE001
-        out.update(level=LEVEL_WARN, reason=f"unreachable ({type(exc).__name__})")
+        out.update(gemini_native="unreachable", reason=f"unreachable ({type(exc).__name__})")
         return out
-    if resp.status_code != 200:
-        # GEO polls Gemini through OpenRouter first, so a dead native key is a
-        # lost fallback, not an outage: warn, and name the status.
-        why = "billing — Google answered Payment Required" if resp.status_code == 402 else "refused"
-        out.update(level=LEVEL_WARN, reason=f"HTTP {resp.status_code} ({why})")
+    if resp.status_code == 200:
+        out["gemini_native"] = "ok"
+    elif resp.status_code == 402:
+        out.update(gemini_native="billing_disabled",
+                   reason="HTTP 402 (Google answered Payment Required)")
+    else:
+        out.update(gemini_native="refused", reason=f"HTTP {resp.status_code} (refused)")
     return out
 
 
@@ -264,7 +275,7 @@ def log_line(reading: dict) -> str:
     ``key=value`` pairs, no spaces inside a value, no key material ever."""
     fields = ["provider", "key_source", "balance_visible", "remaining_usd",
               "usage_daily_usd", "usage_weekly_usd", "usage_monthly_usd",
-              "daily_spend_usd", "days_left", "credits", "http", "level"]
+              "daily_spend_usd", "days_left", "gemini_native", "credits", "http", "level"]
     parts = [f"{f}={_fmt(reading.get(f))}" for f in fields if f in reading]
     if reading.get("reason"):
         parts.append(f'reason="{reading["reason"]}"')
@@ -273,7 +284,8 @@ def log_line(reading: dict) -> str:
 
 def check(now: dt.datetime | None = None) -> dict:
     """Read every provider, log one line each, return the readings and the
-    worst level among them."""
+    worst level among the ones that drive it (OpenRouter and Serper — an
+    ``info`` reading is reported, never ranked)."""
     readings = [openrouter_balance(now), gemini_reachability(), serper_reachability()]
     for reading in readings:
         level = reading["level"]
@@ -282,5 +294,6 @@ def check(now: dt.datetime | None = None) -> dict:
         log = (logger.error if level == LEVEL_CRITICAL
                else logger.warning if level == LEVEL_WARN else logger.info)
         log("%s", log_line(reading))
-    worst = max((r["level"] for r in readings), key=_SEVERITY.__getitem__)
+    worst = max((r["level"] for r in readings if r["level"] != LEVEL_INFO),
+                key=_SEVERITY.__getitem__)
     return {"level": worst, "providers": {r["provider"]: r for r in readings}}
