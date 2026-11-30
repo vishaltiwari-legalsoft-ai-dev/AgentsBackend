@@ -36,6 +36,7 @@ from typing import Callable
 import httpx
 
 from app.services import runtime_config
+from app.services.openrouter import log_provider_error
 
 from seo_geo_agent.sources import domain_of
 
@@ -547,6 +548,8 @@ def poll_openrouter(engine: str, prompt: str, key: str) -> EngineAnswer:
         )
         answer.latency_ms = int((time.monotonic() - started) * 1000)
         if resp.status_code != 200:
+            # the shared credit/auth signal (app.services.openrouter)
+            log_provider_error(resp.status_code, agent="a10", surface=f"geo_engine:{engine}")
             answer.error = f"HTTP {resp.status_code}: {resp.text[:200]}"
             return answer
         data = resp.json()

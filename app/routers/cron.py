@@ -28,7 +28,7 @@ import logging
 import os
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.security import require_creator
 from app.services import cron_registry, provider_balance
@@ -93,22 +93,19 @@ PROVIDER_BALANCE_CRON_KEY_ENV = "PROVIDER_BALANCE_CRON_KEY"
     "provider_balance log line the alert policy reads, and a trail row per "
     "probe would count as a usage session on the Home dashboard"
 )
-def provider_balance_check(request: Request, response: Response) -> dict:
-    """Daily spend guard: OpenRouter balance and runway, Gemini and Serper reach.
+def provider_balance_check(request: Request) -> dict:
+    """Daily spend guard: OpenRouter usage, Gemini and Serper reachability.
 
     Writes ONE ``provider_balance provider=… level=…`` log line per provider
-    (see ``app.services.provider_balance``) — the alert is a log-based metric
-    on those lines, not this status code. The status says whether the guard
-    could SEE: 200 when every reading succeeded (whatever the level), 502 when
-    the OpenRouter balance could not be read (``level=unknown``) — a guard
-    that is blind must not look healthy to the scheduler either.
+    (see ``app.services.provider_balance``) — alerts are log-based metrics on
+    those lines and on the callers' ``provider_error`` lines, never on this
+    status code. Always 200 once authenticated: the OpenRouter balance is not
+    visible with the one uncapped key (``level=unknown balance_visible=false``),
+    and that configured state must not page.
     """
     expected = os.environ.get(PROVIDER_BALANCE_CRON_KEY_ENV, "")
     if not expected:
         raise HTTPException(status_code=503, detail=f"{PROVIDER_BALANCE_CRON_KEY_ENV} not configured")
     if not hmac.compare_digest(request.headers.get("x-cron-key", ""), expected):
         raise HTTPException(status_code=403, detail="Bad cron key")
-    report = provider_balance.check()
-    if report["providers"]["openrouter"]["level"] == provider_balance.LEVEL_UNKNOWN:
-        response.status_code = 502
-    return report
+    return provider_balance.check()

@@ -512,17 +512,19 @@ def test_the_outage_sentence_is_bounded(monkeypatch, as_user):
 # --------------------------------------------------------------------------- #
 # The provider spend guard — POST /api/cron/provider-balance
 #
-# The OpenRouter balance ran out 11-24 → 11-30 with no alert. Fully offline:
-# httpx is stubbed at the provider_balance seam, keys are fakes, and nothing
-# here can reach OpenRouter, Google or Serper.
+# One uncapped OpenRouter key, no management key: the balance is not visible,
+# and that configured state must not page (the 402 lines do). Fully offline:
+# httpx is stubbed at the provider_balance seam and nothing here can reach
+# OpenRouter, Google or Serper.
 # --------------------------------------------------------------------------- #
 
 BALANCE_CRON_KEY = "test-provider-balance-cron-key"
 FAKE_OR_KEY = "sk-or-test-not-a-real-key"
-FAKE_MGMT_KEY = "sk-or-mgmt-test-not-a-real-key"
 ENV_OR_KEY = "sk-or-env-test-not-a-real-key"
-# A Wednesday, 12:00 UTC on the 15th: 2.5 days into the week, 14.5 into the month.
+# A Wednesday, 12:00 UTC on the 16th: 2.5 days into the week, 15.5 into the month.
 NOON_WED = _dt.datetime(2026, 12, 16, 12, 0, tzinfo=_dt.timezone.utc)
+KEY_USAGE = {"limit": None, "limit_remaining": None,
+             "usage_daily": 4.0, "usage_weekly": 10.0, "usage_monthly": 29.0}
 
 
 class _Resp:
@@ -541,11 +543,7 @@ def providers(monkeypatch):
     """Stub every provider endpoint; tests edit ``routes`` to script answers.
     Records each request (url, headers) so key handling can be asserted."""
     routes: dict[str, Any] = {
-        provider_balance.OPENROUTER_KEY_URL: _Resp(200, {"data": {
-            "limit": None, "limit_remaining": None,
-            "usage_daily": 4.0, "usage_weekly": 10.0, "usage_monthly": 29.0}}),
-        provider_balance.OPENROUTER_CREDITS_URL: _Resp(200, {"data": {
-            "total_credits": 100.0, "total_usage": 40.0}}),
+        provider_balance.OPENROUTER_KEY_URL: _Resp(200, {"data": dict(KEY_USAGE)}),
         provider_balance.SERPER_ACCOUNT_URL: _Resp(200, {"balance": 2500, "rateLimit": 50}),
         "generativelanguage": _Resp(200, {"candidates": []}),
     }
@@ -567,7 +565,6 @@ def providers(monkeypatch):
     monkeypatch.setattr(runtime_config.settings, "openrouter_api_key", ENV_OR_KEY)
     from seo_geo_agent import sources
     monkeypatch.setattr(sources, "_serper_key", lambda: "serper-test-key")
-    monkeypatch.setenv(provider_balance.MANAGEMENT_KEY_ENV, FAKE_MGMT_KEY)
     monkeypatch.setenv("PROVIDER_BALANCE_CRON_KEY", BALANCE_CRON_KEY)
     return routes, seen, keys
 
@@ -587,49 +584,56 @@ def test_a_quiet_monday_morning_cannot_shrink_the_rate_below_a_day():
     (60.0, 15.0, "ok"),
     (30.0, 7.0, "warn"),
     (10.0, 2.0, "critical"),
-    (0.5, None, "critical"),     # spend collapses once calls 402; the balance does not lie
+    (0.5, None, "critical"),
     (None, None, "unknown"),
 ])
 def test_level_thresholds(remaining, days, level):
     assert provider_balance.level_for(remaining, days) == level
 
 
-def test_the_account_balance_and_runway_are_read(providers):
+def test_an_uncapped_key_reports_usage_with_the_balance_honestly_invisible(providers):
     reading = provider_balance.openrouter_balance(NOON_WED)
-    assert reading["remaining_usd"] == 60.0 and reading["source"] == "credits"
+    assert (reading["level"], reading["balance_visible"], reading["remaining_usd"]) == (
+        "unknown", False, None)
+    assert (reading["usage_daily_usd"], reading["usage_weekly_usd"],
+            reading["usage_monthly_usd"]) == (4.0, 10.0, 29.0)
     assert reading["daily_spend_usd"] == pytest.approx(4.0)
-    assert reading["days_left"] == pytest.approx(15.0)
-    assert reading["level"] == "ok"
+    line = provider_balance.log_line(reading)
+    assert "level=unknown" in line and "balance_visible=false" in line
+    assert "key_source=app_config" in line and "usage_monthly_usd=29.00" in line
 
 
-def test_credits_are_read_with_the_management_key_and_the_key_with_the_api_key(providers):
+def test_only_the_key_endpoint_is_read_no_account_balance_call(providers):
     _routes, seen, _keys = providers
     provider_balance.openrouter_balance(NOON_WED)
-    auth = {url: h.get("Authorization") for url, h in seen}
-    assert auth[provider_balance.OPENROUTER_KEY_URL] == f"Bearer {FAKE_OR_KEY}"
-    assert auth[provider_balance.OPENROUTER_CREDITS_URL] == f"Bearer {FAKE_MGMT_KEY}"
+    assert [u for u, _h in seen if "openrouter" in u] == [provider_balance.OPENROUTER_KEY_URL]
+    assert not hasattr(provider_balance, "MANAGEMENT_KEY_ENV")
+
+
+def test_a_key_that_does_carry_a_limit_gets_a_runway(providers):
+    routes, _seen, _keys = providers
+    routes[provider_balance.OPENROUTER_KEY_URL] = _Resp(200, {"data": {
+        **KEY_USAGE, "limit": 50.0, "limit_remaining": 12.0}})
+    reading = provider_balance.openrouter_balance(NOON_WED)
+    assert (reading["balance_visible"], reading["remaining_usd"]) == (True, 12.0)
+    assert reading["level"] == "warn"            # 12 / 4 a day = 3 days
 
 
 def test_the_balance_is_read_on_the_key_the_model_calls_spend_from(providers):
     """Prod held two OpenRouter keys: the app_config override (what every
-    model call resolves) and a different env key. The guard must read the
-    override, and say so, without ever printing either."""
+    model call resolves) and a different env key."""
     _routes, seen, _keys = providers
     reading = provider_balance.openrouter_balance(NOON_WED)
-    key_auth = dict(seen)[provider_balance.OPENROUTER_KEY_URL]["Authorization"]
-    assert key_auth == f"Bearer {FAKE_OR_KEY}"
+    assert dict(seen)[provider_balance.OPENROUTER_KEY_URL]["Authorization"] == f"Bearer {FAKE_OR_KEY}"
     assert reading["key_source"] == "app_config"
-    assert "key_source=app_config" in provider_balance.log_line(reading)
 
 
 def test_with_the_override_cleared_the_env_key_is_read(providers):
-    """The planned move to Secret Manager clears the Firestore field."""
     _routes, seen, keys = providers
     del keys["openrouter_api_key"]
     reading = provider_balance.openrouter_balance(NOON_WED)
-    key_auth = dict(seen)[provider_balance.OPENROUTER_KEY_URL]["Authorization"]
-    assert key_auth == f"Bearer {ENV_OR_KEY}"
-    assert reading["key_source"] == "env" and reading["level"] == "ok"
+    assert dict(seen)[provider_balance.OPENROUTER_KEY_URL]["Authorization"] == f"Bearer {ENV_OR_KEY}"
+    assert reading["key_source"] == "env"
 
 
 def test_no_key_anywhere_is_critical_and_says_which_layer(providers, monkeypatch):
@@ -640,29 +644,14 @@ def test_no_key_anywhere_is_critical_and_says_which_layer(providers, monkeypatch
     assert (reading["level"], reading["key_source"]) == ("critical", "none")
 
 
-def test_the_tighter_of_key_limit_and_account_balance_wins(providers):
-    routes, _seen, _keys = providers
-    routes[provider_balance.OPENROUTER_KEY_URL] = _Resp(200, {"data": {
-        "limit": 50.0, "limit_remaining": 12.0, "usage_weekly": 10.0, "usage_monthly": 29.0}})
-    reading = provider_balance.openrouter_balance(NOON_WED)
-    assert (reading["remaining_usd"], reading["source"]) == (12.0, "key_limit")
-    assert reading["level"] == "warn"            # 12 / 4 a day = 3 days
-
-
-def test_a_balance_nobody_can_read_is_unknown_never_ok(providers, monkeypatch):
-    routes, _seen, _keys = providers
-    monkeypatch.delenv(provider_balance.MANAGEMENT_KEY_ENV)
-    routes[provider_balance.OPENROUTER_CREDITS_URL] = _Resp(
-        403, {"error": {"message": "Only management keys can perform this operation"}})
-    reading = provider_balance.openrouter_balance(NOON_WED)
-    assert reading["level"] == "unknown" and reading["remaining_usd"] is None
-    assert "HTTP 403" in reading["reason"] and "OPENROUTER_MANAGEMENT_KEY" in reading["reason"]
-
-
-def test_a_rejected_api_key_is_critical(providers):
+def test_a_rejected_api_key_is_critical_and_writes_the_provider_error_line(providers, caplog):
     routes, _seen, _keys = providers
     routes[provider_balance.OPENROUTER_KEY_URL] = _Resp(401, {"error": {}})
-    assert provider_balance.openrouter_balance(NOON_WED)["level"] == "critical"
+    with caplog.at_level("ERROR", logger="agentos.openrouter"):
+        reading = provider_balance.openrouter_balance(NOON_WED)
+    assert reading["level"] == "critical"
+    assert "provider_error provider=openrouter status=401 agent=platform surface=provider_balance" in [
+        r.getMessage() for r in caplog.records]
 
 
 def test_a_dead_native_gemini_key_is_a_warning_with_its_status(providers):
@@ -699,17 +688,24 @@ def test_a_transport_failure_never_puts_request_detail_in_the_reason(providers):
     assert "ConnectError" in reading["reason"] and FAKE_OR_KEY not in reading["reason"]
 
 
-def test_the_log_line_is_structured_and_carries_no_key(providers, caplog):
+def test_an_invisible_balance_never_logs_above_info(providers, caplog):
     with caplog.at_level("INFO", logger="agentos.provider_balance"):
         report = provider_balance.check(NOON_WED)
-    lines = [r.getMessage() for r in caplog.records if r.name == "agentos.provider_balance"]
-    assert len(lines) == 3 and all(line.startswith("provider_balance provider=") for line in lines)
-    openrouter = next(line for line in lines if "provider=openrouter" in line)
-    assert "remaining_usd=60.00" in openrouter and "days_left=15.00" in openrouter
-    assert openrouter.endswith("level=ok")
-    for secret in (FAKE_OR_KEY, ENV_OR_KEY, FAKE_MGMT_KEY, "gem-test-key", "serper-test-key"):
-        assert all(secret not in line for line in lines)
-    assert report["level"] == "ok"
+    records = [r for r in caplog.records if r.name == "agentos.provider_balance"]
+    assert len(records) == 3
+    assert all(r.getMessage().startswith("provider_balance provider=") for r in records)
+    openrouter = next(r for r in records if "provider=openrouter" in r.getMessage())
+    assert openrouter.levelname == "INFO" and openrouter.getMessage().endswith(
+        'reason="balance not visible: the key has no credit limit"')
+    for secret in (FAKE_OR_KEY, ENV_OR_KEY, "gem-test-key", "serper-test-key"):
+        assert all(secret not in r.getMessage() for r in records)
+    assert report["level"] == "unknown"          # nothing worse than the configured state
+
+
+def test_a_real_warning_outranks_an_invisible_balance(providers):
+    routes, _seen, _keys = providers
+    routes["generativelanguage"] = _Resp(402, None)
+    assert provider_balance.check(NOON_WED)["level"] == "warn"
 
 
 def test_the_cron_endpoint_is_guarded_by_its_own_key(providers):
@@ -724,26 +720,13 @@ def test_the_cron_endpoint_fails_closed_without_a_configured_key(providers, monk
                        headers={"x-cron-key": ""}).status_code == 503
 
 
-def test_the_cron_endpoint_reports_the_readings(providers):
-    routes, _seen, _keys = providers
-    routes[provider_balance.OPENROUTER_CREDITS_URL] = _Resp(200, {"data": {
-        "total_credits": 100.0, "total_usage": 95.0}})
+def test_the_cron_endpoint_answers_200_with_the_balance_invisible(providers):
     resp = client.post("/api/cron/provider-balance",
                        headers={"x-cron-key": BALANCE_CRON_KEY})
     assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert body["providers"]["openrouter"]["remaining_usd"] == 5.0
-    assert body["level"] == "critical"           # ~1 day of runway left
-    assert body["providers"]["openrouter"]["key_source"] == "app_config"
-    for secret in (FAKE_OR_KEY, ENV_OR_KEY, FAKE_MGMT_KEY):
+    openrouter = resp.json()["providers"]["openrouter"]
+    assert (openrouter["level"], openrouter["balance_visible"], openrouter["key_source"]) == (
+        "unknown", False, "app_config")
+    assert resp.json()["providers"]["serper"]["credits"] == 2500
+    for secret in (FAKE_OR_KEY, ENV_OR_KEY):
         assert secret not in resp.text
-
-
-def test_a_blind_guard_answers_502(providers, monkeypatch):
-    routes, _seen, _keys = providers
-    monkeypatch.delenv(provider_balance.MANAGEMENT_KEY_ENV)
-    routes[provider_balance.OPENROUTER_CREDITS_URL] = _Resp(403, None)
-    resp = client.post("/api/cron/provider-balance",
-                       headers={"x-cron-key": BALANCE_CRON_KEY})
-    assert resp.status_code == 502
-    assert resp.json()["providers"]["openrouter"]["level"] == "unknown"

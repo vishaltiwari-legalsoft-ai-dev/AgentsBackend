@@ -867,3 +867,17 @@ def test_gemini_without_a_key_still_fails_loudly_and_sends_nothing(monkeypatch):
     assert ans.error == "no API key configured"
     assert ans.text == ""
     assert seen == []
+
+
+def test_an_openrouter_credit_failure_writes_the_shared_provider_error_line(monkeypatch, caplog):
+    """GEO calls OpenRouter with its own httpx request, so it emits the shared
+    line itself: the first 402 from any agent is what pages."""
+    monkeypatch.setattr(geo_engines, "engine_key", lambda e: "")
+    monkeypatch.setattr(geo_engines, "openrouter_key", lambda: "or-key")
+    patch_post(monkeypatch, FakeResp(402, text="Insufficient credits"))
+    with caplog.at_level("ERROR", logger="agentos.openrouter"):
+        ans = geo_engines.poll_engine("gemini", "q")
+    assert ans.error == "HTTP 402: Insufficient credits"
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("provider_error")]
+    assert lines == ["provider_error provider=openrouter status=402 agent=a10 surface=geo_engine:gemini"]
+    assert all("or-key" not in line for line in lines)

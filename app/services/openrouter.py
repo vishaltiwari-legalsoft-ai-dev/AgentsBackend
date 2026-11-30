@@ -21,6 +21,7 @@ import time
 from io import BytesIO
 
 import httpx
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_openai import ChatOpenAI
 
 from app.config import settings
@@ -34,6 +35,67 @@ def _default_headers() -> dict[str, str]:
     return {"HTTP-Referer": settings.app_public_url, "X-Title": settings.app_title}
 
 
+# --------------------------------------------------------------------------- #
+# The "credit is gone" signal
+# --------------------------------------------------------------------------- #
+#
+# The OpenRouter balance ran out on 2026-11-24 and every model call in the
+# service answered 402 for six days, ~2,100 a day, with no alert: each caller
+# degraded quietly in its own words. There is one key and no visible balance
+# (no credit limit, no management key), so the 402 ITSELF is the signal. Every
+# OpenRouter call that leaves this service through this module — the LangChain
+# client below and the raw HTTP paths further down — writes ONE line on a
+# 401/402/403 that a log-based alert can match:
+#
+#   provider_error provider=openrouter status=402 agent=a10 surface=llm
+#
+# Never the key, never the request body.
+
+#: The statuses that mean the key or the credit is gone, not a bad request.
+CREDIT_OR_AUTH_STATUSES = frozenset({401, 402, 403})
+
+
+def log_provider_error(status: int | None, *, agent: str | None, surface: str) -> None:
+    """Write the structured ``provider_error`` line when ``status`` is a
+    credit/auth failure; do nothing for any other status. Public so the few
+    OpenRouter callers outside this module (GEO's engine adapter, the balance
+    probe, the admin key test) emit the identical line."""
+    if status in CREDIT_OR_AUTH_STATUSES:
+        logger.error(
+            "provider_error provider=openrouter status=%s agent=%s surface=%s",
+            status, agent or "unknown", surface,
+        )
+
+
+def _status_of(error: BaseException) -> int | None:
+    """The HTTP status an OpenAI-SDK error carries, if any."""
+    status = getattr(error, "status_code", None)
+    if status is None:
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+class _ProviderErrorLog(BaseCallbackHandler):
+    """LangChain hook: a chat-model call that fails on 401/402/403 writes the
+    ``provider_error`` line. A callback rather than a wrapper so it rides on
+    every way a caller uses the model (``invoke``, ``bind``, structured
+    output, streaming) without any of them having to remember it."""
+
+    def __init__(self, agent: str | None) -> None:
+        self.agent = agent
+
+    def on_llm_error(self, error: BaseException, **kwargs) -> None:  # noqa: ANN003
+        log_provider_error(_status_of(error), agent=self.agent, surface="llm")
+
+
+def _post(url: str, *, agent: str | None, surface: str, **kwargs) -> httpx.Response:
+    """``httpx.post`` for this module's raw OpenRouter paths, plus the
+    ``provider_error`` line. Raises exactly what ``httpx.post`` raises."""
+    response = httpx.post(url, **kwargs)
+    log_provider_error(response.status_code, agent=agent, surface=surface)
+    return response
+
+
 def get_llm(
     temperature: float = 0.4,
     *,
@@ -42,6 +104,7 @@ def get_llm(
     agent_id: str | None = None,
     timeout: float = 120,
     max_tokens: int | None = None,
+    caller: str | None = None,
 ) -> ChatOpenAI:
     """LangChain chat model backed by OpenRouter.
 
@@ -59,6 +122,10 @@ def get_llm(
 
     On the fast slot, a model that reasons on every call gets the configured
     low reasoning effort (see :func:`fast_reasoning_body`).
+
+    ``caller`` names the agent on the ``provider_error`` line when it should
+    not also select a per-agent model (callers that pass no ``agent_id`` run
+    on the global model); it defaults to ``agent_id``.
     """
     resolved = model or runtime_config.get_for_agent(
         agent_id, "openrouter_fast_model" if fast else "openrouter_model"
@@ -73,6 +140,7 @@ def get_llm(
         max_retries=2,
         max_tokens=max_tokens,
         extra_body=fast_reasoning_body(resolved) if fast else None,
+        callbacks=[_ProviderErrorLog(caller or agent_id)],
     )
 
 
@@ -295,7 +363,7 @@ def _upstream_reason(response: httpx.Response) -> str:
 
 
 def _post_image(url: str, body: dict, headers: dict, model: str,
-                empty_reason=None) -> dict:
+                empty_reason=None, *, agent: str | None = None) -> dict:
     """One image call under the per-instance concurrency cap (one slot held
     for both attempts). Raises a 503 :class:`ImageProviderError` when no slot
     frees up within ``IMAGE_SLOT_WAIT_S``. ``empty_reason(data)`` returns why a
@@ -306,7 +374,7 @@ def _post_image(url: str, body: dict, headers: dict, model: str,
             f"image generation is busy on this server ({IMAGE_CALL_CONCURRENCY} image "
             f"calls already running) — retry shortly", model=model, status=503)
     try:
-        return _post_image_attempts(url, body, headers, model, empty_reason)
+        return _post_image_attempts(url, body, headers, model, empty_reason, agent=agent)
     finally:
         _IMAGE_SLOTS.release()
 
@@ -338,7 +406,7 @@ def _images_empty_reason(data: dict) -> str | None:
 
 
 def _post_image_attempts(url: str, body: dict, headers: dict, model: str,
-                         empty_reason=None) -> dict:
+                         empty_reason=None, *, agent: str | None = None) -> dict:
     """POST with a bounded, jittered retry. Returns the parsed JSON body or
     raises :class:`ImageProviderError` naming the model and the real cause.
 
@@ -351,7 +419,8 @@ def _post_image_attempts(url: str, body: dict, headers: dict, model: str,
     for attempt in range(1, IMAGE_MAX_ATTEMPTS + 1):
         response: httpx.Response | None = None
         try:
-            response = httpx.post(url, json=body, headers=headers, timeout=IMAGE_TIMEOUT)
+            response = _post(url, agent=agent, surface="image", json=body,
+                             headers=headers, timeout=IMAGE_TIMEOUT)
         except httpx.TimeoutException as exc:
             last = ImageProviderError(
                 f"image model {model} timed out ({type(exc).__name__})", model=model)
@@ -456,7 +525,8 @@ def vision_extract_text(
     }
 
     try:
-        response = httpx.post(url, json=body, headers=headers, timeout=120)
+        response = _post(url, agent=agent_id, surface="vision", json=body,
+                         headers=headers, timeout=120)
     except httpx.HTTPError as exc:
         raise RuntimeError(f"OpenRouter vision request failed: {exc}") from exc
 
@@ -488,7 +558,7 @@ class OpenRouterHTTPError(RuntimeError):
         self.status = status
 
 
-def chat_completion(body: dict, *, timeout: float = 120) -> dict:
+def chat_completion(body: dict, *, timeout: float = 120, agent: str | None = None) -> dict:
     """POST one raw chat-completions ``body`` with the shared key and headers;
     return the whole parsed payload, ``usage`` included.
 
@@ -508,7 +578,8 @@ def chat_completion(body: dict, *, timeout: float = 120) -> dict:
     url = f"{settings.openrouter_base_url}/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}", **_default_headers()}
     try:
-        response = httpx.post(url, json=body, headers=headers, timeout=timeout)
+        response = _post(url, agent=agent, surface="chat_completion", json=body,
+                         headers=headers, timeout=timeout)
     except httpx.TimeoutException:
         raise
     except httpx.HTTPError as exc:
@@ -549,7 +620,8 @@ def analyze_images(
         "model": model or runtime_config.get_for_agent(agent_id, "openrouter_model"),
         "messages": [{"role": "user", "content": content}],
     }
-    response = httpx.post(url, json=body, headers=headers, timeout=180)
+    response = _post(url, agent=agent_id, surface="image_analysis", json=body,
+                     headers=headers, timeout=180)
     if response.status_code >= 400:
         raise RuntimeError(
             f"OpenRouter image analysis failed ({response.status_code}): {response.text}"
@@ -616,7 +688,7 @@ def generate_image(
                 for raw, mime in reference_images
             ]
         data = _post_image(f"{settings.openrouter_base_url}/images", body, headers, image_model,
-                           empty_reason=_images_empty_reason)
+                           empty_reason=_images_empty_reason, agent=agent_id)
         try:
             item = data["data"][0]
             raw = base64.b64decode(item["b64_json"])
@@ -649,7 +721,7 @@ def generate_image(
             body["image_config"] = image_config
         data = _post_image(
             f"{settings.openrouter_base_url}/chat/completions", body, headers, image_model,
-            empty_reason=_chat_empty_reason)
+            empty_reason=_chat_empty_reason, agent=agent_id)
         try:
             message = data["choices"][0]["message"]
         except (KeyError, IndexError, TypeError) as exc:

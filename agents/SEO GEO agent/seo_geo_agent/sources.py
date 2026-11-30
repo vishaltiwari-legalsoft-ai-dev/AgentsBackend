@@ -509,7 +509,8 @@ def llm_text(system: str, prompt: str, *, agent_id: str | None = None) -> str:
     try:
         from app.services.openrouter import get_llm
 
-        raw = get_llm(temperature=0.3, fast=True, agent_id=agent_id).invoke(
+        raw = get_llm(temperature=0.3, fast=True, agent_id=agent_id,
+                      caller=agent_id or "a2").invoke(
             [("system", system), ("user", prompt)]
         ).content
         return str(raw).strip()
@@ -526,7 +527,8 @@ def llm_json(system: str, prompt: str, *, agent_id: str | None = None):
     try:
         from app.services.openrouter import get_llm
 
-        raw = get_llm(temperature=0.2, fast=True, agent_id=agent_id).invoke(
+        raw = get_llm(temperature=0.2, fast=True, agent_id=agent_id,
+                      caller=agent_id or "a2").invoke(
             [("system", system), ("user", prompt)]
         ).content
         text = str(raw).strip()

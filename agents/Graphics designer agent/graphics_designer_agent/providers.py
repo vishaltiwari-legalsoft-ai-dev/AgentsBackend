@@ -181,6 +181,7 @@ class OpenRouterProvider:
             model=self.model,
             aspect_ratio=aspect_ratio,
             image_size=image_size,
+            agent_id="a1",   # model is pinned above, so this only names the caller
         )
 
 

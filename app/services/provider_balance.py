@@ -1,12 +1,18 @@
-"""Provider spend guard: how much paid provider credit is left, and for how long.
+"""Provider spend guard: daily usage and reachability of the paid providers.
 
 Why this exists
 ---------------
 The OpenRouter balance ran out on 2026-11-24 and stayed out for six days. Every
 agent that calls a model got HTTP 402 — about 2,100 failed calls a day — and
-nothing alerted, because each caller degraded quietly on its own. One daily
-probe now reads the balance before it runs out and writes ONE structured log
-line per provider, which a log-based metric and an alert policy watch.
+nothing alerted, because each caller degraded quietly on its own.
+
+There is ONE OpenRouter key, with no credit limit and no management key (an
+owner decision), so the account balance is not visible to this service. The
+page-worthy "credit is gone" signal is therefore the 402 itself: every
+OpenRouter caller writes a ``provider_error provider=openrouter status=402``
+line (``app.services.openrouter.log_provider_error``). This daily probe is the
+context around it — usage and spend rate, Gemini and Serper reachability — in
+ONE structured log line per provider.
 
 What is read
 ------------
@@ -15,21 +21,17 @@ What is read
   ``app_config/global`` override first, then the environment), because prod
   has held two different OpenRouter keys at once and a guard that reads the
   other one reports a balance nobody is spending. The line names which layer
-  supplied it (``key_source=app_config|env``), never the value. The key's own
-  credit ``limit_remaining`` (``None`` when the key is uncapped) and its spend
-  so far today, this week (UTC, from Monday) and this month.
-* ``GET /api/v1/credits``: the ACCOUNT balance (``total_credits -
-  total_usage``). OpenRouter serves this to management keys only, so it is
-  read with ``OPENROUTER_MANAGEMENT_KEY`` when that is set; without it the
-  probe tries the API key and accepts the documented 403.
+  supplied it (``key_source=app_config|env``), never the value. It gives the
+  key's spend today, this week (UTC, from Monday) and this month, and
+  ``limit_remaining`` — ``None`` on an uncapped key, which is how this key is
+  run.
 
-When neither gives a balance (an uncapped key and no management key) the level
-is ``unknown`` and the endpoint answers 502 — a guard that cannot see the
-balance must not report "ok".
-
-Days left is ``remaining / daily spend``, the daily spend being the higher of
-this week's and this month's average (each over at least one day), so a quiet
-Monday morning cannot make the runway look longer than the month says.
+With no visible balance the reading is ``level=unknown balance_visible=false``
+and the endpoint still answers 200: not seeing the balance is the configured
+state, not an outage, and it must not page. Should the key ever carry a
+limit, ``limit_remaining`` becomes the balance and the runway thresholds
+apply: days left is ``remaining / daily spend``, the daily spend being the
+higher of this week's and this month's average (each over at least one day).
 
 Gemini and Serper get a cheap reachability check alongside: Gemini is GEO's
 native fallback route (dead on 402 since 2026-11-03), Serper is the SEO
@@ -46,20 +48,18 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-import os
 from typing import Any
 
 import httpx
 
 from app.services import runtime_config
+from app.services.openrouter import log_provider_error
 
 logger = logging.getLogger("agentos.provider_balance")
 
 OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
-OPENROUTER_CREDITS_URL = "https://openrouter.ai/api/v1/credits"
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 SERPER_ACCOUNT_URL = "https://google.serper.dev/account"
-MANAGEMENT_KEY_ENV = "OPENROUTER_MANAGEMENT_KEY"
 
 REQUEST_TIMEOUT = 15.0
 
@@ -76,7 +76,9 @@ CRITICAL_BALANCE_USD = 1.0
 SERPER_WARN_CREDITS = 500
 
 LEVEL_OK, LEVEL_WARN, LEVEL_CRITICAL, LEVEL_UNKNOWN = "ok", "warn", "critical", "unknown"
-_SEVERITY = {LEVEL_OK: 0, LEVEL_WARN: 1, LEVEL_UNKNOWN: 2, LEVEL_CRITICAL: 3}
+#: ``unknown`` ranks below ``warn``: an invisible balance is the configured
+#: state and must never outrank a real warning in the overall level.
+_SEVERITY = {LEVEL_OK: 0, LEVEL_UNKNOWN: 1, LEVEL_WARN: 2, LEVEL_CRITICAL: 3}
 
 
 def _get_json(url: str, headers: dict[str, str]) -> tuple[int, dict | None, str]:
@@ -139,20 +141,29 @@ def openrouter_key() -> tuple[str, str]:
     return key, _KEY_SOURCES.get(layer or "", "none")
 
 
+def _usd(value: Any) -> float | None:
+    number = _num(value)
+    return round(number, 4) if number is not None else None
+
+
 def openrouter_balance(now: dt.datetime | None = None) -> dict:
-    """The OpenRouter reading: balance, spend rate, runway and level."""
+    """The OpenRouter reading: usage, spend rate, and — only when the key
+    carries a credit limit — balance, runway and a level from them."""
     now = now or dt.datetime.now(dt.timezone.utc)
     key, key_source = openrouter_key()
     out: dict[str, Any] = {
-        "provider": "openrouter", "key_source": key_source, "remaining_usd": None,
-        "source": None, "daily_spend_usd": None, "days_left": None,
+        "provider": "openrouter", "key_source": key_source, "balance_visible": False,
+        "remaining_usd": None, "usage_daily_usd": None, "usage_weekly_usd": None,
+        "usage_monthly_usd": None, "daily_spend_usd": None, "days_left": None,
         "level": LEVEL_UNKNOWN, "reason": "",
     }
     if not key:
-        out.update(level=LEVEL_CRITICAL, reason="no OpenRouter key in app_config/global or OPENROUTER_API_KEY")
+        out.update(level=LEVEL_CRITICAL,
+                   reason="no OpenRouter key in app_config/global or OPENROUTER_API_KEY")
         return out
 
     status, body, why = _get_json(OPENROUTER_KEY_URL, {"Authorization": f"Bearer {key}"})
+    log_provider_error(status, agent="platform", surface="provider_balance")
     if status in (401, 403):
         out.update(level=LEVEL_CRITICAL, reason=f"OpenRouter rejected the API key (HTTP {status})")
         return out
@@ -161,35 +172,21 @@ def openrouter_balance(now: dt.datetime | None = None) -> dict:
         out["reason"] = f"OpenRouter /key unreadable (HTTP {status}{' ' + why if why else ''})"
         return out
 
-    balances: list[tuple[float, str]] = []
-    limit_remaining = _num(key_data.get("limit_remaining"))
-    if limit_remaining is not None:
-        balances.append((limit_remaining, "key_limit"))
-
-    management = os.environ.get(MANAGEMENT_KEY_ENV, "")
-    c_status, c_body, c_why = _get_json(
-        OPENROUTER_CREDITS_URL, {"Authorization": f"Bearer {management or key}"},
-    )
-    credits = (c_body or {}).get("data") if c_status == 200 else None
-    if isinstance(credits, dict):
-        total, used = _num(credits.get("total_credits")), _num(credits.get("total_usage"))
-        if total is not None and used is not None:
-            balances.append((total - used, "credits"))
-
     spend = daily_spend(key_data, now)
-    out["daily_spend_usd"] = round(spend, 4) if spend is not None else None
-    if not balances:
-        hint = "" if management else f" — set {MANAGEMENT_KEY_ENV} (a management key)"
-        out["reason"] = (
-            f"balance unreadable: /credits answered HTTP {c_status}{' ' + c_why if c_why else ''}"
-            f" and the API key has no credit limit{hint}"
-        )
+    out.update(
+        usage_daily_usd=_usd(key_data.get("usage_daily")),
+        usage_weekly_usd=_usd(key_data.get("usage_weekly")),
+        usage_monthly_usd=_usd(key_data.get("usage_monthly")),
+        daily_spend_usd=round(spend, 4) if spend is not None else None,
+    )
+    remaining = _num(key_data.get("limit_remaining"))
+    if remaining is None:
+        out["reason"] = "balance not visible: the key has no credit limit"
         return out
 
-    remaining, source = min(balances)   # the tighter of key limit and account
     days_left = remaining / spend if spend and spend > 0 else None
     out.update(
-        remaining_usd=round(remaining, 2), source=source,
+        balance_visible=True, remaining_usd=round(remaining, 2),
         days_left=round(days_left, 1) if days_left is not None else None,
         level=level_for(remaining, days_left),
     )
@@ -255,6 +252,8 @@ def serper_reachability() -> dict:
 def _fmt(value: Any) -> str:
     if value is None:
         return "na"
+    if isinstance(value, bool):
+        return "true" if value else "false"
     if isinstance(value, float):
         return f"{value:.2f}"
     return str(value).replace(" ", "_")
@@ -263,8 +262,9 @@ def _fmt(value: Any) -> str:
 def log_line(reading: dict) -> str:
     """The ONE structured line per provider the log-based metric matches.
     ``key=value`` pairs, no spaces inside a value, no key material ever."""
-    fields = ["provider", "key_source", "remaining_usd", "daily_spend_usd", "days_left",
-              "source", "credits", "http", "level"]
+    fields = ["provider", "key_source", "balance_visible", "remaining_usd",
+              "usage_daily_usd", "usage_weekly_usd", "usage_monthly_usd",
+              "daily_spend_usd", "days_left", "credits", "http", "level"]
     parts = [f"{f}={_fmt(reading.get(f))}" for f in fields if f in reading]
     if reading.get("reason"):
         parts.append(f'reason="{reading["reason"]}"')
@@ -277,7 +277,9 @@ def check(now: dt.datetime | None = None) -> dict:
     readings = [openrouter_balance(now), gemini_reachability(), serper_reachability()]
     for reading in readings:
         level = reading["level"]
-        log = (logger.error if level in (LEVEL_CRITICAL, LEVEL_UNKNOWN)
+        # ``unknown`` logs at INFO: an invisible balance is the configured
+        # state, and the page-worthy signal is the provider_error line.
+        log = (logger.error if level == LEVEL_CRITICAL
                else logger.warning if level == LEVEL_WARN else logger.info)
         log("%s", log_line(reading))
     worst = max((r["level"] for r in readings), key=_SEVERITY.__getitem__)

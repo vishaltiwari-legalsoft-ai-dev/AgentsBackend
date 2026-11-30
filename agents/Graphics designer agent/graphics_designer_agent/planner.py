@@ -52,7 +52,8 @@ def _get_planner_llm():
     from app.services import runtime_config
     from app.services.openrouter import get_llm
 
-    return get_llm(temperature=0.4, model=runtime_config.get_for_agent("a1", "gd_planner_model"))
+    return get_llm(temperature=0.4, model=runtime_config.get_for_agent("a1", "gd_planner_model"),
+                   caller="a1")
 
 
 def _inventory(pack, logo_ids: list[str]) -> str:
