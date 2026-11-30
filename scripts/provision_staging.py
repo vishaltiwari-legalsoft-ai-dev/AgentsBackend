@@ -63,6 +63,7 @@ STAGING_BUCKET = "ls_agent_team_staging"
 #: so the two layers never share a trust boundary. See the module docstring.
 REGENERATED = (
     "JWT_SECRET", "GEO_CRON_KEY", "SEO_CRON_KEY", "MR_CRON_KEY", "INBOX_CRON_KEY",
+    "PROVIDER_BALANCE_CRON_KEY",
 )
 
 #: Regenerated too, but SHAPED: a Fernet key is 32 random bytes urlsafe-base64

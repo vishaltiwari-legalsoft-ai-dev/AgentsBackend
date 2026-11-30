@@ -184,6 +184,7 @@ ROUTE_LEDGER: dict[tuple[str, str], tuple[str, str]] = {
     ("POST", "/api/admin/settings"): (CREATOR_ONLY, INTERNAL_ONLY),
     ("POST", "/api/admin/settings/test"): (CREATOR_ONLY, INTERNAL_ONLY),
     ("GET", "/api/cron/jobs"): (CREATOR_ONLY, INTERNAL_ONLY),
+    ("POST", "/api/cron/provider-balance"): (CRON_SECRET, INTERNAL_ONLY),
     ("POST", "/api/news"): (CREATOR_ONLY, INTERNAL_ONLY),
     ("POST", "/api/seo-geo/brands"): (CREATOR_ONLY, INTERNAL_ONLY),
     ("DELETE", "/api/seo-geo/brands/{brand_id}"): (CREATOR_ONLY, INTERNAL_ONLY),

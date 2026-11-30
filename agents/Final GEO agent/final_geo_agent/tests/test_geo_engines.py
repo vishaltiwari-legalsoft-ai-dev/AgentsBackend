@@ -171,9 +171,114 @@ def test_native_quota_error_falls_back_to_openrouter(monkeypatch):
         return FakeResp(429, text="quota exceeded")
 
     monkeypatch.setattr(geo_engines.httpx, "post", post)
-    ans = geo_engines.poll_engine("gemini", "q")
+    ans = geo_engines.poll_engine("perplexity", "q")
     assert ans.via == "openrouter" and ans.error is None
     assert len(calls) == 2                       # native tried first, then fallback
+    # the dead primary is evidence, kept on the answer instead of discarded
+    assert ans.fallback_error == "native: HTTP 429: quota exceeded"
+    assert ans.to_dict()["fallback_error"] == "native: HTTP 429: quota exceeded"
+
+
+# ------------------------------------------- Gemini: OpenRouter first ----
+# The native Gemini key answered 402 to every call from 2026-11-03; the engine
+# is polled through OpenRouter first, on the same model line, grounded on
+# Google Search (OPENROUTER_FIRST / _NATIVE_SEARCH_ENGINES).
+
+
+def _route_post(monkeypatch, responses: dict) -> list:
+    """Stub httpx.post by URL keyword; return every request sent, in order."""
+    sent: list = []
+
+    def post(url, headers=None, json=None, **kw):
+        sent.append({"url": url, "headers": headers or {}, "body": json})
+        return next(r for key, r in responses.items() if key in url)
+
+    monkeypatch.setattr(geo_engines.httpx, "post", post)
+    return sent
+
+
+def test_gemini_asks_openrouter_first_and_never_the_dead_native_key(monkeypatch):
+    monkeypatch.setattr(geo_engines, "engine_key", lambda e: "native-key")
+    monkeypatch.setattr(geo_engines, "openrouter_key", lambda: "or-key")
+    sent = _route_post(monkeypatch, {"openrouter": FakeResp(200, OPENROUTER_OK),
+                                     "googleapis": FakeResp(402, text="Payment Required")})
+    ans = geo_engines.poll_engine("gemini", "best legal va")
+    assert (ans.error, ans.via, ans.fallback_error) == (None, "openrouter", None)
+    assert [s["url"] for s in sent] == [geo_engines.OPENROUTER_URL]
+    body = sent[0]["body"]
+    assert body["model"] == "google/gemini-3.8-flash" == ans.model
+    # Google Search grounding, pinned: never a silent switch to another index
+    assert body["plugins"] == [{"id": "web", "engine": "native"}]
+    # no reservation of the model's whole 65k window against a low balance
+    assert body["max_tokens"] == geo_engines.OPENROUTER_MAX_TOKENS
+
+
+def test_only_gemini_pins_native_search(monkeypatch):
+    monkeypatch.setattr(geo_engines, "engine_key", lambda e: "")
+    monkeypatch.setattr(geo_engines, "openrouter_key", lambda: "or-key")
+    sent = _route_post(monkeypatch, {"openrouter": FakeResp(200, OPENROUTER_OK)})
+    geo_engines.poll_engine("chatgpt", "q")
+    geo_engines.poll_engine("perplexity", "q")
+    assert sent[0]["body"]["plugins"] == [{"id": "web"}]
+    assert "plugins" not in sent[1]["body"]           # sonar searches on its own
+
+
+def test_gemini_falls_back_to_native_when_openrouter_fails(monkeypatch):
+    monkeypatch.setattr(geo_engines, "engine_key", lambda e: "native-key")
+    monkeypatch.setattr(geo_engines, "openrouter_key", lambda: "or-key")
+    sent = _route_post(monkeypatch, {"openrouter": FakeResp(402, text="Insufficient credits"),
+                                     "googleapis": FakeResp(200, GEMINI_OK)})
+    ans = geo_engines.poll_engine("gemini", "q")
+    assert ans.error is None and ans.via == "native"
+    assert ans.fallback_error == "openrouter: HTTP 402: Insufficient credits"
+    assert len(sent) == 2
+
+
+def test_gemini_with_every_route_dead_names_both_failures(monkeypatch):
+    monkeypatch.setattr(geo_engines, "engine_key", lambda e: "native-key")
+    monkeypatch.setattr(geo_engines, "openrouter_key", lambda: "or-key")
+    _route_post(monkeypatch, {"openrouter": FakeResp(402, text="Insufficient credits"),
+                              "googleapis": FakeResp(402, text="Payment Required")})
+    ans = geo_engines.poll_engine("gemini", "q")
+    assert ans.error == (
+        "openrouter: HTTP 402: Insufficient credits; native: HTTP 402: Payment Required"
+    )
+    assert ans.text == "" and ans.citations == []
+
+
+def test_gemini_without_openrouter_still_polls_the_native_key(monkeypatch):
+    monkeypatch.setattr(geo_engines, "engine_key", lambda e: "native-key")
+    monkeypatch.setattr(geo_engines, "openrouter_key", lambda: "")
+    _route_post(monkeypatch, {"googleapis": FakeResp(200, GEMINI_OK)})
+    ans = geo_engines.poll_engine("gemini", "q")
+    assert (ans.error, ans.via, ans.fallback_error) == (None, "native", None)
+
+
+def test_an_empty_openrouter_answer_is_an_error_not_a_zero(monkeypatch):
+    monkeypatch.setattr(geo_engines, "engine_key", lambda e: "")
+    monkeypatch.setattr(geo_engines, "openrouter_key", lambda: "or-key")
+    empty = {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+    _route_post(monkeypatch, {"openrouter": FakeResp(200, empty)})
+    ans = geo_engines.poll_engine("gemini", "q")
+    assert ans.error == "empty answer from google/gemini-3.8-flash (finish_reason=length)"
+
+
+def test_openrouter_gemini_reads_the_domain_out_of_a_grounding_redirect(monkeypatch):
+    monkeypatch.setattr(geo_engines, "engine_key", lambda e: "")
+    monkeypatch.setattr(geo_engines, "openrouter_key", lambda: "or-key")
+    grounded = {"choices": [{"message": {
+        "content": "Clio and others.",
+        "annotations": [
+            {"type": "url_citation", "url_citation": {
+                "url": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc",
+                "title": "clio.com"}},
+            {"type": "url_citation", "url_citation": {
+                "url": "https://www.americanbar.org/x", "title": "An article"}},
+        ],
+    }}]}
+    _route_post(monkeypatch, {"openrouter": FakeResp(200, grounded)})
+    ans = geo_engines.poll_engine("gemini", "q")
+    assert [c["domain"] for c in ans.citations] == ["clio.com", "americanbar.org"]
 
 
 def test_available_engines_lights_up_with_openrouter_only(monkeypatch):
@@ -584,8 +689,23 @@ def test_engine_status_marks_native_key_as_native(monkeypatch):
 
     status = geo_engines.engine_status()
 
-    assert status["gemini"]["mode"] == "native"
-    assert status["gemini"]["model"] == geo_engines.GEMINI_MODEL
+    assert status["perplexity"]["mode"] == "native"
+    assert status["perplexity"]["model"] == geo_engines.PERPLEXITY_MODEL
+
+
+def test_engine_status_names_the_surface_gemini_is_actually_polled_on(monkeypatch):
+    """A native Gemini key no longer makes the chip read "native": the engine
+    is asked through OpenRouter first, and the chip must say so."""
+    monkeypatch.setattr(geo_engines, "engine_key", lambda e: "native-key")
+    monkeypatch.setattr(geo_engines, "openrouter_key", lambda: "or-key")
+    gemini = geo_engines.engine_status()["gemini"]
+    assert gemini["mode"] == "proxy"
+    assert gemini["model"] == "google/gemini-3.8-flash"
+    assert "grounded on Google Search" in gemini["means"]
+
+    monkeypatch.setattr(geo_engines, "openrouter_key", lambda: "")
+    gemini = geo_engines.engine_status()["gemini"]
+    assert (gemini["mode"], gemini["model"]) == ("native", geo_engines.GEMINI_MODEL)
 
 
 def test_engine_status_reports_off_when_no_key_at_all(monkeypatch):

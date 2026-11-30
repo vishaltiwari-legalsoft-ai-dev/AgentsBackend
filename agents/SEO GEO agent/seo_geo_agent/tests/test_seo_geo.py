@@ -296,6 +296,31 @@ def test_run_brand_offline_degrades_and_persists(monkeypatch):
     assert insights.latest_run(brand["id"])["at"] == "2026-07-22"
 
 
+def test_a_run_whose_ai_model_was_down_is_degraded_not_ok(monkeypatch):
+    """The OpenRouter outage (11-24 → 11-30) wrote 72 "LLM unavailable: 402"
+    notes onto runs that every status surface showed as healthy."""
+    from seo_geo_agent import sources
+
+    raw = ("New-topic ideation skipped: LLM unavailable: Error code: 402 - This request "
+           "requires more credits, or fewer max_tokens.")
+    monkeypatch.setattr(insights.topics, "build_topics", lambda *a, **k: ([], [raw]))
+    brand = insights.list_brands()[0]
+    run = insights.run_brand(brand, trigger="cron", today=date(2026, 11, 29))
+    assert run["status"] == insights.RUN_DEGRADED
+    assert run["degraded_reasons"] == [insights.RUN_REASON_MODEL_UNAVAILABLE]
+    assert f"New-topic ideation skipped: {sources.MODEL_UNAVAILABLE_REASON}" in run["degraded"]
+    assert insights.latest_run(brand["id"])["status"] == insights.RUN_DEGRADED
+
+
+def test_a_note_that_is_not_a_model_outage_leaves_the_run_ok(monkeypatch):
+    """A brand without Search Console always carries notes; it is a complete
+    run, and "degraded" must keep meaning part of the output is missing."""
+    brand = insights.list_brands()[0]
+    run = insights.run_brand(brand, trigger="test", today=date(2026, 7, 22))
+    assert run["degraded"]                     # offline: Search Console + Serper notes
+    assert (run["status"], run["degraded_reasons"]) == (insights.RUN_OK, [])
+
+
 def test_todo_status_survives_rerun(monkeypatch):
     brand = insights.list_brands()[0]
     monkeypatch.setattr(insights, "gsc_fetch", lambda prop, s, e, service=None: [row()])

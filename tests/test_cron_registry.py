@@ -5,10 +5,12 @@ socket (the repo-root conftest guards hold untouched).
 """
 from __future__ import annotations
 
+import datetime as _dt
 from datetime import datetime
 from typing import Any, Callable
 
 import app  # noqa: F401 - side effect: registers agent roots on sys.path
+import httpx as _httpx
 import pytest
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
@@ -16,7 +18,7 @@ from fastapi.testclient import TestClient
 from app.main import app as fastapi_app
 from app.route_inventory import iter_api_routes
 from app.security import get_current_user
-from app.services import cron_registry
+from app.services import cron_registry, provider_balance, runtime_config
 from app.services.agent_config import AGENT_LABELS
 
 client = TestClient(fastapi_app)
@@ -505,3 +507,243 @@ def test_the_outage_sentence_is_bounded(monkeypatch, as_user):
     error = client.get("/api/cron/jobs").json()["scheduler_error"]
     assert "\n" not in error
     assert len(error) < 300
+
+
+# --------------------------------------------------------------------------- #
+# The provider spend guard — POST /api/cron/provider-balance
+#
+# The OpenRouter balance ran out 11-24 → 11-30 with no alert. Fully offline:
+# httpx is stubbed at the provider_balance seam, keys are fakes, and nothing
+# here can reach OpenRouter, Google or Serper.
+# --------------------------------------------------------------------------- #
+
+BALANCE_CRON_KEY = "test-provider-balance-cron-key"
+FAKE_OR_KEY = "sk-or-test-not-a-real-key"
+FAKE_MGMT_KEY = "sk-or-mgmt-test-not-a-real-key"
+ENV_OR_KEY = "sk-or-env-test-not-a-real-key"
+# A Wednesday, 12:00 UTC on the 15th: 2.5 days into the week, 14.5 into the month.
+NOON_WED = _dt.datetime(2026, 12, 16, 12, 0, tzinfo=_dt.timezone.utc)
+
+
+class _Resp:
+    def __init__(self, status: int, body: Any = None) -> None:
+        self.status_code = status
+        self._body = body
+
+    def json(self) -> Any:
+        if self._body is None:
+            raise ValueError("no body")
+        return self._body
+
+
+@pytest.fixture()
+def providers(monkeypatch):
+    """Stub every provider endpoint; tests edit ``routes`` to script answers.
+    Records each request (url, headers) so key handling can be asserted."""
+    routes: dict[str, Any] = {
+        provider_balance.OPENROUTER_KEY_URL: _Resp(200, {"data": {
+            "limit": None, "limit_remaining": None,
+            "usage_daily": 4.0, "usage_weekly": 10.0, "usage_monthly": 29.0}}),
+        provider_balance.OPENROUTER_CREDITS_URL: _Resp(200, {"data": {
+            "total_credits": 100.0, "total_usage": 40.0}}),
+        provider_balance.SERPER_ACCOUNT_URL: _Resp(200, {"balance": 2500, "rateLimit": 50}),
+        "generativelanguage": _Resp(200, {"candidates": []}),
+    }
+    seen: list[tuple[str, dict]] = []
+
+    def answer(url, headers=None, **kwargs):
+        seen.append((url, dict(headers or {})))
+        hit = next((r for key, r in routes.items() if key in url), None)
+        if isinstance(hit, Exception):
+            raise hit
+        return hit or _Resp(404)
+
+    monkeypatch.setattr(provider_balance.httpx, "get", answer)
+    monkeypatch.setattr(provider_balance.httpx, "post", answer)
+    # The REAL resolver runs; only its two data layers are faked — the
+    # app_config/global override (Firestore) and the environment (settings).
+    keys = {"openrouter_api_key": FAKE_OR_KEY, "gemini_api_key": "gem-test-key"}
+    monkeypatch.setattr(runtime_config, "_overrides", lambda: dict(keys))
+    monkeypatch.setattr(runtime_config.settings, "openrouter_api_key", ENV_OR_KEY)
+    from seo_geo_agent import sources
+    monkeypatch.setattr(sources, "_serper_key", lambda: "serper-test-key")
+    monkeypatch.setenv(provider_balance.MANAGEMENT_KEY_ENV, FAKE_MGMT_KEY)
+    monkeypatch.setenv("PROVIDER_BALANCE_CRON_KEY", BALANCE_CRON_KEY)
+    return routes, seen, keys
+
+
+def test_daily_spend_is_the_higher_of_the_weekly_and_monthly_average():
+    rate = provider_balance.daily_spend(
+        {"usage_weekly": 10.0, "usage_monthly": 29.0}, NOON_WED)
+    assert rate == pytest.approx(max(10.0 / 2.5, 29.0 / 15.5))
+
+
+def test_a_quiet_monday_morning_cannot_shrink_the_rate_below_a_day():
+    monday = _dt.datetime(2026, 12, 14, 0, 30, tzinfo=_dt.timezone.utc)
+    assert provider_balance.daily_spend({"usage_weekly": 3.0}, monday) == pytest.approx(3.0)
+
+
+@pytest.mark.parametrize(("remaining", "days", "level"), [
+    (60.0, 15.0, "ok"),
+    (30.0, 7.0, "warn"),
+    (10.0, 2.0, "critical"),
+    (0.5, None, "critical"),     # spend collapses once calls 402; the balance does not lie
+    (None, None, "unknown"),
+])
+def test_level_thresholds(remaining, days, level):
+    assert provider_balance.level_for(remaining, days) == level
+
+
+def test_the_account_balance_and_runway_are_read(providers):
+    reading = provider_balance.openrouter_balance(NOON_WED)
+    assert reading["remaining_usd"] == 60.0 and reading["source"] == "credits"
+    assert reading["daily_spend_usd"] == pytest.approx(4.0)
+    assert reading["days_left"] == pytest.approx(15.0)
+    assert reading["level"] == "ok"
+
+
+def test_credits_are_read_with_the_management_key_and_the_key_with_the_api_key(providers):
+    _routes, seen, _keys = providers
+    provider_balance.openrouter_balance(NOON_WED)
+    auth = {url: h.get("Authorization") for url, h in seen}
+    assert auth[provider_balance.OPENROUTER_KEY_URL] == f"Bearer {FAKE_OR_KEY}"
+    assert auth[provider_balance.OPENROUTER_CREDITS_URL] == f"Bearer {FAKE_MGMT_KEY}"
+
+
+def test_the_balance_is_read_on_the_key_the_model_calls_spend_from(providers):
+    """Prod held two OpenRouter keys: the app_config override (what every
+    model call resolves) and a different env key. The guard must read the
+    override, and say so, without ever printing either."""
+    _routes, seen, _keys = providers
+    reading = provider_balance.openrouter_balance(NOON_WED)
+    key_auth = dict(seen)[provider_balance.OPENROUTER_KEY_URL]["Authorization"]
+    assert key_auth == f"Bearer {FAKE_OR_KEY}"
+    assert reading["key_source"] == "app_config"
+    assert "key_source=app_config" in provider_balance.log_line(reading)
+
+
+def test_with_the_override_cleared_the_env_key_is_read(providers):
+    """The planned move to Secret Manager clears the Firestore field."""
+    _routes, seen, keys = providers
+    del keys["openrouter_api_key"]
+    reading = provider_balance.openrouter_balance(NOON_WED)
+    key_auth = dict(seen)[provider_balance.OPENROUTER_KEY_URL]["Authorization"]
+    assert key_auth == f"Bearer {ENV_OR_KEY}"
+    assert reading["key_source"] == "env" and reading["level"] == "ok"
+
+
+def test_no_key_anywhere_is_critical_and_says_which_layer(providers, monkeypatch):
+    _routes, _seen, keys = providers
+    del keys["openrouter_api_key"]
+    monkeypatch.setattr(runtime_config.settings, "openrouter_api_key", "")
+    reading = provider_balance.openrouter_balance(NOON_WED)
+    assert (reading["level"], reading["key_source"]) == ("critical", "none")
+
+
+def test_the_tighter_of_key_limit_and_account_balance_wins(providers):
+    routes, _seen, _keys = providers
+    routes[provider_balance.OPENROUTER_KEY_URL] = _Resp(200, {"data": {
+        "limit": 50.0, "limit_remaining": 12.0, "usage_weekly": 10.0, "usage_monthly": 29.0}})
+    reading = provider_balance.openrouter_balance(NOON_WED)
+    assert (reading["remaining_usd"], reading["source"]) == (12.0, "key_limit")
+    assert reading["level"] == "warn"            # 12 / 4 a day = 3 days
+
+
+def test_a_balance_nobody_can_read_is_unknown_never_ok(providers, monkeypatch):
+    routes, _seen, _keys = providers
+    monkeypatch.delenv(provider_balance.MANAGEMENT_KEY_ENV)
+    routes[provider_balance.OPENROUTER_CREDITS_URL] = _Resp(
+        403, {"error": {"message": "Only management keys can perform this operation"}})
+    reading = provider_balance.openrouter_balance(NOON_WED)
+    assert reading["level"] == "unknown" and reading["remaining_usd"] is None
+    assert "HTTP 403" in reading["reason"] and "OPENROUTER_MANAGEMENT_KEY" in reading["reason"]
+
+
+def test_a_rejected_api_key_is_critical(providers):
+    routes, _seen, _keys = providers
+    routes[provider_balance.OPENROUTER_KEY_URL] = _Resp(401, {"error": {}})
+    assert provider_balance.openrouter_balance(NOON_WED)["level"] == "critical"
+
+
+def test_a_dead_native_gemini_key_is_a_warning_with_its_status(providers):
+    routes, _seen, _keys = providers
+    routes["generativelanguage"] = _Resp(402, {"error": {"status": "PAYMENT_REQUIRED"}})
+    reading = provider_balance.gemini_reachability()
+    assert (reading["http"], reading["level"]) == (402, "warn")
+    assert "402" in reading["reason"]
+
+
+def test_the_gemini_probe_asks_for_one_token_with_the_key_in_the_header(providers):
+    _routes, seen, keys = providers
+    provider_balance.gemini_reachability()
+    url, headers = next((u, h) for u, h in seen if "generativelanguage" in u)
+    assert headers["x-goog-api-key"] == keys["gemini_api_key"]
+    assert keys["gemini_api_key"] not in url
+
+
+def test_serper_credits_are_reported_and_an_empty_account_is_critical(providers):
+    routes, _seen, _keys = providers
+    assert provider_balance.serper_reachability()["credits"] == 2500
+    routes[provider_balance.SERPER_ACCOUNT_URL] = _Resp(200, {"balance": 0})
+    assert provider_balance.serper_reachability()["level"] == "critical"
+    routes[provider_balance.SERPER_ACCOUNT_URL] = _Resp(403, None)
+    assert provider_balance.serper_reachability()["level"] == "critical"
+
+
+def test_a_transport_failure_never_puts_request_detail_in_the_reason(providers):
+    routes, _seen, _keys = providers
+    routes[provider_balance.OPENROUTER_KEY_URL] = _httpx.ConnectError(
+        f"failed for Bearer {FAKE_OR_KEY}")
+    reading = provider_balance.openrouter_balance(NOON_WED)
+    assert reading["level"] == "unknown"
+    assert "ConnectError" in reading["reason"] and FAKE_OR_KEY not in reading["reason"]
+
+
+def test_the_log_line_is_structured_and_carries_no_key(providers, caplog):
+    with caplog.at_level("INFO", logger="agentos.provider_balance"):
+        report = provider_balance.check(NOON_WED)
+    lines = [r.getMessage() for r in caplog.records if r.name == "agentos.provider_balance"]
+    assert len(lines) == 3 and all(line.startswith("provider_balance provider=") for line in lines)
+    openrouter = next(line for line in lines if "provider=openrouter" in line)
+    assert "remaining_usd=60.00" in openrouter and "days_left=15.00" in openrouter
+    assert openrouter.endswith("level=ok")
+    for secret in (FAKE_OR_KEY, ENV_OR_KEY, FAKE_MGMT_KEY, "gem-test-key", "serper-test-key"):
+        assert all(secret not in line for line in lines)
+    assert report["level"] == "ok"
+
+
+def test_the_cron_endpoint_is_guarded_by_its_own_key(providers):
+    assert client.post("/api/cron/provider-balance").status_code == 403
+    assert client.post("/api/cron/provider-balance",
+                       headers={"x-cron-key": "geo-key-does-not-work"}).status_code == 403
+
+
+def test_the_cron_endpoint_fails_closed_without_a_configured_key(providers, monkeypatch):
+    monkeypatch.delenv("PROVIDER_BALANCE_CRON_KEY")
+    assert client.post("/api/cron/provider-balance",
+                       headers={"x-cron-key": ""}).status_code == 503
+
+
+def test_the_cron_endpoint_reports_the_readings(providers):
+    routes, _seen, _keys = providers
+    routes[provider_balance.OPENROUTER_CREDITS_URL] = _Resp(200, {"data": {
+        "total_credits": 100.0, "total_usage": 95.0}})
+    resp = client.post("/api/cron/provider-balance",
+                       headers={"x-cron-key": BALANCE_CRON_KEY})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["providers"]["openrouter"]["remaining_usd"] == 5.0
+    assert body["level"] == "critical"           # ~1 day of runway left
+    assert body["providers"]["openrouter"]["key_source"] == "app_config"
+    for secret in (FAKE_OR_KEY, ENV_OR_KEY, FAKE_MGMT_KEY):
+        assert secret not in resp.text
+
+
+def test_a_blind_guard_answers_502(providers, monkeypatch):
+    routes, _seen, _keys = providers
+    monkeypatch.delenv(provider_balance.MANAGEMENT_KEY_ENV)
+    routes[provider_balance.OPENROUTER_CREDITS_URL] = _Resp(403, None)
+    resp = client.post("/api/cron/provider-balance",
+                       headers={"x-cron-key": BALANCE_CRON_KEY})
+    assert resp.status_code == 502
+    assert resp.json()["providers"]["openrouter"]["level"] == "unknown"

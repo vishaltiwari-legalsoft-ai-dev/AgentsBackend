@@ -122,6 +122,17 @@ STOP_ENGINE_FAILED = "engine_failed"            # the providers are not answerin
 #: The fifth refusal, the joint SERP monthly cap, never reaches this shape: it
 #: raises and the router answers 409. Recorded here so the set reads as complete.
 
+#: A sweep's health, as a value — on the run log and in the cron's response.
+#: ``failed``: no engine measured anything. ``degraded``: at least one engine
+#: failed most of its calls, or answered mostly through its fallback route, or
+#: the sweep stopped on a dead engine. ``ok``: none of that.
+RUN_OK, RUN_DEGRADED, RUN_FAILED = "ok", "degraded", "failed"
+#: The share of an engine's calls that must go wrong before the run is
+#: degraded. Half, because "most of its calls" is the failure that matters: a
+#: blip here and there is retried by the next step, an engine that loses half
+#: its answers is not measuring the brand any more.
+DEGRADED_ENGINE_SHARE = 0.5
+
 
 def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat()
@@ -1079,6 +1090,57 @@ def _usable_engines(engines: list[str] | None) -> list[str]:
     return [e for e in wanted if availability.get(e)]
 
 
+def engine_health(answers: list[dict], *, engine_stopped: bool = False) -> dict:
+    """How well each engine answered in one day's stored records.
+
+    ``answers`` is a day-doc's records across engines — one per (prompt, run),
+    so a task that failed and was later retried successfully counts once, as
+    a success. Per engine: ``calls``, ``errors`` (unresolved failures) and
+    ``fallbacks`` (answers that came from the fallback route because the
+    primary failed — real measurements, but the primary is down).
+
+    ``degraded`` names each engine that failed or fell back on at least
+    :data:`DEGRADED_ENGINE_SHARE` of its calls, with a reason a person can act
+    on that quotes the provider's own error. ``engine_stopped`` is the sweep
+    having ended on :data:`STOP_ENGINE_FAILED`, which is degraded on its own:
+    the engine that stopped it may own only a handful of the stored records.
+    """
+    engines: dict[str, dict] = {}
+    first_error: dict[str, str] = {}
+    first_fallback: dict[str, str] = {}
+    for a in answers:
+        engine = str(a.get("engine") or "")
+        row = engines.setdefault(engine, {"calls": 0, "errors": 0, "fallbacks": 0})
+        row["calls"] += 1
+        if a.get("error"):
+            row["errors"] += 1
+            first_error.setdefault(engine, str(a["error"]))
+        elif a.get("fallback_error"):
+            row["fallbacks"] += 1
+            first_fallback.setdefault(engine, str(a["fallback_error"]))
+    degraded: dict[str, str] = {}
+    for engine, row in engines.items():
+        calls = row["calls"]
+        if row["errors"] >= calls * DEGRADED_ENGINE_SHARE:
+            degraded[engine] = (
+                f"{row['errors']} of {calls} calls failed — "
+                f"{first_error[engine][:200]}"
+            )
+        elif row["fallbacks"] >= calls * DEGRADED_ENGINE_SHARE:
+            degraded[engine] = (
+                f"{row['fallbacks']} of {calls} answers came from the fallback "
+                f"route because the primary failed — {first_fallback[engine][:200]}"
+            )
+    measured = any(row["calls"] > row["errors"] for row in engines.values())
+    if engines and not measured:
+        status = RUN_FAILED
+    elif degraded or engine_stopped:
+        status = RUN_DEGRADED
+    else:
+        status = RUN_OK
+    return {"status": status, "engines": engines, "degraded": degraded}
+
+
 def _total_tasks(prompts: list[dict], usable: list[str], runs: int) -> int:
     """Engine calls a complete sweep costs.
 
@@ -1295,6 +1357,13 @@ def poll_until_done(
         if progress is None:  # budget was zero or negative — nothing was attempted
             progress = poll_status(brand, engines=engines, runs=runs)
             stop = "no time budget"
+        # The sweep's health, from the day as it now stands on disk. Without it
+        # the cron could only tell "the loop ran" from "the loop raised", and a
+        # sweep whose Gemini calls all failed answered 200 for four weeks.
+        health = engine_health(
+            day_answers(brand["id"], progress.get("date") or _today()) if steps else [],
+            engine_stopped=progress.get("stop_code") == STOP_ENGINE_FAILED,
+        )
         finished = (
             progress.get("done", 0) >= progress.get("total", 0)
             and not progress.get("terminal")
@@ -1319,6 +1388,8 @@ def poll_until_done(
             "stop_code": progress.get("stop_code"),
             "unlocks_at": progress.get("unlocks_at"),
             "calls_used_today": progress.get("calls_used_today"),
+            "status": health["status"],
+            "degraded_engines": health["degraded"],
         }
     finally:
         # Whatever stopped this loop — a finished sweep, the wall clock, a dead
@@ -1578,6 +1649,7 @@ def poll_step(
             brand, day, day_answers_now,
             trigger=trigger, steps=settled["steps"], done=done_now, total=total,
             completed=completed, terminal_reason=terminal_reason,
+            stop_code=STOP_ENGINE_FAILED if terminal else None,
         )
     return _progress(
         done=done_now, total=total, used=settled["used"], cap=cap,
@@ -1836,6 +1908,7 @@ def _run_summary(
     day: str, answers: list[dict], *, trigger: str, steps: int, done: int,
     total: int, completed: bool, terminal_reason: str | None,
     score: float | None, plan_progress: dict | None,
+    stop_code: str | None = None,
 ) -> dict:
     """One run-log entry from the day's answers as they now stand on disk.
 
@@ -1853,6 +1926,8 @@ def _run_summary(
             errors[a["engine"]] = errors.get(a["engine"], 0) + 1
         else:
             measured.add(a.get("engine", ""))
+    health = engine_health(answers, engine_stopped=stop_code == STOP_ENGINE_FAILED)
+    fallbacks = {e: row["fallbacks"] for e, row in health["engines"].items() if row["fallbacks"]}
     return {
         "day": day,
         "started_at": started.isoformat() if started else None,
@@ -1868,6 +1943,9 @@ def _run_summary(
         "engines": [e for e in geo_engines.ALL_ENGINES if e in measured],
         "calls": len(answers),
         "errors": errors,
+        "fallbacks": fallbacks,
+        "status": health["status"],
+        "degraded_engines": health["degraded"],
         "no_aio": sum(1 for a in answers if a.get("no_aio")),
         "score": score,
         "plan_progress": plan_progress,
@@ -1877,6 +1955,7 @@ def _run_summary(
 def _record_run(
     brand: dict, day: str, answers: list[dict], *, trigger: str, steps: int,
     done: int, total: int, completed: bool, terminal_reason: str | None,
+    stop_code: str | None = None,
 ) -> None:
     """Log the sweep that just ended. Same discipline as ``_record_history``:
     the answers are paid for and stored, so a failure here is logged with its
@@ -1891,6 +1970,7 @@ def _record_run(
             completed=completed, terminal_reason=terminal_reason,
             score=(point or {}).get("score"),
             plan_progress=geo_runlog.plan_progress(brand["id"]),
+            stop_code=stop_code,
         ))
     except Exception:  # noqa: BLE001 — derived artifact, never fatal to a sweep
         logger.exception("geo: could not record run log for %s on %s",

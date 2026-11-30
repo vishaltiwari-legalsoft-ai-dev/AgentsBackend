@@ -100,7 +100,7 @@ _REASONS = (
     (re.compile(r"invalid_grant|expired or revoked|token has been expired|revoked", re.I),
      lambda thing: "the saved connection was revoked or expired — reconnect it."),
     (re.compile(r"llm unavailable|ai model", re.I),
-     lambda thing: "the AI model wasn't available."),
+     lambda thing: MODEL_UNAVAILABLE_REASON),
     (re.compile(r"key missing|not set\b|no api key", re.I),
      lambda thing: "the API key is not set on this server."),
     (re.compile(r"auth unavailable|credentials", re.I),
@@ -120,6 +120,9 @@ _REASONS = (
      lambda thing: "the service couldn't be reached."),
 )
 GENERIC_NOTE_REASON = "it couldn't be read on this run."
+#: The plain sentence every "LLM unavailable: …" failure becomes. Named so the
+#: run status can key off it instead of re-matching prose in two places.
+MODEL_UNAVAILABLE_REASON = "the AI model wasn't available."
 
 
 def plain_reason(detail, *, log: bool = False) -> str:
@@ -156,6 +159,17 @@ def plain_note(note, *, log: bool = True) -> str:
     if log and plain != text:
         _log.warning("SEO degraded note made plain; raw: %s", text[:2000])
     return plain
+
+
+def model_unavailable(notes) -> bool:
+    """Did any of a run's degraded notes record the AI model being down?
+
+    Notes are stored plain, so the plain sentence is what is matched; a raw
+    "LLM unavailable: …" (a note not yet made plain) counts too."""
+    return any(
+        MODEL_UNAVAILABLE_REASON in str(n) or "llm unavailable" in str(n).lower()
+        for n in notes or []
+    )
 
 
 @dataclass

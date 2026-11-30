@@ -1974,3 +1974,85 @@ def test_representative_order_handles_missing_and_unknown_intents():
     ]
     ordered = geo_poll.representative_order(prompts)
     assert sorted(p["id"] for p in ordered) == ["a", "b", "c"]
+
+
+# --------------------------------------------------------- sweep health ----
+# A sweep that ran is not a sweep that measured. From 2026-11-03 every native
+# Gemini call failed (402) behind a silent OpenRouter fallback, and from 11-24
+# both routes failed — while every run read as fine and the cron answered 200.
+
+
+def _answer(engine, *, error=None, fallback_error=None):
+    return {"engine": engine, "error": error, "fallback_error": fallback_error,
+            "prompt_id": "p", "run": 1}
+
+
+def test_engine_health_is_ok_when_every_engine_answers():
+    health = geo_poll.engine_health([_answer("perplexity"), _answer("gemini")])
+    assert health["status"] == geo_poll.RUN_OK and health["degraded"] == {}
+
+
+def test_an_engine_failing_most_of_its_calls_degrades_the_run_and_says_why():
+    answers = ([_answer("gemini", error="HTTP 402: Payment Required")] * 2
+               + [_answer("gemini")] + [_answer("perplexity")] * 3)
+    health = geo_poll.engine_health(answers)
+    assert health["status"] == geo_poll.RUN_DEGRADED
+    assert set(health["degraded"]) == {"gemini"}
+    assert health["degraded"]["gemini"].startswith("2 of 3 calls failed")
+    assert "HTTP 402: Payment Required" in health["degraded"]["gemini"]
+    assert health["engines"]["gemini"] == {"calls": 3, "errors": 2, "fallbacks": 0}
+
+
+def test_an_occasional_failure_is_not_degradation():
+    answers = [_answer("gemini", error="HTTP 503")] + [_answer("gemini")] * 3
+    assert geo_poll.engine_health(answers)["status"] == geo_poll.RUN_OK
+
+
+def test_answering_mostly_through_the_fallback_route_degrades_the_run():
+    """The 11-03 shape: every answer stored, every primary call dead."""
+    answers = [_answer("gemini", fallback_error="native: HTTP 402: Payment Required")] * 4
+    health = geo_poll.engine_health(answers)
+    assert health["status"] == geo_poll.RUN_DEGRADED
+    assert "fallback route" in health["degraded"]["gemini"]
+    assert health["engines"]["gemini"]["fallbacks"] == 4
+
+
+def test_a_sweep_that_measured_nothing_has_failed():
+    answers = [_answer("gemini", error="HTTP 402"), _answer("chatgpt", error="HTTP 402")]
+    assert geo_poll.engine_health(answers)["status"] == geo_poll.RUN_FAILED
+
+
+def test_a_sweep_stopped_on_a_dead_engine_is_degraded_even_with_few_records():
+    health = geo_poll.engine_health([_answer("aio")] * 6, engine_stopped=True)
+    assert health["status"] == geo_poll.RUN_DEGRADED
+
+
+def test_the_run_log_and_the_cron_result_carry_the_degradation(monkeypatch):
+    """Gemini fails every call, perplexity answers: the sweep completes nothing
+    for Gemini, stops on it, and both the run log and the result say so."""
+    seed_prompts(2)
+    _engines(monkeypatch, perplexity=True, gemini=True)
+
+    def scripted(engine, prompt):
+        if engine == "gemini":
+            return EngineAnswer(engine="gemini", error="openrouter: HTTP 402; native: HTTP 402")
+        return EngineAnswer(engine=engine, model="fake", text="Legal Soft answers.")
+
+    monkeypatch.setattr(geo_engines, "poll_engine", scripted)
+
+    result = geo_poll.poll_until_done(BRAND, runs=1, batch_size=2)
+
+    assert result["status"] == geo_poll.RUN_DEGRADED
+    assert "gemini" in result["degraded_engines"]
+    assert "HTTP 402" in result["degraded_engines"]["gemini"]
+    run = geo_runlog.recent_runs(BRAND["id"])[0]
+    assert run["status"] == geo_poll.RUN_DEGRADED
+    assert set(run["degraded_engines"]) == {"gemini"}
+
+
+def test_a_healthy_sweep_reports_ok_on_the_run_log_and_the_result(fake_engine):
+    seed_prompts(2)
+    result = geo_poll.poll_until_done(BRAND, runs=1, batch_size=10)
+    assert (result["status"], result["degraded_engines"]) == (geo_poll.RUN_OK, {})
+    run = geo_runlog.recent_runs(BRAND["id"])[0]
+    assert (run["status"], run["degraded_engines"], run["fallbacks"]) == (geo_poll.RUN_OK, {}, {})

@@ -1,15 +1,17 @@
 """GEO agent — AI answer-engine adapters.
 
 Each adapter asks one engine one prompt and returns an :class:`EngineAnswer`
-with the answer text and the engine's OWN citation metadata. This is why we
-call the providers directly instead of OpenRouter: citations (Perplexity
+with the answer text and the engine's OWN citation metadata — Perplexity
 ``search_results``, Gemini ``groundingMetadata``, OpenAI ``url_citation``
-annotations) are only exposed by the native APIs.
+annotations on the native APIs; OpenRouter passes the provider's own search
+citations through as ``url_citation`` annotations when the provider's native
+search is used (Gemini pins it — see ``_NATIVE_SEARCH_ENGINES``).
 
 Two kinds of engine live behind one interface, :class:`EngineSpec`:
 
 * **chat** engines (Perplexity, Gemini, ChatGPT) are sampled — the same prompt
-  asked several times, native key first, OpenRouter stand-in as fallback;
+  asked several times, each over a primary route with the other as fallback
+  (native key first, except the engines in :data:`OPENROUTER_FIRST`);
 * **serp** engines (Google AI Overview, Google AI Mode) are snapshots of the
   live Google surface, one call per prompt, billed per call, and both served
   by DataForSEO — the one search provider. There is no vendor selection left
@@ -45,6 +47,7 @@ ANSWER_TEXT_CAP = 4000
 CITATIONS_CAP = 10
 CITATION_URL_CAP = 400
 CITATION_TITLE_CAP = 120
+FALLBACK_ERROR_CAP = 300
 REQUEST_TIMEOUT = 45
 PERPLEXITY_MODEL = "sonar"
 GEMINI_MODEL = "gemini-flash-latest"  # alias survives model turnover; pinned 2.5 404s for new keys
@@ -73,10 +76,39 @@ ENGINE_KEY_FIELDS: dict[str, str] = {
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 OPENROUTER_ENGINE_MODELS: dict[str, str] = {
     "perplexity": "perplexity/sonar",
-    "gemini": "google/gemini-2.5-flash",
+    # The newest STABLE Gemini Flash. Google lists two stable Flash ids (3.8,
+    # 3.6) and marks 2.5 Flash deprecated, re-routed to 3.5 Flash-Lite after
+    # 2026-12-01 — so the 2.5 pin this replaced would have quietly started
+    # measuring a smaller model. The native ``gemini-flash-latest`` alias
+    # tracks the same line.
+    "gemini": "google/gemini-3.8-flash",
     "chatgpt": "openai/gpt-5-mini",
 }
 _NEEDS_WEB_PLUGIN = {"gemini", "chatgpt"}  # sonar searches on its own
+# Engines whose web search must be the provider's OWN grounding. For Gemini
+# that is Google Search grounding — the thing this engine measures. OpenRouter
+# already defaults Google models to native search but switches to Exa when
+# something (a domain filter) makes native unavailable; pinning "native" means
+# that can never silently swap the index being measured.
+_NATIVE_SEARCH_ENGINES = {"gemini"}
+# Gemini is polled through OpenRouter FIRST, native key as fallback.
+#
+# The native Gemini key has answered 402 Payment Required to every call since
+# 2026-11-03 (1 success in 1,162 logged calls), and GEO model spend runs
+# through OpenRouter under the owner's $500/month ceiling. OpenRouter serves
+# the same model line with Google Search grounding passed through
+# (``_NATIVE_SEARCH_ENGINES``), so the measurement is equivalent; asking the
+# dead key first only added a failed call and ~9s to every Gemini task. The
+# native adapter stays as the fallback, so restored Google billing makes it
+# useful again without a code change.
+OPENROUTER_FIRST: frozenset[str] = frozenset({"gemini"})
+# A cap on the answer, not on the measurement: stored text is cut to
+# ANSWER_TEXT_CAP (~1k tokens) anyway. Without it OpenRouter reserves the
+# model's whole output window (65,536 tokens) against the balance, so a low
+# balance turned calls into "402 — you requested up to 65536 tokens, but can
+# only afford 2229" before the credits were actually gone. Generous because a
+# reasoning model spends part of it thinking.
+OPENROUTER_MAX_TOKENS = 8192
 
 # The SERP engines: the only ones here measuring the real consumer Google
 # surface. SERP content is a snapshot with low variance and every call is
@@ -106,6 +138,11 @@ class EngineAnswer:
     latency_ms: int = 0
     error: str | None = None
     via: str = ""  # "native" | "openrouter" | "dataforseo" — the measurement surface
+    # The primary route's failure when this answer came from the fallback
+    # route. The answer is a real measurement on the surface ``via`` names;
+    # this is the evidence that the primary is down. It used to be discarded,
+    # which is how a dead Gemini key went unseen for four weeks.
+    fallback_error: str | None = None
     no_aio: bool = False   # Google showed no AI answer for this query (not an error)
     # Billed SERP calls this answer cost, banked into the monthly SERP counter
     # by geo_poll. One DataForSEO live request = one credit today; the field
@@ -130,6 +167,7 @@ class EngineAnswer:
             "error": self.error,
             "via": self.via,
             "no_aio": self.no_aio,
+            "fallback_error": (self.fallback_error or "")[:FALLBACK_ERROR_CAP] or None,
         }
 
 
@@ -188,8 +226,28 @@ MODE_MEANING: dict[str, str] = {
 }
 
 
+# What a proxy chip means for an engine whose OpenRouter route keeps the
+# provider's own search grounding: not "a similar model", the same model line
+# on the same index. A meaning, not a mode — the modes stay the four above.
+GROUNDED_PROXY_MEANING = (
+    "the same Gemini model line through OpenRouter, grounded on Google Search "
+    "like the official API"
+)
+
+
 def _citation(url: str, title: str = "") -> dict:
     return {"url": url, "domain": domain_of(url), "title": title}
+
+
+def _grounded_citation(url: str, title: str = "") -> dict:
+    """A citation that may be a Google grounding redirect. The redirect's own
+    host would credit every source to ``vertexaisearch.cloud.google.com``;
+    Google puts the real domain in the title, so a title that looks like a
+    domain wins. Shared by the native and the OpenRouter Gemini paths."""
+    cit = _citation(url, title)
+    if title and "." in title and " " not in title:
+        cit["domain"] = title.lower().removeprefix("www.")
+    return cit
 
 
 def poll_perplexity(prompt: str, key: str) -> EngineAnswer:
@@ -256,10 +314,7 @@ def poll_gemini(prompt: str, key: str) -> EngineAnswer:
             uri, title = web.get("uri", ""), web.get("title", "")
             if not uri:
                 continue
-            cit = _citation(uri, title)
-            if title and "." in title and " " not in title:
-                cit["domain"] = title.lower().removeprefix("www.")
-            answer.citations.append(cit)
+            answer.citations.append(_grounded_citation(uri, title))
     except Exception as exc:  # noqa: BLE001
         answer.latency_ms = int((time.monotonic() - started) * 1000)
         answer.error = f"{type(exc).__name__}: {exc}"
@@ -473,9 +528,16 @@ def poll_openrouter(engine: str, prompt: str, key: str) -> EngineAnswer:
     model = OPENROUTER_ENGINE_MODELS[engine]
     started = time.monotonic()
     answer = EngineAnswer(engine=engine, model=model, via="openrouter")
-    body: dict = {"model": model, "messages": [{"role": "user", "content": prompt}]}
+    body: dict = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": OPENROUTER_MAX_TOKENS,
+    }
     if engine in _NEEDS_WEB_PLUGIN:
-        body["plugins"] = [{"id": "web"}]
+        plugin: dict = {"id": "web"}
+        if engine in _NATIVE_SEARCH_ENGINES:
+            plugin["engine"] = "native"
+        body["plugins"] = [plugin]
     try:
         resp = httpx.post(
             OPENROUTER_URL,
@@ -488,13 +550,24 @@ def poll_openrouter(engine: str, prompt: str, key: str) -> EngineAnswer:
             answer.error = f"HTTP {resp.status_code}: {resp.text[:200]}"
             return answer
         data = resp.json()
-        message = (data.get("choices") or [{}])[0].get("message", {})
+        choice = (data.get("choices") or [{}])[0]
+        message = choice.get("message") or {}
         answer.text = message.get("content", "") or ""
+        if not answer.text.strip():
+            # A 200 with no answer is a truncated or refused call (reasoning
+            # used up max_tokens, a content filter), not "the engine said
+            # nothing about us". Banked as an answer it would read as a zero.
+            answer.error = (
+                f"empty answer from {model} "
+                f"(finish_reason={choice.get('finish_reason') or 'unknown'})"
+            )
+            return answer
+        cite_of = _grounded_citation if engine in _NATIVE_SEARCH_ENGINES else _citation
         for note in message.get("annotations") or []:
             cite = note.get("url_citation") or {}
             url = cite.get("url") or (note.get("url") if note.get("type") == "url_citation" else "")
             if url:
-                answer.citations.append(_citation(url, cite.get("title", note.get("title", ""))))
+                answer.citations.append(cite_of(url, cite.get("title", note.get("title", ""))))
         if not answer.citations:
             for url in data.get("citations") or []:  # Sonar passthrough
                 if isinstance(url, str) and url:
@@ -514,35 +587,68 @@ NATIVE_POLLERS: dict[str, Callable[[str, str], EngineAnswer]] = {
 
 # ------------------------------------------------------------- the specs ----
 
+def _routes(engine: str) -> tuple[str, str]:
+    """The order an engine's two routes are tried in."""
+    if engine in OPENROUTER_FIRST:
+        return ("openrouter", "native")
+    return ("native", "openrouter")
+
+
 def _poll_chat(engine: str, prompt: str) -> EngineAnswer:
-    """Native API when its key exists; OpenRouter as fallback when there is no
-    native key OR the native call fails (quota, outage). Missing everything →
-    EngineAnswer(error=...), never a raise."""
-    native_key = engine_key(engine)
-    answer = None
-    if native_key:
-        answer = NATIVE_POLLERS[engine](prompt, native_key)
-        answer.via = "native"
+    """Primary route, then the other one when the primary has no key OR fails
+    (quota, outage, 402). Missing everything → EngineAnswer(error=...), never
+    a raise.
+
+    A fallback answer carries the primary's failure on ``fallback_error`` so
+    the run log can count it. When every route fails, the error names each
+    route with its own reason ("openrouter: HTTP 402 …; native: HTTP 402 …"),
+    never only the last one tried.
+    """
+    keys = {"native": engine_key(engine), "openrouter": openrouter_key()}
+    failures: list[str] = []
+    last: EngineAnswer | None = None
+    for route in _routes(engine):
+        key = keys[route]
+        if not key:
+            continue
+        if route == "native":
+            answer = NATIVE_POLLERS[engine](prompt, key)
+            answer.via = "native"
+        else:
+            answer = poll_openrouter(engine, prompt, key)
         if not answer.error:
+            if failures:
+                answer.fallback_error = "; ".join(failures)
             return answer
-    or_key = openrouter_key()
-    if or_key:
-        return poll_openrouter(engine, prompt, or_key)
-    return answer or EngineAnswer(engine=engine, error="no API key configured")
+        failures.append(f"{route}: {answer.error}")
+        last = answer
+    if last is None:
+        return EngineAnswer(engine=engine, error="no API key configured")
+    if len(failures) > 1:
+        last.error = "; ".join(failures)
+    return last
 
 
 def _chat_status(engine: str) -> dict:
-    if engine_key(engine):
+    """The surface the engine's PRIMARY route measures — the one a healthy
+    poll answers on. A native key no longer makes Gemini read "native": it is
+    polled through OpenRouter first (:data:`OPENROUTER_FIRST`), and the chip
+    must name the surface the numbers actually come from."""
+    native, proxied = bool(engine_key(engine)), bool(openrouter_key())
+    if proxied and engine in OPENROUTER_FIRST:
+        mode, model = "proxy", OPENROUTER_ENGINE_MODELS[engine]
+    elif native:
         mode, model = "native", NATIVE_ENGINE_MODELS[engine]
-    elif openrouter_key():
+    elif proxied:
         mode, model = "proxy", OPENROUTER_ENGINE_MODELS[engine]
     else:
         mode, model = "off", ""
+    grounded = mode == "proxy" and engine in _NATIVE_SEARCH_ENGINES
     return {
         "connected": mode != "off",
         "mode": mode,
         "model": model,
-        "means": MODE_MEANING[mode],
+        "means": GROUNDED_PROXY_MEANING if grounded else MODE_MEANING[mode],
     }
 
 
