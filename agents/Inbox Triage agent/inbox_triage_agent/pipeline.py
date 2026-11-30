@@ -389,14 +389,25 @@ def model_gate(now: datetime | None = None) -> ModelGate:
     return ModelGate(open=False, probed=True)
 
 
+#: The one refusal status that can be about a single email: a 403 that is not
+#: moderation (a model or a content policy that will not take it). 401 and
+#: 402 never are — no email causes an auth or a payment refusal — so they are
+#: always the account: never charged, no row, the breaker, the checkpoint held
+#: (owner decision 2026-12-01, after a window that read every refusal as
+#: per-message burned rows when the account died again after a good probe,
+#: and a window that held refusals back looped on two poison emails).
+AMBIGUOUS_REFUSALS = frozenset({403})
+
+
 def _per_message_until(doc: dict | None) -> datetime | None:
-    """Until when a refusal is one message's, not the account's: one cool-off
-    after the last probe that got an answer (``closed_at``). The probe sent a
-    call as large as a real one and was answered, so a real call refused
-    inside that window is about that call — an email a model or a content
-    policy will not take — and pausing every inbox for it would loop: the
-    probe passes, the same email is refused, the breaker opens again.
-    ``None`` while the breaker is open, or when no probe has closed it."""
+    """Until when a non-moderation 403 is one message's, not the account's:
+    one cool-off after the last probe that got an answer (``closed_at``). The
+    probe sent a call as large as a real one and was answered, so a 403 on a
+    real call inside that window is about that call — an email a model or a
+    content policy will not take — and pausing every inbox for it would loop:
+    the probe passes, the same email is refused, the breaker opens again.
+    ``None`` while the breaker is open, or when no probe has closed it. Never
+    applies to 401/402 (:data:`AMBIGUOUS_REFUSALS`)."""
     doc = doc or {}
     if doc.get("open") or doc.get("probe_result") != "ok":
         return None
@@ -935,7 +946,12 @@ class _Work:
         self.seen.add(message_id)
         return True
 
-    def refusal_is_per_message(self, message_id: str) -> bool:
+    def refusal_is_per_message(self, message_id: str, status: int) -> bool:
+        """Only an ambiguous status (a non-moderation 403) can be one
+        message's: refused alone before, or inside the post-probe window. A
+        401 or 402 is the account, every time."""
+        if status not in AMBIGUOUS_REFUSALS:
+            return False
         if message_id in self.known_refused:
             return True
         return (
@@ -958,7 +974,7 @@ class _Work:
             self.model_failures = 0
             self.call_failed.discard(message_id)  # the latest call for an id decides
         except ModelRefused as exc:
-            if not self.refusal_is_per_message(message_id):
+            if not self.refusal_is_per_message(message_id, exc.status):
                 raise
             logger.warning(
                 "a12 %s: refused status=%s %s; read as this message's needs_review, the model "

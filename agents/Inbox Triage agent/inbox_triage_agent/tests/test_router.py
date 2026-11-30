@@ -1326,3 +1326,119 @@ def test_a_gate_that_loses_the_probe_claim_never_probes(world, monkeypatch):
     gate = pipeline.model_gate(clock.t)
     assert gate.open is True and gate.probed is False
     assert router.calls == [], "the loser of the claim made a model call"
+
+
+
+# --------------------------------------------------------------------------- #
+# Pinned 2026-12-01 (tester, ported): the account dying again right after a
+# good probe (402) burns no row; poison emails (a non-moderation 403 every
+# time, while the account answers everything else) never loop the breaker —
+# one, two in one inbox, one in each of two, or one id shared by two users.
+# --------------------------------------------------------------------------- #
+
+POISON_403 = (403, {"error": {"code": 403, "message": "Forbidden for this request"}})
+
+
+def _poison(box, mid):
+    box.messages[mid] = _message(mid, subject="POISON")
+    hid = int(box.history_id) + 1
+    box.log.append((hid, mid))
+    box.history_id = str(hid)
+
+
+def _walk_fires(store, sheets, clock, cycles, start=0):
+    trace = []
+    for k in range(start, start + cycles):
+        clock.t = NOW + timedelta(minutes=5 * k)
+        status, _body = _walk_cron()
+        trace.append((5 * k, status, bool((store.model_breaker or {}).get("open")),
+                      {s: sorted(_walk_ids(sh)) for s, sh in sheets.items()}))
+    return trace
+
+
+def test_an_account_that_dies_again_right_after_a_good_probe_burns_no_rows(world):
+    store, boxes, sheets, router, clock = world
+    store.open_inbox_model_breaker(now=NOW, until=NOW + timedelta(seconds=900), reason="r", status=402)
+    router.mode = "ok"  # the probe gets an answer ...
+    router.per_subject["Paralegal"] = (402, {"error": {"code": 402, "message": "Insufficient credits"}})
+    boxes["ua"].arrive("m1", "m2", "m3", "m4", "m5")
+    report = []
+    for minutes in (15, 20, 25, 30, 35):
+        clock.t = NOW + timedelta(minutes=minutes)
+        status, _body = _walk_cron()
+        docs = {k.split("__")[1]: (d["status"], d["attempts"], d.get("retry_due"))
+                for k, d in store.messages.items()}
+        report.append((minutes, status, bool((store.model_breaker or {}).get("open")),
+                       len(_walk_ids(sheets["sheet-ua"])), docs))
+    assert not [r for r in report if r[3] or r[4]], "\n".join(map(str, report))
+    assert store.connections["ua"]["checkpoint"]["history_id"] == "800"
+
+
+def test_a_lone_poison_email_among_healthy_mail_lands_once_and_does_not_stall(world):
+    store, boxes, sheets, router, clock = world
+    router.mode = "ok"
+    router.per_subject["POISON"] = POISON_403
+    boxes["ua"].arrive("h1")
+    _poison(boxes["ua"], "p1")
+    boxes["ua"].arrive("h2")
+    trace = _walk_fires(store, sheets, clock, 12)  # one hour
+    assert sorted(_walk_ids(sheets["sheet-ua"])) == ["h1", "h2", "p1"], trace
+    assert store.messages["ua__p1"]["status"] == "needs_review", trace
+    assert store.connections["ua"]["checkpoint"]["history_id"] == boxes["ua"].history_id, trace
+    assert trace[-1][1] == 200 and not trace[-1][2], trace
+
+
+def test_one_inbox_with_two_poison_emails_does_not_loop_the_breaker_for_everyone(world):
+    store, boxes, sheets, router, clock = world
+    router.mode = "ok"
+    router.per_subject["POISON"] = POISON_403
+    _poison(boxes["ua"], "p1")
+    _poison(boxes["ua"], "p2")
+    boxes["ua"].arrive("h1")
+    boxes["ub"].arrive("b1")
+    trace = _walk_fires(store, sheets, clock, 24)  # two hours
+    statuses = [t[1] for t in trace]
+    assert {"p1", "p2", "h1"} <= set(_walk_ids(sheets["sheet-ua"])), trace
+    assert _walk_ids(sheets["sheet-ub"]) == ["b1"] and trace[-1][1] == 200, trace
+    assert statuses.count(503) <= 3, f"one pause, not a loop: {statuses}"
+
+
+def test_two_inboxes_each_holding_a_different_poison_email_do_not_loop(world):
+    store, boxes, sheets, router, clock = world
+    router.mode = "ok"
+    router.per_subject["POISON"] = POISON_403
+    _poison(boxes["ua"], "pa")
+    _poison(boxes["ub"], "pb")
+    boxes["ua"].arrive("ha")
+    boxes["ub"].arrive("hb")
+    trace = _walk_fires(store, sheets, clock, 24)
+    statuses = [t[1] for t in trace]
+    assert "pa" in _walk_ids(sheets["sheet-ua"]) and "pb" in _walk_ids(sheets["sheet-ub"]), trace
+    assert trace[-1][1] == 200 and statuses.count(503) <= 3, f"one pause, not a loop: {statuses}"
+
+
+def test_a_poison_id_in_one_inbox_is_not_poison_in_another_with_the_same_id(world):
+    store, boxes, sheets, router, clock = world
+    router.mode = "ok"
+    router.per_subject["POISON"] = POISON_403
+    _poison(boxes["ua"], "x1")  # ua's x1 is poison
+    boxes["ub"].arrive("x1")  # ub's x1 (the same Gmail id) is healthy
+    trace = _walk_fires(store, sheets, clock, 12)
+    assert _walk_ids(sheets["sheet-ub"]) == ["x1"] and store.messages["ub__x1"]["status"] == "ok", trace
+    assert _walk_ids(sheets["sheet-ua"]) == ["x1"], trace
+    assert store.messages["ua__x1"]["status"] == "needs_review", trace
+
+
+def test_a_poison_inbox_that_is_deferred_for_a_while_loses_and_doubles_nothing(world, monkeypatch):
+    store, boxes, sheets, router, clock = world
+    router.mode = "ok"
+    router.per_subject["POISON"] = POISON_403
+    _poison(boxes["ua"], "p1")
+    boxes["ua"].arrive("h1")
+    _walk_fires(store, sheets, clock, 4)  # the breaker opens on p1, the probe closes it
+    monkeypatch.setenv("INBOX_CRON_BUDGET_SECONDS", "10")  # everyone deferred for two fires
+    _walk_fires(store, sheets, clock, 2, start=4)
+    monkeypatch.delenv("INBOX_CRON_BUDGET_SECONDS")
+    trace = _walk_fires(store, sheets, clock, 8, start=6)
+    ids = _walk_ids(sheets["sheet-ua"])
+    assert sorted(ids) == ["h1", "p1"] and len(ids) == len(set(ids)), trace
