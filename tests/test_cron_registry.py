@@ -654,12 +654,31 @@ def test_a_rejected_api_key_is_critical_and_writes_the_provider_error_line(provi
         r.getMessage() for r in caplog.records]
 
 
-def test_a_dead_native_gemini_key_is_a_warning_with_its_status(providers):
+def test_a_dead_native_gemini_key_is_reported_honestly_but_never_raises_the_level(
+        providers, caplog):
+    """Owner decision 2026-12-01: Google billing stays off, Gemini runs through
+    OpenRouter, native is only a fallback. A 402 there must not turn the
+    morning run into a WARN email — but the response still says what Google
+    answered."""
     routes, _seen, _keys = providers
     routes["generativelanguage"] = _Resp(402, {"error": {"status": "PAYMENT_REQUIRED"}})
-    reading = provider_balance.gemini_reachability()
-    assert (reading["http"], reading["level"]) == (402, "warn")
-    assert "402" in reading["reason"]
+    with caplog.at_level("INFO", logger="agentos.provider_balance"):
+        report = provider_balance.check(NOON_WED)
+    gemini = report["providers"]["gemini"]
+    assert (gemini["gemini_native"], gemini["http"], gemini["level"]) == (
+        "billing_disabled", 402, "info")
+    assert report["level"] == "unknown"           # OpenRouter's state, not Gemini's
+    line = next(r for r in caplog.records if "provider=gemini" in r.getMessage())
+    assert line.levelname == "INFO"
+    assert "gemini_native=billing_disabled" in line.getMessage()
+    assert "level=warn" not in line.getMessage()
+
+
+def test_serper_still_drives_the_level(providers):
+    routes, _seen, _keys = providers
+    routes["generativelanguage"] = _Resp(402, None)
+    routes[provider_balance.SERPER_ACCOUNT_URL] = _Resp(200, {"balance": 100})
+    assert provider_balance.check(NOON_WED)["level"] == "warn"
 
 
 def test_the_gemini_probe_asks_for_one_token_with_the_key_in_the_header(providers):
@@ -704,7 +723,7 @@ def test_an_invisible_balance_never_logs_above_info(providers, caplog):
 
 def test_a_real_warning_outranks_an_invisible_balance(providers):
     routes, _seen, _keys = providers
-    routes["generativelanguage"] = _Resp(402, None)
+    routes[provider_balance.SERPER_ACCOUNT_URL] = _Resp(200, {"balance": 100})
     assert provider_balance.check(NOON_WED)["level"] == "warn"
 
 
