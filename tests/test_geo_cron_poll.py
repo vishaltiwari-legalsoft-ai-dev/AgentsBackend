@@ -235,6 +235,20 @@ def test_an_unconfigured_brand_does_not_hide_a_real_failure(client, monkeypatch,
     assert set(res.json()["not_configured"]) == {"stale"}
 
 
+def test_a_spent_serp_budget_is_skipped_with_its_reason_not_failed(client, monkeypatch):
+    def spent(brand, **kwargs):
+        raise geo_poll.SerpBudgetSpent("SERP monthly call budget is spent — resumes next month")
+
+    monkeypatch.setattr(geo_poll, "ensure_config", lambda brand: {})
+    monkeypatch.setattr(geo_poll, "poll_until_done", spent)
+
+    res = client.post("/api/geo/cron/poll", headers={"x-cron-key": CRON_KEY})
+
+    assert res.status_code == 200
+    assert (res.json()["status"], res.json()["failed"]) == ("ok", 0)
+    assert "SERP monthly call budget is spent" in res.json()["skipped"]["legalsoft"]
+
+
 def test_a_healthy_sweep_still_answers_200(client, monkeypatch):
     _swept(monkeypatch, geo_poll.RUN_OK)
 

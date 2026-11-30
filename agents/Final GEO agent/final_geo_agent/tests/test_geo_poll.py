@@ -2127,3 +2127,37 @@ def test_a_brand_with_no_prompts_is_not_configured_and_says_so_on_the_run_log(mo
 def test_no_prompts_is_still_a_value_error_for_the_console():
     """The console route answers ValueError as 409; the subclass keeps that."""
     assert issubclass(geo_poll.NoPromptsConfigured, ValueError)
+
+
+def test_a_sweep_the_cap_stops_before_any_work_writes_no_run_entry(fake_engine):
+    """No work, no entry: the day's budget was already spent before this fire."""
+    seed_prompts(3)
+    state.save(geo_poll.config_doc_id(BRAND["id"]), geo_poll.ensure_config(BRAND) | {
+        "daily_cap": 1, "counters": {geo_poll._today(): 1}})
+
+    result = geo_poll.poll_until_done(BRAND, runs=1, batch_size=10)
+
+    assert result["stop_code"] == geo_poll.STOP_DAILY_CAP and fake_engine == []
+    assert geo_runlog.recent_runs(BRAND["id"]) == []
+
+
+def test_a_sweep_refused_by_a_live_lease_writes_no_run_entry(monkeypatch):
+    seed_prompts(3)
+    _engines(monkeypatch, perplexity=True)
+    monkeypatch.setattr(geo_engines, "poll_engine", lambda e, p: EngineAnswer(engine=e, text="x"))
+    _plant_lease("vishal@legalsoft.com", "theirs")
+
+    geo_poll.poll_until_done(BRAND, runs=1, batch_size=5)
+
+    assert geo_runlog.recent_runs(BRAND["id"]) == []
+
+
+def test_a_spent_serp_budget_is_its_own_refusal(monkeypatch):
+    seed_prompts(2)
+    monkeypatch.setattr(geo_engines, "available_engines",
+                        lambda: {"perplexity": False, "aio": True, "ai_mode": False})
+    state.save(geo_poll.config_doc_id(BRAND["id"]), geo_poll.ensure_config(BRAND) | {
+        "aio_monthly_cap": 1, "counters_aio": {geo_poll._month(): 1}})
+    with pytest.raises(geo_poll.SerpBudgetSpent):
+        geo_poll.poll_step(BRAND, runs=1, batch_size=5)
+    assert issubclass(geo_poll.SerpBudgetSpent, ValueError)      # console still answers 409

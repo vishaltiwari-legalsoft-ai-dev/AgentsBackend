@@ -132,6 +132,12 @@ RUN_OK, RUN_DEGRADED, RUN_FAILED = "ok", "degraded", "failed"
 RUN_NOT_CONFIGURED = "not_configured"
 
 
+class SerpBudgetSpent(ValueError):
+    """Every engine left for this brand is a billed SERP engine and the month's
+    SERP budget is spent. A guard doing its job, not a failed sweep: the cron
+    files it under ``skipped`` with this reason."""
+
+
 class NoPromptsConfigured(ValueError):
     """The brand has no enabled prompts, so there is nothing to ask. A
     ``ValueError`` so the console route keeps answering it as before; the cron
@@ -1493,7 +1499,7 @@ def poll_step(
     if aio_capped:
         usable = [e for e in usable if e not in geo_engines.SERP_ENGINES]
         if not usable:
-            raise ValueError("SERP monthly call budget is spent — resumes next month")
+            raise SerpBudgetSpent("SERP monthly call budget is spent — resumes next month")
 
     day = _today()
     docs = _load_day_docs(brand["id"], usable, day)
@@ -1564,21 +1570,26 @@ def poll_step(
             # Out of budget ends this loop, so hand the brand back now instead
             # of holding it for a TTL over a sweep that cannot continue.
             _release_lease(brand["id"], lease_run_id)
-        # The cap ENDS the sweep, so it is logged like any other ending — the
-        # run log used to skip it, and with it every degraded engine that ran
-        # before the cap was reached. Bounded: the cron stops on this, and a
-        # second console loop is refused by the once-a-day gate before here.
+        # The cap ENDS the sweep, so a sweep that did work before reaching it
+        # is logged like any other ending — the run log used to skip it, and
+        # with it every degraded engine that ran first. "Did work" = this
+        # named loop already holds the lease (only a step that ran takes or
+        # refreshes it); a loop the cap stops before its first batch polled
+        # nothing and writes nothing.
+        held = _live_lease(cfg, dt.datetime.now(dt.timezone.utc)) or {}
+        did_work = lease_run_id is not None and held.get("run_id") == lease_run_id
         health_today = cfg.get("poll_health") or {}
-        _record_run(
-            brand, day, [a for e in docs for a in docs[e].get("answers") or []],
-            trigger=trigger,
-            steps=int(health_today.get("steps") or 0) if health_today.get("day") == day else 0,
-            done=done_before, total=total, completed=False,
-            terminal_reason=(
-                f"daily engine-call cap reached — {used} of {cap} calls used today"
-            ),
-            stop_code=STOP_DAILY_CAP,
-        )
+        if did_work:
+            _record_run(
+                brand, day, [a for e in docs for a in docs[e].get("answers") or []],
+                trigger=trigger,
+                steps=int(health_today.get("steps") or 0) if health_today.get("day") == day else 0,
+                done=done_before, total=total, completed=False,
+                terminal_reason=(
+                    f"daily engine-call cap reached — {used} of {cap} calls used today"
+                ),
+                stop_code=STOP_DAILY_CAP,
+            )
         return _progress(
             done=done_before, total=total, used=used, cap=cap, engines=usable,
             day=day, aio_capped=aio_capped, aio_credits_month=aio_used_month(cfg),

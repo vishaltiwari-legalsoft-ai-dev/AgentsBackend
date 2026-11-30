@@ -1063,6 +1063,9 @@ def cron_poll(request: Request, response: Response,
             # up. Named in ``not_configured`` and on the brand's run log.
             skipped[brand["id"]] = f"not configured: {exc}"
             not_configured[brand["id"]] = str(exc)
+        except geo_poll.SerpBudgetSpent as exc:
+            # the monthly SERP guard did its job; nothing failed
+            skipped[brand["id"]] = f"budget: {exc}"
         except Exception as exc:  # noqa: BLE001 — one bad brand must not kill the sweep
             logger.exception("geo cron poll failed for %s", brand["id"])
             results[brand["id"]] = {"ok": False, "error": str(exc)}
