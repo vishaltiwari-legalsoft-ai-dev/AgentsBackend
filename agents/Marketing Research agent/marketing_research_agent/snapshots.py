@@ -16,7 +16,9 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config
-from .sources.sheets_source import _find_blocks, _month_columns, _num
+from .sources.sheets_source import (
+    _find_blocks, _month_columns, _num, is_template_title, tab_slug,
+)
 
 logger = logging.getLogger("agentos.mr.snapshots")
 
@@ -166,7 +168,7 @@ _CHANNEL_MAP: list[tuple[str, str, int, str]] = [
 
 
 def slugify(title: str) -> str:
-    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", (title or "").strip().lower())).strip("-")
+    return tab_slug(title)
 
 
 def is_tracker_grid(rows: list[list[str]]) -> bool:
@@ -413,12 +415,6 @@ def list_snapshots(slug: str | None = None, month: str | None = None,
     return out
 
 
-#: Tab slugs that are tracker-shaped but never a vendor. ``template`` is the
-#: workbook's blank vendor layout (gid 504821989), captured daily until
-#: 2026-12-01 and riding along in every sweep.
-_TEMPLATE_SLUGS = frozenset({"template"})
-
-
 def capture_workbook(grids, *, year: int, today: date) -> list[dict]:
     """Capture every tracker-format tab; skip the rest; never abort the run.
 
@@ -431,8 +427,9 @@ def capture_workbook(grids, *, year: int, today: date) -> list[dict]:
     Looker dump, never a live vendor, and the two paths must agree on what a
     vendor is or the snapshot totals drift from the dataset's.
 
-    The TEMPLATE tab is skipped too: it is the blank layout new vendor tabs
-    are copied from, tracker-shaped but never a vendor.
+    The TEMPLATE tab is skipped too (``sheets_source.is_template_title``, the
+    same rule both dataset paths apply): new vendor tabs are copied from it and
+    it carries a vendor's figures, so it is tracker-shaped but never a vendor.
 
     Every doc this run writes is stamped with one ``sweep_id`` (and ``hidden``,
     always ``False`` given the skip — present so a reader can tell a stamped doc
@@ -446,7 +443,7 @@ def capture_workbook(grids, *, year: int, today: date) -> list[dict]:
         try:
             if getattr(g, "hidden", False):
                 results.append({"tab": g.title, "skipped": True, "reason": "hidden"})
-            elif slugify(g.title) in _TEMPLATE_SLUGS:
+            elif is_template_title(g.title):
                 results.append({"tab": g.title, "skipped": True, "reason": "template"})
             else:
                 snap = capture_tab(g.rows, title=g.title, gid=g.gid, year=year, today=today)

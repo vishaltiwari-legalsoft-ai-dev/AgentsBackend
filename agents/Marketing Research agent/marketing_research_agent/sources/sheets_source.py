@@ -490,6 +490,24 @@ def is_rollup_title(title: str) -> bool:
     return "overall" in (title or "").lower()
 
 
+def tab_slug(title: str) -> str:
+    """``"Meta 360 RA"`` -> ``"meta-360-ra"`` (``snapshots.slugify`` is this)."""
+    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9]+", "-", (title or "").strip().lower())).strip("-")
+
+
+#: Tab slugs that are tracker-shaped but never a vendor. ``template`` (gid
+#: 504821989) is the tab new vendor tabs are copied from; on 2026-12-01 it held
+#: Meta 360 RA's figures verbatim, so counting it double-counted that vendor.
+TEMPLATE_SLUGS = frozenset({"template"})
+
+
+def is_template_title(title: str) -> bool:
+    """True for the workbook's TEMPLATE tab. The one rule snapshot capture and
+    both dataset paths (Sheets API and xlsx) apply, so the live totals and the
+    snapshots agree on what a vendor is."""
+    return tab_slug(title) in TEMPLATE_SLUGS
+
+
 def is_rollup_scope(rows: list[list[str]]) -> bool:
     """True when A1 says the tab is currently showing the consolidated view.
 
@@ -918,6 +936,8 @@ def fetch_all_trackers(
             # and they sit BEFORE the vendors, so this also saves their fetches.
             if tab.get("hidden"):
                 continue
+            if is_template_title(tab["title"]):
+                continue  # a copy of a vendor tab, never a vendor (no fetch either)
             rows = fetch_tab_values(spreadsheet_id, tab["title"], service=svc)[:max_rows]
             if is_rollup_title(tab["title"]):
                 # Workbook layout rule (user, 2026-07-27): every tab BEFORE the
@@ -964,6 +984,8 @@ def _fetch_all_trackers_xlsx(
     for name in wb.sheetnames:
         ws = wb[name]
         if getattr(ws, "sheet_state", "visible") != "visible":
+            continue  # same rule as the API path
+        if is_template_title(name):
             continue  # same rule as the API path
         rows: list[list[str]] = []
         for row in ws.iter_rows(values_only=True):
