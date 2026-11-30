@@ -522,6 +522,15 @@ def poll_dataforseo(engine: str, prompt: str, login: str, password: str) -> Engi
     return answer
 
 
+def _json_body(resp):
+    """The parsed error body, or None — only read to tell a moderation 403
+    from a refused account."""
+    try:
+        return resp.json()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def poll_openrouter(engine: str, prompt: str, key: str) -> EngineAnswer:
     """One engine-equivalent answer via OpenRouter — mainstream model + web
     search where the model has none of its own. Citations come back as
@@ -549,7 +558,8 @@ def poll_openrouter(engine: str, prompt: str, key: str) -> EngineAnswer:
         answer.latency_ms = int((time.monotonic() - started) * 1000)
         if resp.status_code != 200:
             # the shared credit/auth signal (app.services.openrouter)
-            log_provider_error(resp.status_code, agent="a10", surface=f"geo_engine:{engine}")
+            log_provider_error(resp.status_code, agent="a10", surface=f"geo_engine:{engine}",
+                               body=_json_body(resp))
             answer.error = f"HTTP {resp.status_code}: {resp.text[:200]}"
             return answer
         data = resp.json()

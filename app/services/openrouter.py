@@ -55,12 +55,36 @@ def _default_headers() -> dict[str, str]:
 CREDIT_OR_AUTH_STATUSES = frozenset({401, 402, 403})
 
 
-def log_provider_error(status: int | None, *, agent: str | None, surface: str) -> None:
+def is_moderation_refusal(body) -> bool:
+    """A 403 from OpenRouter's moderation refuses ONE input, not the account:
+    its error carries ``metadata.reasons`` / ``metadata.flagged_input`` or says
+    "flagged"/"moderation"; a key or credit 403 does not. The same reading a12
+    applies, so a flagged email or prompt never pages. Read only, never logged."""
+    if not isinstance(body, dict):
+        return False
+    inner = body.get("error") if isinstance(body.get("error"), dict) else body
+    metadata = inner.get("metadata")
+    if isinstance(metadata, dict) and (metadata.get("reasons") or metadata.get("flagged_input")):
+        return True
+    words = str(inner.get("message") or "").lower()
+    return "flagged" in words or "moderation" in words
+
+
+def _json_or_none(response: httpx.Response):
+    try:
+        return response.json()
+    except Exception:  # noqa: BLE001 — a non-JSON error body just is not moderation
+        return None
+
+
+def log_provider_error(status: int | None, *, agent: str | None, surface: str,
+                       body=None) -> None:
     """Write the structured ``provider_error`` line when ``status`` is a
-    credit/auth failure; do nothing for any other status. Public so the few
-    OpenRouter callers outside this module (GEO's engine adapter, the balance
-    probe, the admin key test) emit the identical line."""
-    if status in CREDIT_OR_AUTH_STATUSES:
+    credit/auth failure; do nothing for any other status, or for a moderation
+    403 (``body`` is the parsed error body, when there is one). Public so the
+    few OpenRouter callers outside this module (GEO's engine adapter, the
+    balance probe, the admin key test) emit the identical line."""
+    if status in CREDIT_OR_AUTH_STATUSES and not (status == 403 and is_moderation_refusal(body)):
         logger.error(
             "provider_error provider=openrouter status=%s agent=%s surface=%s",
             status, agent or "unknown", surface,
@@ -85,14 +109,17 @@ class _ProviderErrorLog(BaseCallbackHandler):
         self.agent = agent
 
     def on_llm_error(self, error: BaseException, **kwargs) -> None:  # noqa: ANN003
-        log_provider_error(_status_of(error), agent=self.agent, surface="llm")
+        log_provider_error(_status_of(error), agent=self.agent, surface="llm",
+                           body=getattr(error, "body", None))
 
 
 def _post(url: str, *, agent: str | None, surface: str, **kwargs) -> httpx.Response:
     """``httpx.post`` for this module's raw OpenRouter paths, plus the
     ``provider_error`` line. Raises exactly what ``httpx.post`` raises."""
     response = httpx.post(url, **kwargs)
-    log_provider_error(response.status_code, agent=agent, surface=surface)
+    if response.status_code in CREDIT_OR_AUTH_STATUSES:
+        log_provider_error(response.status_code, agent=agent, surface=surface,
+                           body=_json_or_none(response))
     return response
 
 

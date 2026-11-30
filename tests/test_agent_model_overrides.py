@@ -682,3 +682,37 @@ def test_the_image_path_writes_the_line_once_and_does_not_retry_a_402(app_config
     assert len(calls) == 1
     assert _provider_lines(caplog) == [
         "provider_error provider=openrouter status=402 agent=a1 surface=image"]
+
+
+def test_a_moderation_403_refuses_one_input_and_never_pages(app_config, monkeypatch, caplog):
+    """A flagged prompt is not a dead account; the same reading a12 applies."""
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    flagged = openai.APIStatusError(
+        "Error code: 403", response=httpx.Response(403, request=request),
+        body={"code": 403, "message": "Input was flagged by moderation",
+              "metadata": {"reasons": ["harassment"], "flagged_input": "..."}})
+
+    def generate(self, *a, **k):
+        raise flagged
+
+    monkeypatch.setattr(ChatOpenAI, "_generate", generate)
+    with caplog.at_level("ERROR", logger="agentos.openrouter"), pytest.raises(openai.APIStatusError):
+        openrouter_service.get_llm(agent_id="a9").invoke("hello")
+    assert _provider_lines(caplog) == []
+
+    monkeypatch.setattr(openrouter_service.httpx, "post", lambda *a, **k: httpx.Response(
+        403, json={"error": {"message": "Input was flagged by moderation"}}))
+    with caplog.at_level("ERROR", logger="agentos.openrouter"), \
+            pytest.raises(openrouter_service.OpenRouterHTTPError):
+        openrouter_service.chat_completion({"model": "m", "messages": []}, agent="a6")
+    assert _provider_lines(caplog) == []
+
+
+def test_a_key_403_still_pages(app_config, monkeypatch, caplog):
+    monkeypatch.setattr(openrouter_service.httpx, "post", lambda *a, **k: httpx.Response(
+        403, json={"error": {"message": "Key is disabled"}}))
+    with caplog.at_level("ERROR", logger="agentos.openrouter"), \
+            pytest.raises(openrouter_service.OpenRouterHTTPError):
+        openrouter_service.chat_completion({"model": "m", "messages": []}, agent="a6")
+    assert _provider_lines(caplog) == [
+        "provider_error provider=openrouter status=403 agent=a6 surface=chat_completion"]
