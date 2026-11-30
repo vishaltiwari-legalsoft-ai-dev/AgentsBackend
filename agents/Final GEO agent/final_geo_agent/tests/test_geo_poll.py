@@ -2056,3 +2056,74 @@ def test_a_healthy_sweep_reports_ok_on_the_run_log_and_the_result(fake_engine):
     assert (result["status"], result["degraded_engines"]) == (geo_poll.RUN_OK, {})
     run = geo_runlog.recent_runs(BRAND["id"])[0]
     assert (run["status"], run["degraded_engines"], run["fallbacks"]) == (geo_poll.RUN_OK, {}, {})
+
+
+# ------------------------------------------- every sweep exit is logged ----
+# Found on staging 2026-11-30: a cron sweep that stopped on the daily cap or
+# the wall clock wrote no run-log entry, so its status / degraded_engines /
+# fallbacks never reached geo-runlog-<brand>. Every exit records exactly one.
+
+
+def test_a_cron_sweep_stopped_by_the_daily_cap_is_on_the_run_log(fake_engine):
+    seed_prompts(3)
+    geo_poll.ensure_config(BRAND)
+    geo_poll.save_config(BRAND["id"], {"daily_cap": 2})
+
+    result = geo_poll.poll_until_done(BRAND, runs=1, batch_size=10)
+
+    assert result["stop_code"] == geo_poll.STOP_DAILY_CAP and result["done"] == 2
+    runs = geo_runlog.recent_runs(BRAND["id"])
+    assert len(runs) == 1, f"cap-stopped cron sweep wrote {len(runs)} run-log entries"
+    assert runs[0]["status"] == geo_poll.RUN_OK and runs[0]["calls"] == 2
+    assert "daily engine-call cap" in runs[0]["stopped_because"]
+
+
+def test_a_degraded_cron_sweep_out_of_wall_clock_is_on_the_run_log(monkeypatch):
+    seed_prompts(3)
+
+    def half_dead(engine, prompt):
+        if engine == "gemini":
+            return EngineAnswer(engine=engine, model="g", error="HTTP 402: payment required")
+        return EngineAnswer(engine=engine, model="p", text="Legal Soft is fine")
+
+    monkeypatch.setattr(geo_engines, "available_engines",
+                        lambda: {"perplexity": True, "gemini": True, "chatgpt": False})
+    monkeypatch.setattr(geo_engines, "poll_engine", half_dead)
+    ticks = iter([0.0, 0.0] + [5.0] * 20)          # one step, then out of time
+
+    result = geo_poll.poll_until_done(
+        BRAND, runs=1, batch_size=2, budget_seconds=1.0, clock=lambda: next(ticks)
+    )
+
+    assert "budget exhausted" in result["stopped_because"]
+    assert result["status"] == geo_poll.RUN_DEGRADED
+    runs = geo_runlog.recent_runs(BRAND["id"])
+    assert len(runs) == 1, f"clock-stopped degraded sweep wrote {len(runs)} run-log entries"
+    assert runs[0]["status"] == geo_poll.RUN_DEGRADED and "gemini" in runs[0]["degraded_engines"]
+    assert runs[0]["trigger"] == "cron" and runs[0]["completed"] is False
+
+
+def test_a_sweep_that_finishes_or_dies_on_an_engine_still_logs_exactly_once(monkeypatch):
+    seed_prompts(2)
+    _engines(monkeypatch, perplexity=True, gemini=True)
+    monkeypatch.setattr(geo_engines, "poll_engine", lambda e, p: (
+        EngineAnswer(engine=e, error="HTTP 402") if e == "gemini"
+        else EngineAnswer(engine=e, model="p", text="Legal Soft answers.")))
+
+    geo_poll.poll_until_done(BRAND, runs=1, batch_size=2)       # stops on the dead engine
+
+    assert len(geo_runlog.recent_runs(BRAND["id"])) == 1
+
+
+def test_a_brand_with_no_prompts_is_not_configured_and_says_so_on_the_run_log(monkeypatch):
+    _engines(monkeypatch, perplexity=True)
+    with pytest.raises(geo_poll.NoPromptsConfigured):
+        geo_poll.poll_until_done(BRAND, runs=1, batch_size=2)
+    (run,) = geo_runlog.recent_runs(BRAND["id"])
+    assert run["status"] == geo_poll.RUN_NOT_CONFIGURED
+    assert "No enabled prompts" in run["stopped_because"] and run["calls"] == 0
+
+
+def test_no_prompts_is_still_a_value_error_for_the_console():
+    """The console route answers ValueError as 409; the subclass keeps that."""
+    assert issubclass(geo_poll.NoPromptsConfigured, ValueError)

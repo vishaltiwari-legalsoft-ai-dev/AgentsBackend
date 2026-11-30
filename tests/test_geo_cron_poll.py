@@ -201,6 +201,40 @@ def test_a_sweep_that_measured_nothing_counts_as_failed(client, monkeypatch):
     assert (res.json()["status"], res.json()["ok"], res.json()["failed"]) == ("failed", 0, 1)
 
 
+def test_a_brand_with_no_prompts_is_not_configured_not_failed(client, monkeypatch):
+    """A self-serve brand nobody has set up must not 502 the cron every day."""
+    def no_prompts(brand, **kwargs):
+        raise geo_poll.NoPromptsConfigured("No enabled prompts — generate the prompt universe first")
+
+    monkeypatch.setattr(geo_poll, "ensure_config", lambda brand: {})
+    monkeypatch.setattr(geo_poll, "poll_until_done", no_prompts)
+
+    res = client.post("/api/geo/cron/poll", headers={"x-cron-key": CRON_KEY})
+
+    assert res.status_code == 200
+    body = res.json()
+    assert (body["status"], body["failed"], body["degraded"]) == ("ok", 0, [])
+    assert body["not_configured"]["legalsoft"].startswith("No enabled prompts")
+    assert body["skipped"]["legalsoft"].startswith("not configured:")
+
+
+def test_an_unconfigured_brand_does_not_hide_a_real_failure(client, monkeypatch, three_brands):
+    def sweep(brand, **kwargs):
+        if brand["id"] == "stale":
+            raise geo_poll.NoPromptsConfigured("No enabled prompts")
+        return {"brand_id": brand["id"], "steps": 1, "done": 0, "total": 9,
+                "completed": False, "stopped_because": "x",
+                "status": geo_poll.RUN_FAILED, "degraded_engines": {"perplexity": "all failed"}}
+
+    monkeypatch.setattr(geo_poll, "ensure_config", lambda brand: {})
+    monkeypatch.setattr(geo_poll, "poll_until_done", sweep)
+
+    res = client.post("/api/geo/cron/poll", headers={"x-cron-key": CRON_KEY})
+
+    assert res.status_code == 502
+    assert set(res.json()["not_configured"]) == {"stale"}
+
+
 def test_a_healthy_sweep_still_answers_200(client, monkeypatch):
     _swept(monkeypatch, geo_poll.RUN_OK)
 

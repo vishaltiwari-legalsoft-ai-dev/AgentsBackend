@@ -1116,9 +1116,8 @@ def parse_page(url: str, html_text: str, status: int = 200) -> PageFacts:
 # those can be attacker-influenced. Unrestricted that is
 # an arbitrary GET from inside the VPC: 169.254.169.254 for metadata, a Redis
 # or admin port for a scan oracle, and the response reflected to whoever asked.
-# app/routers/canva.py::_fetch_bytes is the same idea with a fixed allowlist;
-# here the whole public web is legitimate, so the check is on the address the
-# name resolves to instead.
+# A fixed host allowlist cannot work here — the whole public web is
+# legitimate — so the check is on the address the name resolves to instead.
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 MAX_REDIRECT_HOPS = 4
 

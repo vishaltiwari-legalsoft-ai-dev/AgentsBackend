@@ -1029,6 +1029,7 @@ def cron_poll(request: Request, response: Response,
     deadline = time.monotonic() + budget
     results: dict[str, dict] = {}
     skipped: dict[str, str] = {}
+    not_configured: dict[str, str] = {}
     unreached: list[str] = []
 
     due: list[tuple[float, dict]] = []
@@ -1055,10 +1056,13 @@ def cron_poll(request: Request, response: Response,
             continue
         try:
             results[brand["id"]] = geo_poll.poll_until_done(brand, budget_seconds=remaining)
-        except CredentialMissing as exc:
-            # no engine key is a configuration fact, not a sweep failure — it
-            # must not put the scheduler into a retry loop
+        except (CredentialMissing, geo_poll.NoPromptsConfigured) as exc:
+            # no engine key, or no enabled prompts, is a configuration fact,
+            # not a sweep failure — it must not put the scheduler into a retry
+            # loop, nor page anyone daily for a self-serve brand nobody has set
+            # up. Named in ``not_configured`` and on the brand's run log.
             skipped[brand["id"]] = f"not configured: {exc}"
+            not_configured[brand["id"]] = str(exc)
         except Exception as exc:  # noqa: BLE001 — one bad brand must not kill the sweep
             logger.exception("geo cron poll failed for %s", brand["id"])
             results[brand["id"]] = {"ok": False, "error": str(exc)}
@@ -1072,7 +1076,8 @@ def cron_poll(request: Request, response: Response,
     failed = len(failed_ids)
     ok = len(results) - failed
     out: dict = {
-        "brands": results, "skipped": skipped, "unreached": unreached,
+        "brands": results, "skipped": skipped, "not_configured": not_configured,
+        "unreached": unreached,
         "ok": ok, "failed": failed, "degraded": sorted(degraded),
         "budget_seconds": budget, "status": "ok",
     }

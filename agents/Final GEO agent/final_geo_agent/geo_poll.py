@@ -127,6 +127,16 @@ STOP_ENGINE_FAILED = "engine_failed"            # the providers are not answerin
 #: failed most of its calls, or answered mostly through its fallback route, or
 #: the sweep stopped on a dead engine. ``ok``: none of that.
 RUN_OK, RUN_DEGRADED, RUN_FAILED = "ok", "degraded", "failed"
+#: The brand cannot be swept yet (no enabled prompts): a configuration fact,
+#: like a missing key, never a failure — kept out of the cron's failure count.
+RUN_NOT_CONFIGURED = "not_configured"
+
+
+class NoPromptsConfigured(ValueError):
+    """The brand has no enabled prompts, so there is nothing to ask. A
+    ``ValueError`` so the console route keeps answering it as before; the cron
+    files it under ``skipped`` with the missing-key case instead of counting a
+    self-serve brand nobody has set up as a failed sweep every day."""
 #: The share of an engine's calls that must go wrong before the run is
 #: degraded. Half, because "most of its calls" is the failure that matters: a
 #: blip here and there is retried by the next step, an engine that loses half
@@ -1344,10 +1354,17 @@ def poll_until_done(
             if clock() >= deadline:
                 stop = "budget exhausted — remaining tasks resume on the next run"
                 break
-            progress = poll_step(
-                brand, engines=engines, runs=runs, batch_size=batch_size,
-                trigger="cron", holder=holder, lease_run_id=run_id,
-            )
+            try:
+                progress = poll_step(
+                    brand, engines=engines, runs=runs, batch_size=batch_size,
+                    trigger="cron", holder=holder, lease_run_id=run_id,
+                )
+            except NoPromptsConfigured as exc:
+                # Nothing to ask is a setup fact: one run-log line saying so
+                # (the panel can show why nothing is measured), then up to the
+                # cron, which files it as not configured rather than failed.
+                _record_not_configured(brand, str(exc))
+                raise
             steps += 1
             if progress.get("terminal"):
                 stop = progress.get("terminal_reason") or "terminal"
@@ -1360,9 +1377,11 @@ def poll_until_done(
         # The sweep's health, from the day as it now stands on disk. Without it
         # the cron could only tell "the loop ran" from "the loop raised", and a
         # sweep whose Gemini calls all failed answered 200 for four weeks.
+        answers_today = (
+            day_answers(brand["id"], progress.get("date") or _today()) if steps else []
+        )
         health = engine_health(
-            day_answers(brand["id"], progress.get("date") or _today()) if steps else [],
-            engine_stopped=progress.get("stop_code") == STOP_ENGINE_FAILED,
+            answers_today, engine_stopped=progress.get("stop_code") == STOP_ENGINE_FAILED,
         )
         finished = (
             progress.get("done", 0) >= progress.get("total", 0)
@@ -1375,7 +1394,21 @@ def poll_until_done(
             # still today's measurement, so the chart gets its point either way.
             # A refused sweep polled nothing, so it has nothing to bank — the
             # sweep that holds the lease will record the day's point itself.
-            _record_history(brand, ensure_config(brand), _today())
+            cfg = ensure_config(brand)
+            _record_history(brand, cfg, _today())
+            if not progress.get("terminal"):
+                # A terminal step (dead engine, daily cap) logged its own run
+                # entry; a sweep stopped by the wall clock had nobody to — so
+                # its status and degraded engines never reached the run log.
+                day = progress.get("date") or _today()
+                health_today = cfg.get("poll_health") or {}
+                _record_run(
+                    brand, day, answers_today, trigger=SCHEDULED_TRIGGER,
+                    steps=(int(health_today.get("steps") or 0)
+                           if health_today.get("day") == day else steps),
+                    done=progress.get("done", 0), total=progress.get("total", 0),
+                    completed=False, terminal_reason=stop,
+                )
         return {
             "brand_id": brand["id"],
             "steps": steps,
@@ -1451,7 +1484,7 @@ def poll_step(
 
     prompts = geo_prompts.enabled_prompts(brand["id"])
     if not prompts:
-        raise ValueError("No enabled prompts — generate the prompt universe first")
+        raise NoPromptsConfigured("No enabled prompts — generate the prompt universe first")
 
     # joint monthly spend guard for the billed SERP engines: when the month's
     # budget is spent they simply leave the panel until next month — honestly
@@ -1531,6 +1564,21 @@ def poll_step(
             # Out of budget ends this loop, so hand the brand back now instead
             # of holding it for a TTL over a sweep that cannot continue.
             _release_lease(brand["id"], lease_run_id)
+        # The cap ENDS the sweep, so it is logged like any other ending — the
+        # run log used to skip it, and with it every degraded engine that ran
+        # before the cap was reached. Bounded: the cron stops on this, and a
+        # second console loop is refused by the once-a-day gate before here.
+        health_today = cfg.get("poll_health") or {}
+        _record_run(
+            brand, day, [a for e in docs for a in docs[e].get("answers") or []],
+            trigger=trigger,
+            steps=int(health_today.get("steps") or 0) if health_today.get("day") == day else 0,
+            done=done_before, total=total, completed=False,
+            terminal_reason=(
+                f"daily engine-call cap reached — {used} of {cap} calls used today"
+            ),
+            stop_code=STOP_DAILY_CAP,
+        )
         return _progress(
             done=done_before, total=total, used=used, cap=cap, engines=usable,
             day=day, aio_capped=aio_capped, aio_credits_month=aio_used_month(cfg),
@@ -1950,6 +1998,23 @@ def _run_summary(
         "score": score,
         "plan_progress": plan_progress,
     }
+
+
+def _record_not_configured(brand: dict, reason: str) -> None:
+    """The run-log line for a scheduled sweep that could not start because the
+    brand is not set up. Same best-effort discipline as :func:`_record_run`."""
+    try:
+        now = dt.datetime.now(dt.timezone.utc).isoformat()
+        geo_runlog.record_run(brand["id"], {
+            "day": _today(), "started_at": now, "finished_at": now, "duration_s": 0.0,
+            "trigger": SCHEDULED_TRIGGER, "steps": 0, "done": 0, "total": 0,
+            "completed": False, "stopped_because": reason, "terminal_reason": reason,
+            "engines": [], "calls": 0, "errors": {}, "fallbacks": {},
+            "status": RUN_NOT_CONFIGURED, "degraded_engines": {}, "no_aio": 0,
+            "score": None, "plan_progress": None,
+        })
+    except Exception:  # noqa: BLE001 — derived artifact, never fatal
+        logger.exception("geo: could not record not-configured run for %s", brand.get("id"))
 
 
 def _record_run(
