@@ -4029,3 +4029,63 @@ def test_three_rows_a_policy_keeps_rejecting_never_trip_the_fire_or_block_new_ma
     assert report.ok is True and report.new_rows == 1, report.error
     assert sheet.inserted[0][ID] == "a1"
     assert all(connected.messages[f"{UID}__p{i}"]["attempts"] == 1 for i in (1, 2, 3))
+
+
+
+# --------------------------------------------------------------------------- #
+# Pinned 2026-12-01 (owner decision): classify refusals by status, not by
+# guessing. 401 and 402 are ALWAYS the account — no email causes an auth or a
+# payment refusal — so they never get the post-probe window: the breaker,
+# nothing written, nothing charged, the checkpoint held. Only a non-moderation
+# 403 is ambiguous, and keeps the window: charged per message, so poison
+# emails never stall anyone.
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("status, per_message", [(401, False), (402, False), (403, True)])
+def test_right_after_a_good_probe_only_a_403_is_one_messages_and_401_402_are_the_account(
+    status, per_message, connected, mailbox, sheet, scripted
+):
+    _closed_by_a_probe(connected, NOW - timedelta(minutes=1))
+    scripted.refuse["ODD"] = _provider_error(status)
+    mailbox.messages = {"p": _message("p", subject="ODD"), "b": _message("b")}
+    mailbox.history_added = ["p", "b"]
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    if per_message:
+        assert report.ok is True and report.model_refused is False and report.new_rows == 2
+        poison = connected.messages[f"{UID}__p"]
+        assert (poison["status"], poison["attempts"], poison["refused_status"]) == ("needs_review", 1, 403)
+        assert connected.model_breaker["open"] is False
+    else:
+        assert report.model_refused is True and connected.model_breaker["open"] is True
+        assert connected.messages == {} and sheet.inserted == []
+        assert connected.connections[UID]["checkpoint"]["history_id"] == "800"
+
+
+def test_a_message_refused_alone_before_is_still_the_account_on_a_402(
+    connected, mailbox, sheet, scripted
+):
+    mailbox.messages = {"p": _message("p", subject="POISON")}
+    sheet.rows = {"p": 3}
+    tracked = {"user_id": UID, "message_id": "p", "status": "needs_review", "attempts": 2,
+               "retry_due": True, "sheet_row": 3, "refused_status": 403}
+    connected.messages[f"{UID}__p"] = dict(tracked)
+    scripted.refuse["POISON"] = _provider_error(402)
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.model_refused is True and connected.model_breaker["open"] is True
+    assert connected.messages[f"{UID}__p"] == tracked, "not charged"
+
+
+def test_an_account_that_dies_again_right_after_a_good_probe_writes_and_charges_nothing(
+    connected, mailbox, sheet, scripted
+):
+    """The probe fits, then every call gets 402 (a low balance shared by all
+    agents): the first refusal re-opens the breaker; nothing is written."""
+    _closed_by_a_probe(connected, NOW - timedelta(minutes=1))
+    scripted.error = _provider_error(402)
+    mailbox.messages = {f"m{i}": _message(f"m{i}") for i in range(1, 6)}
+    mailbox.history_added = [f"m{i}" for i in range(1, 6)]
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.model_refused is True and scripted.invocations == 1
+    assert connected.messages == {} and sheet.inserted == []
+    assert connected.connections[UID]["checkpoint"]["history_id"] == "800"
+    assert connected.model_breaker["open"] is True

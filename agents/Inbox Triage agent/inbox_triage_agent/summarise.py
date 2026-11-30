@@ -15,11 +15,12 @@ and the HTTP status says how:
   the fire, holds the checkpoint, and opens the global model breaker
   (``pipeline.model_gate``). Born 2026-12-01: OpenRouter answered 402 for six
   days and each message became a blank ``needs_review`` row whose retries
-  burned against the same dead account. The one exception is the pipeline's
-  to make: a refusal within one cool-off of a probe that got an answer (the
-  probe is as large as a real call), or of a message refused alone before,
-  is that message's — a ``needs_review`` row — so one email cannot loop the
-  breaker for every inbox.
+  burned against the same dead account. 401 and 402 are always the account.
+  The one exception is the pipeline's to make, for a non-moderation 403 only:
+  within one cool-off of a probe that got an answer (the probe is as large
+  as a real call), or for a message refused alone before, it is that
+  message's — a charged ``needs_review`` row — so a poison email cannot loop
+  the breaker for every inbox.
 * **403 from moderation** — one message the provider's filter flagged. That
   is about the content, not the account: a :class:`Rejected`, like a reply
   the model got wrong, so one email cannot pause every inbox.
