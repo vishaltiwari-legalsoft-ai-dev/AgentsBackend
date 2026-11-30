@@ -24,7 +24,9 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Callable, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Callable, Iterator, Sequence
 
 logger = logging.getLogger("agentos.google_http")
 
@@ -121,6 +123,55 @@ _RETRY_ATTEMPTS = 3
 _RETRY_BACKOFF_SECONDS = (1.0, 3.0)
 
 
+#: The absolute deadline (a ``time.monotonic()`` value) of the call chain this
+#: thread is running, for callers that bound every Google call they make by one
+#: wall clock — the Inbox Triage fire, whose Sheets AND Gmail reads share the
+#: connection's slice of the cron budget. ``None`` (the default, and what every
+#: caller outside :func:`within_deadline` sees) changes nothing. A context
+#: variable rather than a parameter threaded through every read: the fire is
+#: one synchronous chain on one worker thread, and the deadline belongs to the
+#: whole chain. Moved here from ``inbox_triage_agent.sheet_writer`` on
+#: 2026-12-01 so the Gmail path reads the same deadline; ``sheet_writer``
+#: re-exports both names.
+_call_deadline: ContextVar[float | None] = ContextVar("google_call_deadline", default=None)
+
+
+@contextmanager
+def within_deadline(deadline: float | None) -> Iterator[None]:
+    """Run the block with :func:`current_deadline` answering ``deadline``."""
+    token = _call_deadline.set(deadline)
+    try:
+        yield
+    finally:
+        _call_deadline.reset(token)
+
+
+def current_deadline() -> float | None:
+    """The deadline the enclosing :func:`within_deadline` set, or ``None``."""
+    return _call_deadline.get()
+
+
+def describe_failure(exc: BaseException | None, request=None) -> str:
+    """A failure in words that name no resource: the HTTP status (and the
+    request's method when it has one) or the exception's class.
+
+    Never ``str(exc)``: ``str(HttpError)`` embeds the request URL, and the URL
+    carries a spreadsheet id, a message id or a mailbox. That reached Cloud
+    Logging on every retry until 2026-12-01; it reached ``last_poll.error``
+    through the exception text below, too."""
+    from googleapiclient.errors import HttpError
+
+    method = str(getattr(request, "method", "") or "")
+    suffix = f" ({method})" if method else ""
+    if exc is None:
+        return "unknown" + suffix
+    if isinstance(exc, HttpError):
+        return f"HTTP {getattr(exc.resp, 'status', None)}{suffix}"
+    if isinstance(exc, TimeoutError):
+        return "timed out" + suffix
+    return type(exc).__name__ + suffix
+
+
 def _is_transient(exc: BaseException) -> bool:
     """Whether *exc* is the kind of failure a second attempt might survive.
 
@@ -182,17 +233,17 @@ def execute_with_retry(
                     logger.warning(
                         "%s failed (%s); not retrying — another attempt could not finish "
                         "before the deadline (attempt %d/%d made)",
-                        what, exc, attempts, _RETRY_ATTEMPTS,
+                        what, describe_failure(exc, request), attempts, _RETRY_ATTEMPTS,
                     )
                     break
                 logger.warning(
                     "%s failed (%s); retrying in %ss (attempt %d/%d)",
-                    what, exc, wait, attempt + 2, _RETRY_ATTEMPTS,
+                    what, describe_failure(exc, request), wait, attempt + 2, _RETRY_ATTEMPTS,
                 )
                 time.sleep(wait)
     noun = "attempt" if attempts == 1 else "attempts"
     tail = " (stopped before the deadline)" if deadline_hit else ""
-    err = unavailable(f"{what} failed after {attempts} {noun}{tail}: {last}")
+    err = unavailable(f"{what} failed after {attempts} {noun}{tail}: {describe_failure(last, request)}")
     err.attempts = attempts  # type: ignore[attr-defined]
     err.deadline_hit = deadline_hit  # type: ignore[attr-defined]
     raise err from last

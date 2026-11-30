@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 import app  # noqa: F401 — registers the agent roots on sys.path
 from app.config import settings
 from app.main import app as fastapi_app
+from app.routers import inbox
 from app.security import get_current_user
 from app.services import firestore_repo, run_tracking
 from inbox_triage_agent import gmail_oauth, pipeline, sheet_writer
@@ -31,7 +32,8 @@ COLLEAGUE = {"id": "user-bbbb", "email": "him@legalsoft.com",
              "session_id": "s", "timezone": "UTC"}
 STATUS_KEYS = {
     "enabled", "service_account_email", "gmail", "sheet", "backfill", "last_poll",
-    "next_poll_at", "sheet_breaker", "rows_24h", "needs_review", "generated_at",
+    "next_poll_at", "sheet_breaker", "model_breaker", "deferred", "rows_24h", "needs_review",
+    "generated_at",
 }
 
 
@@ -713,25 +715,43 @@ def test_a_huge_backfill_cannot_take_the_whole_fire_from_the_users_after_it(monk
     budgets = _fair_setup(monkeypatch, store, ids, heavy={"u1-heavy"}, offset=0)
     body = client.post("/api/inbox/cron/poll", headers={"x-cron-key": "test-only-key"}).json()
     assert list(budgets) == ids and body["unreached"] == 0, "everyone after the heavy user was reached"
-    assert budgets["u1-heavy"] == pytest.approx(270.0 / 3), "an equal share, not the whole 240s"
-    # What the heavy user did not get is re-split between the other two.
-    assert budgets["u2"] == pytest.approx((270.0 - 90.0) / 2)
+    reserve = pipeline.RESERVE_PLAN_SECONDS
+    # 270s less three users' reserves leaves 75s of work, 25s each — under
+    # the floor, so each share is the reserves plus the 30s floor: never the
+    # whole 240s, and never a share that is all reserve.
+    assert budgets["u1-heavy"] == pytest.approx(reserve + inbox.FAIR_WORK_FLOOR_SECONDS)
+    assert budgets["u2"] == pytest.approx(reserve + inbox.FAIR_WORK_FLOOR_SECONDS)
+    # What the heavy user and the idle one left is the last user's.
+    assert budgets["u3"] == pytest.approx(270.0 - budgets["u1-heavy"] - 1.0)
+    assert body["status"] == "ok" and body["deferred"] == 0
 
 
 def test_when_a_fire_cannot_reach_everyone_the_rotation_makes_the_rest_go_first_next(
     monkeypatch, store, trail, members_domain
 ):
     ids = [f"u{n:02d}" for n in range(10)]
+    floor = pipeline.RESERVE_PLAN_SECONDS + inbox.FAIR_WORK_FLOOR_SECONDS
     budgets = _fair_setup(monkeypatch, store, ids, heavy=set(ids), offset=0)
-    body = client.post("/api/inbox/cron/poll", headers={"x-cron-key": "test-only-key"}).json()
+    resp = client.post("/api/inbox/cron/poll", headers={"x-cron-key": "test-only-key"})
+    body = resp.json()
     first = list(budgets)
-    assert first == ids[:5] and body["unreached"] == 5
-    assert all(b <= 60.0 for b in budgets.values()), "the floor share, never the whole fire"
+    # 95 + 95 + the 80s left: three reached, each with real work time in its
+    # share. Before 2026-12-01 five were "reached" with 54-60s shares and the
+    # 65s of reserves taken out of them — work time zero, reported ok.
+    assert first == ids[:3] and body["unreached"] == 7
+    assert all(b <= floor for b in budgets.values()), "the floor share, never the whole fire"
+    assert all(b - pipeline.RESERVE_PLAN_SECONDS >= pipeline.MIN_WORK_SECONDS for b in budgets.values())
+    # The seven it could not reach are deferred — not ok, on their panels.
+    assert body["deferred"] == 7 and resp.status_code == 207 and body["status"] == "partial"
+    assert store.connections["u09"]["deferred"]["count"] == 1
 
-    budgets2 = _fair_setup(monkeypatch, store, [], heavy=set(ids), offset=5)
-    body = client.post("/api/inbox/cron/poll", headers={"x-cron-key": "test-only-key"}).json()
-    assert list(budgets2) == ids[5:] and body["unreached"] == 5
-    assert set(first) | set(budgets2) == set(ids), "two fires reach all ten"
+    seen = set(first)
+    for offset in (3, 6, 9):
+        later = _fair_setup(monkeypatch, store, [], heavy=set(ids), offset=offset)
+        client.post("/api/inbox/cron/poll", headers={"x-cron-key": "test-only-key"})
+        assert list(later)[0] == ids[offset], "the rotation leads with the next user"
+        seen |= set(later)
+    assert seen == set(ids), "four fires reach all ten"
 
 
 def test_the_rotation_advances_one_user_per_poll_interval():
@@ -826,3 +846,141 @@ def test_a_fire_where_the_only_connection_is_paused_records_no_trail_row(
     resp = client.post("/api/inbox/cron/poll", headers={"x-cron-key": "test-only-key"})
     assert resp.status_code == 200 and resp.json()["skipped"] == 1 and resp.json()["failed"] == 0
     assert trail == []
+
+
+# --------------------------------------------------------------------------- #
+# Pinned 2026-12-01: the model outage answered 207, never 5xx, for six days —
+# the trickle path wrote blank rows and called them ok, and the first users in
+# the rotation got a share smaller than the reserves, did nothing and called
+# it ok too. A refusal of the account now opens one breaker for every user and
+# the cron answers 503 (the PAGE policy's >=500); a user with no usable time
+# is deferred, which is not ok; nothing worked + something failed is 5xx.
+# --------------------------------------------------------------------------- #
+
+from inbox_triage_agent import summarise  # noqa: E402
+
+from .test_pipeline import ScriptedLLM, _provider_error  # noqa: E402
+
+UB = {"id": "ub", "email": "b@legalsoft.com"}
+
+
+def test_one_refusal_opens_the_breaker_for_every_user_and_the_cron_answers_503(
+    monkeypatch, store, trail, mailbox, sheet, grant, members_domain, as_user
+):
+    monkeypatch.setenv("INBOX_CRON_KEY", "test-only-key")
+    _member(store, OWNER)
+    _member(store, UB)
+    monkeypatch.setattr(inbox, "_rotation_offset", lambda count, now=None: 0)  # "ub" first
+    llm = ScriptedLLM()
+    llm.error = _provider_error(402)
+    monkeypatch.setattr(summarise, "build_llm", lambda: llm)
+    mailbox.messages = {"m1": _message("m1")}
+    mailbox.history_added = ["m1"]
+
+    resp = client.post("/api/inbox/cron/poll", headers={"x-cron-key": "test-only-key"})
+
+    assert resp.status_code == 503, resp.text
+    body = resp.json()
+    assert body["status"] == "model_unavailable" and body["failed"] == 1 and body["skipped"] == 1
+    assert body["ok"] == 0 and body["deferred"] == 0
+    by_user = {u["user"]: u for u in body["users"]}
+    refused, after = by_user[pipeline.user_label("ub")], by_user[pipeline.user_label(OWNER["id"])]
+    assert refused["model_refused"] is True and refused["ok"] is False
+    assert after["skipped"] == pipeline.SKIPPED_MODEL_BREAKER, "the user after it is not fired"
+    assert llm.invocations == 1 and mailbox.fetched == ["m1"], "one call, on the first message"
+    assert body["model_breaker"]["open"] is True and body["model_breaker"]["status"] == 402
+    assert store.messages == {} and sheet.inserted == []
+    for uid in ("ub", OWNER["id"]):
+        assert store.connections[uid]["checkpoint"]["history_id"] == "800"
+    assert trail[-1]["status"] == "model_unavailable", "the fire that opened it is recorded"
+    assert "ub" not in resp.text and "@" not in resp.text
+
+    # Every user's panel shows it.
+    as_user(OWNER)
+    shown = client.get("/api/inbox/status").json()["model_breaker"]
+    assert shown["open"] is True and "out of credits" in shown["reason"]
+
+    # The next fire: still 503, nothing asked of the model, Gmail or a lease,
+    # and no trail row — the 503 is what pages, a row per fire is noise.
+    rows, leases = len(trail), list(store.lease_attempts)
+    resp = client.post("/api/inbox/cron/poll", headers={"x-cron-key": "test-only-key"})
+    assert resp.status_code == 503 and resp.json()["skipped"] == 2
+    assert llm.invocations == 1 and mailbox.fetched == ["m1"] and store.lease_attempts == leases
+    assert len(trail) == rows
+
+    # The cool-off ends and the account is topped up: one probe, closed,
+    # and the same fire polls everyone.
+    store.model_breaker["open_until"] = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+    llm.error = None
+    resp = client.post("/api/inbox/cron/poll", headers={"x-cron-key": "test-only-key"})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "ok" and store.model_breaker["open"] is False
+    assert len(store.probe_claims) == 1
+    assert all(store.connections[uid]["last_poll"]["ok"] for uid in ("ub", OWNER["id"]))
+
+
+def test_every_user_deferred_for_want_of_budget_is_503_never_a_success(
+    monkeypatch, store, trail, members_domain
+):
+    monkeypatch.setenv("INBOX_CRON_KEY", "test-only-key")
+    monkeypatch.setenv("INBOX_CRON_BUDGET_SECONDS", "10")  # under pipeline.MIN_FIRE_SECONDS
+    _member(store, OWNER)
+    _member(store, UB)
+    fired: list[str] = []
+    monkeypatch.setattr(pipeline, "fire", lambda uid, *, email, budget_seconds: fired.append(uid))
+    resp = client.post("/api/inbox/cron/poll", headers={"x-cron-key": "test-only-key"})
+    assert resp.status_code == 503, resp.text
+    body = resp.json()
+    assert body["status"] == "deferred" and body["deferred"] == 2 and body["ok"] == 0
+    assert body["unreached"] == 2 and fired == []
+    assert all(u["ok"] is False and u["deferred"] and u["error"] is None for u in body["users"])
+    assert store.connections[OWNER["id"]]["deferred"]["count"] == 1, "on her panel"
+    assert trail[-1]["status"] == "deferred"
+
+
+def test_a_user_whose_share_cannot_cover_its_reserves_is_deferred_and_degrades_the_fire(
+    monkeypatch, store, trail, members_domain
+):
+    monkeypatch.setenv("INBOX_CRON_KEY", "test-only-key")
+    _member(store, {"id": "ua", "email": "a@legalsoft.com"})
+    _member(store, UB)
+
+    def fire(uid, *, email, budget_seconds):
+        if uid == "ub":
+            return FireReport(user_id=uid, ok=False, deferred="This poll was postponed: …")
+        return FireReport(user_id=uid, new_rows=1, messages_read=1)
+    monkeypatch.setattr(pipeline, "fire", fire)
+    resp = client.post("/api/inbox/cron/poll", headers={"x-cron-key": "test-only-key"})
+    assert resp.status_code == 207 and resp.json()["status"] == "partial"
+    assert resp.json()["deferred"] == 1 and resp.json()["failed"] == 0 and resp.json()["ok"] == 1
+
+    del store.connections["ua"]
+    resp = client.post("/api/inbox/cron/poll", headers={"x-cron-key": "test-only-key"})
+    assert resp.status_code == 503 and resp.json()["status"] == "deferred", "deferred alone is not ok"
+
+
+def test_nothing_worked_and_something_failed_is_5xx_even_beside_a_paused_connection(
+    monkeypatch, store, trail, members_domain
+):
+    """A connection skipped by its Sheets breaker is neither a failure nor
+    work: beside it, one failure and nothing else is a total failure."""
+    monkeypatch.setenv("INBOX_CRON_KEY", "test-only-key")
+    _member(store, {"id": "ua", "email": "a@legalsoft.com"})
+    _member(store, UB)
+
+    def fire(uid, *, email, budget_seconds):
+        if uid == "ua":
+            return FireReport(user_id=uid, skipped=pipeline.SKIPPED_SHEET_UNREACHABLE)
+        return FireReport(user_id=uid, ok=False, error="Gmail profile was refused: HTTP 403")
+    monkeypatch.setattr(pipeline, "fire", fire)
+    resp = client.post("/api/inbox/cron/poll", headers={"x-cron-key": "test-only-key"})
+    assert resp.status_code == 502 and resp.json()["status"] == "failed"
+
+
+def test_nobody_connected_reads_no_breaker_and_probes_nothing(monkeypatch, store, trail, members_domain):
+    monkeypatch.setenv("INBOX_CRON_KEY", "test-only-key")
+    store.model_breaker = {"open": True, "open_until": "2000-01-01T00:00:00+00:00", "since": "x",
+                           "reason": "r", "status": 402}
+    monkeypatch.setattr(summarise, "build_llm", lambda: pytest.fail("no probe without users"))
+    resp = client.post("/api/inbox/cron/poll", headers={"x-cron-key": "test-only-key"})
+    assert resp.status_code == 200 and store.probe_claims == [] and trail == []

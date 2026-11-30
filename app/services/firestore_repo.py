@@ -1923,9 +1923,23 @@ def delete_gsc_grant(brand_id: str) -> None:
 # equality-only (``user_id ==``, ``retry_due ==``) on purpose: Firestore
 # serves that from single-field indexes, so nothing in this section needs an
 # entry in ``firestore.indexes.json``. No mail body is ever stored.
+#
+# ``inbox_triage_system/model_breaker`` is the ONE document that is not per
+# user: the global model breaker (2026-12-01). When OpenRouter refuses the
+# a12 account itself (401/402/403), every user's fire would get the same
+# answer, so one refusal pauses them all; the cron probes once per cool-off.
+# A fixed doc id, read by id, so no query and no index. It holds a status
+# code, a reason sentence and timestamps — never a key, never a user id.
 
 INBOX_CONNECTIONS = "inbox_triage"
 INBOX_MESSAGES = "inbox_triage_messages"
+INBOX_SYSTEM = "inbox_triage_system"
+_INBOX_MODEL_BREAKER_DOC = "model_breaker"
+
+#: The three states :func:`inbox_model_breaker_state` answers.
+MODEL_BREAKER_CLOSED = "closed"
+MODEL_BREAKER_OPEN = "open"
+MODEL_BREAKER_PROBE_DUE = "probe_due"
 
 
 def get_inbox_connection(user_id: str) -> Optional[dict[str, Any]]:
@@ -2076,6 +2090,124 @@ def release_inbox_lease(user_id: str, *, owner: str, held: str) -> bool:
         return True
 
     return _apply(transaction)
+
+
+def _parse_moment(raw: Any) -> Optional[datetime]:
+    if not raw:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(raw))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def inbox_model_breaker_state(current: Optional[dict[str, Any]], now: datetime) -> str:
+    """The breaker rule, pure so the a12 fake store applies the SAME rule the
+    transactions do. ``closed`` when there is no document or it is not open;
+    ``open`` while ``open_until`` is in the future; ``probe_due`` once it has
+    passed (or is unreadable) and nobody has yet claimed the probe — the
+    breaker stays shut until a probe proves the account works."""
+    doc = current or {}
+    if not doc.get("open"):
+        return MODEL_BREAKER_CLOSED
+    until = _parse_moment(doc.get("open_until"))
+    if until is not None and until > now:
+        return MODEL_BREAKER_OPEN
+    return MODEL_BREAKER_PROBE_DUE
+
+
+def _inbox_model_breaker_ref():
+    return _db().collection(INBOX_SYSTEM).document(_INBOX_MODEL_BREAKER_DOC)
+
+
+def get_inbox_model_breaker() -> Optional[dict[str, Any]]:
+    doc = _inbox_model_breaker_ref().get()
+    return doc.to_dict() if doc.exists else None
+
+
+def opened_inbox_model_breaker(
+    current: Optional[dict[str, Any]], *, now: datetime, until: datetime, reason: str,
+    status: Optional[int], probe_result: Optional[str] = None,
+) -> dict[str, Any]:
+    """The document an open (or a re-arm) writes, pure for the same reason as
+    :func:`inbox_model_breaker_state`. ``since`` is the start of the episode:
+    kept when the breaker was already open, so a re-armed breaker still says
+    when the outage began."""
+    doc = current or {}
+    since = doc.get("since") if doc.get("open") and doc.get("since") else now.isoformat()
+    return {
+        "open": True,
+        "open_until": until.isoformat(),
+        "since": since,
+        "reason": reason,
+        "status": status,
+        "last_refusal_at": now.isoformat() if probe_result is None else doc.get("last_refusal_at"),
+        "probe_at": doc.get("probe_at"),
+        "probe_result": probe_result,
+        "closed_at": None,
+    }
+
+
+def open_inbox_model_breaker(
+    *, now: datetime, until: datetime, reason: str, status: Optional[int],
+    probe_result: Optional[str] = None,
+) -> dict[str, Any]:
+    """Open the global a12 model breaker until ``until`` — or re-arm it, keeping
+    the episode's ``since`` — read and written in ONE transaction so two fires
+    refused at once agree on when it began. Returns the document written.
+    ``probe_result`` is set when a probe re-arms it without a new refusal (an
+    inconclusive probe), and then the stored reason is what the caller passes
+    back. The same emulator caveat as :func:`take_inbox_lease`."""
+    ref = _inbox_model_breaker_ref()
+    transaction = _db().transaction()
+
+    @firestore.transactional
+    def _apply(txn) -> dict[str, Any]:
+        snap = ref.get(transaction=txn)
+        written = opened_inbox_model_breaker(
+            snap.to_dict() if snap.exists else None, now=now, until=until, reason=reason,
+            status=status, probe_result=probe_result,
+        )
+        txn.set(ref, {**written, "updated_at": _now()})
+        return written
+
+    return _apply(transaction)
+
+
+def claim_inbox_model_probe(*, now: datetime, until: datetime) -> bool:
+    """Take the one probe of this cool-off: only when the breaker reads
+    ``probe_due``, push ``open_until`` to ``until`` and stamp ``probe_at`` —
+    in ONE transaction, so of two cron fires that both find it due exactly one
+    probes. ``False`` when the breaker is closed, still cooling off, or another
+    fire claimed it first. A claimer that dies leaves the breaker open until
+    ``until``: fail-shut, and the next cool-off probes again."""
+    ref = _inbox_model_breaker_ref()
+    transaction = _db().transaction()
+
+    @firestore.transactional
+    def _apply(txn) -> bool:
+        snap = ref.get(transaction=txn)
+        current = snap.to_dict() if snap.exists else None
+        if inbox_model_breaker_state(current, now) != MODEL_BREAKER_PROBE_DUE:
+            return False
+        txn.update(ref, {
+            "open_until": until.isoformat(), "probe_at": now.isoformat(),
+            "probe_result": None, "updated_at": _now(),
+        })
+        return True
+
+    return _apply(transaction)
+
+
+def close_inbox_model_breaker(*, now: datetime, probe_result: str = "ok") -> None:
+    """The probe got an answer: the breaker closes for every user. ``since``
+    and ``reason`` are cleared so the panel shows nothing; ``closed_at`` and
+    ``status`` stay for the record."""
+    _inbox_model_breaker_ref().set({
+        "open": False, "open_until": None, "since": None, "reason": None,
+        "closed_at": now.isoformat(), "probe_result": probe_result, "updated_at": _now(),
+    }, merge=True)
 
 
 def inbox_message_doc_id(user_id: str, message_id: str) -> str:

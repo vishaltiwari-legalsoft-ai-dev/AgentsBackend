@@ -54,9 +54,20 @@ through all of its new mail, so however long a run of failures lasts, the
 first fire to get through starts from the last one that did.
 
 What fails the fire loudly with no rows written: no model key, a revoked
-grant, Gmail or Sheets refusing, or the model failing three messages in a
-row. What does not: one message the model cannot read — that gets its row as
-``needs_review`` and up to three later tries.
+grant, Gmail or Sheets refusing, the model failing three messages in a row,
+or the provider refusing the account (401/402/403) even once — which also
+opens the **global model breaker** (:func:`model_gate`): every user's fire is
+skipped, checkpoints held, one probe call per cool-off, and the cron answers
+503 until a probe gets through. What does not: one message the model cannot
+read — that gets its row as ``needs_review`` and up to three later tries. A
+provider error (timeout, 429, 5xx) on a message is never charged as one of
+those tries: the row is re-asked on a later fire for free.
+
+What a fire does not START: one whose share of the cron cannot cover the
+reserves it must keep back plus :data:`MIN_WORK_SECONDS` of work. It is
+``deferred`` — not ok, recorded for the panel, nothing taken or written —
+instead of a fire that does nothing and reports success (2026-12-01: the
+first users in the rotation were handed shares smaller than the reserves).
 """
 
 from __future__ import annotations
@@ -82,7 +93,8 @@ from .sheet_writer import (
     ORDER_SETTLED, RETRIED_COVER_SECONDS, WORKTREE_CLAIMED, WORKTREE_OURS, LayoutMismatch,
     SheetCheck, SheetsUnavailable, SheetsUnreachable,
 )
-from .summarise import ModelCallFailed, ModelUnavailable
+from . import InboxOffline
+from .summarise import ModelCallFailed, ModelRefused, ModelUnavailable
 from .triage import NEEDS_REVIEW, TEAM_TIMEZONE, Rejected, Verdict
 
 logger = logging.getLogger("agentos.inbox.pipeline")
@@ -120,17 +132,36 @@ MODEL_FAILURE_TRIP = 3
 SHEET_BREAKER_TRIPS_DEFAULT = 3
 SHEET_BREAKER_COOLOFF_DEFAULT_SECONDS = 1200.0
 SKIPPED_SHEET_UNREACHABLE = "sheet_unreachable"
+#: The global model breaker (2026-12-01). One provider refusal of the a12
+#: account (401/402/403) opens it for EVERY connection for this long; the
+#: first cron fire after the cool-off sends one probe call, and an answer
+#: closes it. 15 min = three fires: a topped-up account is noticed within a
+#: quarter of an hour, and a dead one costs four tiny calls an hour.
+MODEL_BREAKER_COOLOFF_DEFAULT_SECONDS = 900.0
+SKIPPED_MODEL_BREAKER = "model_unavailable"
 #: Wall clock for one user's fire. The scheduler's attempt deadline is 300s;
 #: the cron endpoint keeps its whole request under ~270s.
 FIRE_BUDGET_SECONDS = 240.0
 #: Kept back from the budget for the two writes and the persist at the end.
 WRITE_RESERVE_SECONDS = 20.0
-#: Kept back on top of that for the Worktree pass — one Firestore scan, the
-#: two backfills' Gmail reads, one sheet read and at most one Sheets write.
+#: Kept back on top of that for the Worktree pass while either of its
+#: one-time backfills is still going — one Firestore scan, the two backfills'
+#: Gmail reads, one sheet read and at most one Sheets write.
 WORKTREE_RESERVE_SECONDS = 45.0
 #: And kept back inside that, so the sheet read and the tab's write always
-#: happen however long the backfills took.
+#: happen however long the backfills took. Once the backfills are done this
+#: is ALL the Worktree pass holds back: a rebuild is one scan, one read and at
+#: most one write. A tab that is not ours holds back nothing.
 WORKTREE_WRITE_RESERVE_SECONDS = 12.0
+#: The least work time worth starting a fire for, after the reserves. Below
+#: it the fire is ``deferred`` rather than run for nothing.
+MIN_WORK_SECONDS = 15.0
+#: The most any fire keeps back — what the cron plans every user's share
+#: around, so a share always covers the reserves BEFORE it buys work time.
+RESERVE_PLAN_SECONDS = WRITE_RESERVE_SECONDS + WORKTREE_RESERVE_SECONDS
+#: The smallest share that can do anything at all (a fire with no Worktree to
+#: build): below this the cron does not even start the fire.
+MIN_FIRE_SECONDS = WRITE_RESERVE_SECONDS + MIN_WORK_SECONDS
 #: Gmail listing pages one fire gives the thread-id backfill. Each page is
 #: :data:`gmail_client.LIST_THREAD_PAGE_MAX` ``(id, thread id)`` pairs for one
 #: call, so 4 pages is 2,000 messages a fire: a 3,699-row sheet is caught up
@@ -235,6 +266,204 @@ def _breaker_open_until(doc: dict) -> datetime | None:
     not open. Read with a default: every document written before the breaker
     existed has no ``sheet_breaker`` map."""
     return _parse_iso((doc.get("sheet_breaker") or {}).get("open_until"))
+
+
+# --------------------------------------------------------------------------- #
+# The global model breaker
+# --------------------------------------------------------------------------- #
+
+def _model_breaker_cooloff_seconds() -> float:
+    """``INBOX_MODEL_BREAKER_COOLOFF_SECONDS`` — how long one provider refusal
+    pauses every inbox before the next probe. Bounded to one poll interval ..
+    one day; anything unreadable is the default, said so."""
+    raw = os.environ.get("INBOX_MODEL_BREAKER_COOLOFF_SECONDS", "")
+    try:
+        return (
+            max(float(POLL_INTERVAL_SECONDS), min(float(raw), 86400.0)) if raw
+            else MODEL_BREAKER_COOLOFF_DEFAULT_SECONDS
+        )
+    except ValueError:
+        logger.warning("INBOX_MODEL_BREAKER_COOLOFF_SECONDS=%r is not a number — using default", raw)
+        return MODEL_BREAKER_COOLOFF_DEFAULT_SECONDS
+
+
+def _model_breaker_reason(exc: ModelRefused, cooloff: float) -> str:
+    minutes = max(1, int(round(cooloff / 60)))
+    return (
+        f"{str(exc).rstrip('.')}. Every inbox is paused: one test call is made every "
+        f"{minutes} min and polling resumes on its own once it succeeds. Mail is delayed, "
+        "not lost."
+    )
+
+
+def model_breaker_view(doc: dict | None) -> dict:
+    """The breaker as the panel and the cron envelope show it. Every key is
+    present; all but ``open`` are null while it is closed. ``open`` stays true
+    after ``open_until`` has passed until a probe actually closes it — no mail
+    is summarised in between, so "open" is the truth."""
+    doc = doc or {}
+    is_open = bool(doc.get("open"))
+    return {
+        "open": is_open,
+        "open_until": (doc.get("open_until") or None) if is_open else None,
+        "reason": (doc.get("reason") or None) if is_open else None,
+        "since": (doc.get("since") or None) if is_open else None,
+        "status": doc.get("status") if is_open else None,
+    }
+
+
+@dataclass(frozen=True)
+class ModelGate:
+    """What the cron learns once, before any user's fire. ``open`` means no
+    fire may summarise this time; ``probed`` that this call made the one
+    probe of the cool-off."""
+
+    open: bool
+    probed: bool = False
+    view: dict = field(default_factory=lambda: model_breaker_view(None))
+
+
+def model_gate(now: datetime | None = None) -> ModelGate:
+    """Read the global model breaker and, when its cool-off is over, make the
+    ONE probe call that decides whether it closes.
+
+    * closed → ``open=False``, nothing else read or called.
+    * cooling off → ``open=True``; no model call.
+    * cool-off over → claim the probe in a transaction (of two overlapping
+      cron fires exactly one wins; the loser reads it as open) and send
+      :func:`summarise.probe`. An answer closes the breaker for everyone. A
+      refusal re-arms it with a fresh reason. Anything inconclusive (a
+      timeout, a 5xx, no key) keeps it shut for another cool-off — the claim
+      already pushed ``open_until`` — with the result recorded.
+
+    A Firestore failure here propagates: the cron answers 503 rather than
+    poll on a guess."""
+    now = now or _utcnow()
+    doc = firestore_repo.get_inbox_model_breaker()
+    state = firestore_repo.inbox_model_breaker_state(doc, now)
+    if state == firestore_repo.MODEL_BREAKER_CLOSED:
+        return ModelGate(open=False)
+    if state == firestore_repo.MODEL_BREAKER_OPEN:
+        return ModelGate(open=True, view=model_breaker_view(doc))
+    cooloff = _model_breaker_cooloff_seconds()
+    until = now + timedelta(seconds=cooloff)
+    if not firestore_repo.claim_inbox_model_probe(now=now, until=until):
+        return ModelGate(
+            open=True, view=model_breaker_view(firestore_repo.get_inbox_model_breaker() or doc)
+        )
+    previous = doc or {}
+    try:
+        summarise.probe(summarise.build_llm())
+    except ModelRefused as exc:
+        written = firestore_repo.open_inbox_model_breaker(
+            now=now, until=until, reason=_model_breaker_reason(exc, cooloff), status=exc.status,
+        )
+        logger.error(
+            "a12 model breaker still OPEN after its probe: status=%s next_probe=%s",
+            exc.status, until.isoformat(),
+        )
+        return ModelGate(open=True, probed=True, view=model_breaker_view(written))
+    except (ModelCallFailed, ModelUnavailable, InboxOffline) as exc:
+        written = firestore_repo.open_inbox_model_breaker(
+            now=now, until=until, reason=str(previous.get("reason") or str(exc)),
+            status=previous.get("status"), probe_result=f"inconclusive: {exc}",
+        )
+        logger.warning(
+            "a12 model breaker kept OPEN: the probe was inconclusive (%s); next probe at %s",
+            exc, until.isoformat(),
+        )
+        return ModelGate(open=True, probed=True, view=model_breaker_view(written))
+    firestore_repo.close_inbox_model_breaker(now=now)
+    logger.warning(
+        "a12 model breaker CLOSED: the probe got an answer; polling resumes for every inbox "
+        "(open since %s, status=%s)", previous.get("since"), previous.get("status"),
+    )
+    return ModelGate(open=False, probed=True)
+
+
+def _open_model_breaker(exc: ModelRefused, now: datetime) -> str:
+    """One fire was refused: open the breaker for every connection and return
+    the sentence ``last_poll`` carries. A store failure is logged and does not
+    hide the refusal — the fire still reports it, and the cron still stops."""
+    cooloff = _model_breaker_cooloff_seconds()
+    until = now + timedelta(seconds=cooloff)
+    reason = _model_breaker_reason(exc, cooloff)
+    try:
+        firestore_repo.open_inbox_model_breaker(now=now, until=until, reason=reason, status=exc.status)
+    except Exception:  # noqa: BLE001 — the refusal is still reported; say this too
+        logger.exception("a12: could not store the open model breaker")
+    logger.error(
+        "a12 model breaker OPEN: status=%s cooloff_min=%d until=%s — every inbox paused, "
+        "checkpoints held",
+        exc.status, max(1, int(round(cooloff / 60))), until.isoformat(),
+    )
+    return reason
+
+
+# --------------------------------------------------------------------------- #
+# Reserves and deferral
+# --------------------------------------------------------------------------- #
+
+def _worktree_backfilling(doc: dict) -> bool:
+    """Is either one-time Worktree backfill still going, or a sent marker
+    still waiting for its timestamp? Read with defaults: a document from
+    before the Worktree has neither sub-map, which is "not started"."""
+    thread_backfill = doc.get("thread_backfill") or _fresh_thread_backfill()
+    sent_backfill = doc.get("sent_backfill") or _fresh_sent_backfill()
+    return any(
+        sub.get("state") != BACKFILL_DONE for sub in (thread_backfill, sent_backfill)
+    ) or int(sent_backfill.get("unstamped") or 0) > 0
+
+
+def _reserve_seconds(doc: dict) -> float:
+    """What this fire must keep back from its share before any work: the
+    writes and the persist always; the full Worktree reserve only while its
+    backfills run; just the tab's read and write once they are done; nothing
+    more for a tab that is not ours (claimed, or set-up has not looked)."""
+    standing = str((doc.get("sheet") or {}).get("worktree") or "")
+    if standing != WORKTREE_OURS:
+        return WRITE_RESERVE_SECONDS
+    if _worktree_backfilling(doc):
+        return WRITE_RESERVE_SECONDS + WORKTREE_RESERVE_SECONDS
+    return WRITE_RESERVE_SECONDS + WORKTREE_WRITE_RESERVE_SECONDS
+
+
+def _deferral_reason(left: float, reserve: float) -> str:
+    return (
+        f"This poll was postponed: the scheduled run had {max(0, int(left))}s left for this "
+        f"inbox and {int(reserve + MIN_WORK_SECONDS)}s are needed ({int(reserve)}s kept back "
+        "for writing, the rest for reading mail). It goes earlier on a later run. Mail is "
+        "delayed, not lost."
+    )
+
+
+class _Deferred(RuntimeError):
+    """Raised inside a leased fire whose share is gone before work starts."""
+
+
+def _record_deferred(user_id: str, doc: dict, reason: str, now: datetime) -> None:
+    previous = doc.get("deferred") or {}
+    try:
+        firestore_repo.save_inbox_connection(user_id, {"deferred": {
+            "at": _iso(now), "reason": reason, "count": int(previous.get("count") or 0) + 1,
+        }})
+    except Exception:  # noqa: BLE001 — bookkeeping; the report still says deferred
+        logger.exception("a12: could not record the deferral for user %s", user_label(user_id))
+
+
+def defer(user_id: str, *, reason: str, now: datetime | None = None) -> "FireReport":
+    """A user the cron had no share left for: recorded on the panel and
+    reported ``deferred`` (not ok), with nothing taken or written. One read
+    and one write; a failure of either is logged and the report stands."""
+    now = now or _utcnow()
+    try:
+        doc = firestore_repo.get_inbox_connection(user_id) or {}
+    except Exception:  # noqa: BLE001 — bookkeeping; the report still says deferred
+        logger.exception("a12: could not read the connection to defer user %s", user_label(user_id))
+        doc = {}
+    if doc:
+        _record_deferred(user_id, doc, reason, now)
+    return FireReport(user_id=user_id, ok=False, deferred=reason)
 
 
 def _fresh_backfill(now: datetime) -> dict:
@@ -488,7 +717,8 @@ def _trim_recent(recent_fires: list, now: datetime) -> list[dict]:
 
 
 def status_payload(user_id: str, *, now: datetime | None = None) -> dict:
-    """What the panel renders, in one read of the caller's own document.
+    """What the panel renders, in one read of the caller's own document and
+    one of the global model breaker.
     Every key is present for every caller — a user who never connected gets
     nulls. ``enabled`` is always true: any signed-in user who reaches this may
     use a12 (a GEO-only account is refused by the scope wall before it gets
@@ -503,6 +733,9 @@ def status_payload(user_id: str, *, now: datetime | None = None) -> dict:
     breaker = doc.get("sheet_breaker") or {}
     open_until = _breaker_open_until(doc)
     breaker_open = open_until is not None and now < open_until
+    model = model_breaker_view(firestore_repo.get_inbox_model_breaker())
+    model_until = _parse_iso(model["open_until"])
+    deferred = doc.get("deferred") or {}
     connected = bool(gmail.get("connected"))
     last_at = _parse_iso(last_poll.get("at"))
     next_poll = None
@@ -512,6 +745,9 @@ def status_payload(user_id: str, *, now: datetime | None = None) -> dict:
             # Fires still come every five minutes, but each is skipped until
             # the cool-off ends: that is the next time mail is really tried.
             next_poll = _iso(open_until)
+        if model["open"] and model_until is not None and model_until > _parse_iso(next_poll):
+            # The same for the model breaker, for every inbox at once.
+            next_poll = _iso(model_until)
     return {
         "enabled": True,
         "service_account_email": sheet_writer.service_account_email(),
@@ -551,6 +787,17 @@ def status_payload(user_id: str, *, now: datetime | None = None) -> dict:
             "open_until": _iso(open_until) if breaker_open else None,
             "failures": int(breaker.get("failures") or 0),
         },
+        # Added 2026-12-01, both read with a default on the console. The model
+        # breaker is GLOBAL — the same for every caller — and says why no
+        # inbox is being summarised. ``deferred`` is this inbox's last poll
+        # that was postponed for want of time; ``count`` is how many since the
+        # last poll that completed, and every key is null/0 once one does.
+        "model_breaker": model,
+        "deferred": {
+            "at": deferred.get("at") or None,
+            "reason": deferred.get("reason") or None,
+            "count": int(deferred.get("count") or 0),
+        },
         "rows_24h": rows_in_window(doc.get("recent_fires") or [], now),
         "needs_review": int(doc.get("needs_review") or 0),
         "generated_at": _iso(now),
@@ -586,6 +833,13 @@ class FireReport:
     #: the rewrite was skipped, which is the common case.
     worktree_rows: int = 0
     unreached: bool = False
+    #: Why this fire was postponed without starting (its share could not cover
+    #: the reserves plus :data:`MIN_WORK_SECONDS`), or ``None``. A deferred
+    #: fire has ``ok=False`` and no ``error``: not a failure, not a success.
+    deferred: str | None = None
+    #: The provider refused the account on this fire and the global model
+    #: breaker is now open — the cron stops firing the rest.
+    model_refused: bool = False
     seconds: float = 0.0
 
     @property
@@ -625,6 +879,11 @@ class _Work:
     sent_stamped: int = 0
     worktree_rows: int = 0
     model_failures: int = 0
+    #: Ids whose ``needs_review`` this fire came from a provider error (a
+    #: timeout, 429, 5xx) rather than from the model's reply. Never charged
+    #: as an attempt: a new row starts at 0, a retry keeps its count, and the
+    #: re-triage does not give up on it.
+    call_failed: set[str] = field(default_factory=set)
     unreached: bool = False
 
     def out_of_time(self) -> bool:
@@ -648,8 +907,11 @@ class _Work:
             return None
         self.messages_read += 1
         try:
+            # A ModelRefused (401/402/403) is not caught here: it is the whole
+            # account, so it abandons the fire before any row exists.
             verdict: Verdict | Rejected = summarise.summarise(message, llm=self.llm)
             self.model_failures = 0
+            self.call_failed.discard(message_id)  # the latest call for an id decides
         except ModelCallFailed as exc:
             self.model_failures += 1
             if self.model_failures >= MODEL_FAILURE_TRIP:
@@ -657,6 +919,7 @@ class _Work:
                     f"The model failed on {MODEL_FAILURE_TRIP} messages in a row; "
                     "this poll was abandoned and nothing was written."
                 ) from exc
+            self.call_failed.add(message_id)
             verdict = Rejected(str(exc))
         return _facts(message, verdict)
 
@@ -780,6 +1043,24 @@ def fire(
         # the failures that opened the breaker were reported as failures.
         report.skipped = SKIPPED_SHEET_UNREACHABLE
         return report
+    breaker = firestore_repo.get_inbox_model_breaker()
+    if firestore_repo.inbox_model_breaker_state(breaker, now) != firestore_repo.MODEL_BREAKER_CLOSED:
+        # The provider refused the a12 account; nothing would be summarised.
+        # Probing is the cron's (``model_gate``), once per cool-off — never a
+        # fire's. Not this user's failure: the refusal was reported once.
+        report.skipped = SKIPPED_MODEL_BREAKER
+        return report
+    reserve = _reserve_seconds(doc)
+    if budget_seconds - reserve < MIN_WORK_SECONDS:
+        # Nothing taken, nothing asked of Google: a share smaller than what
+        # the fire must keep back would run, do nothing, and call it ok.
+        report.ok, report.deferred = False, _deferral_reason(budget_seconds, reserve)
+        _record_deferred(user_id, doc, report.deferred, now)
+        logger.warning(
+            "a12 fire for user %s deferred: share=%.0fs reserve=%.0fs min_work=%.0fs",
+            user_label(user_id), budget_seconds, reserve, MIN_WORK_SECONDS,
+        )
+        return report
     # Read-and-take in one transaction: two overlapping fires cannot both see
     # the lease free. The document it returns is the one the fire works from.
     until = now + timedelta(seconds=LEASE_SECONDS)
@@ -806,6 +1087,12 @@ def fire(
             "after that", user_label(user_id),
         )
         report.skipped = SKIPPED_LEASE_LOST
+    except _Deferred as exc:
+        # The sheet check ate the share before any mail was read. Nothing was
+        # written past that check; the lease is released below.
+        report.ok, report.deferred = False, str(exc)
+        _record_deferred(user_id, doc, report.deferred, now)
+        logger.warning("a12 fire for user %s deferred after the sheet check", user_label(user_id))
     except RevokedGrant as exc:
         _mark_revoked(user_id, doc, str(exc), now)
         report.ok, report.error = False, str(exc)
@@ -813,6 +1100,11 @@ def fire(
         reason = _panel_reason(exc)
         logger.warning("a12 fire for user %s failed: %s", user_label(user_id), reason)
         patch: dict = {}
+        if isinstance(exc, ModelRefused):
+            # The account, not this inbox: no row, no attempt, the checkpoint
+            # held — and every other inbox paused with it.
+            reason = _open_model_breaker(exc, now)
+            report.model_refused = True
         if isinstance(exc, SheetsUnreachable):
             reason = _count_unreachable(user_id, doc, now, reason, patch)
         patch["last_poll"] = {"at": _iso(now), "ok": False, "messages_read": 0, "error": reason}
@@ -877,6 +1169,12 @@ def _fire_leased(
     if sheet.get("check") != CHECK_OK:
         report.skipped = f"sheet check: {sheet.get('check')}"
         return
+    # The reserves for THIS fire, from the document the check just returned:
+    # the Worktree's share is held back only when its pass will need it.
+    reserve = _reserve_seconds(doc)
+    left = deadline - time.monotonic()
+    if left - reserve < MIN_WORK_SECONDS:
+        raise _Deferred(_deferral_reason(left, reserve))
 
     creds = _credentials(doc)
     llm = summarise.build_llm()  # no key → loud, before any mail is read
@@ -885,7 +1183,7 @@ def _fire_leased(
     spreadsheet_id = str(sheet["id"])
     work = _Work(
         user_id=user_id, gmail=gmail, llm=llm,
-        deadline=deadline - WRITE_RESERVE_SECONDS - WORKTREE_RESERVE_SECONDS,
+        deadline=deadline - reserve,
         address=str((doc.get("gmail") or {}).get("address") or ""),
     )
     id_map = _read_id_map(user_id, spreadsheet_id, sheets, email=email, hold=lease)
@@ -977,8 +1275,12 @@ def _persist(
     message_docs: dict[str, dict] = {}
     for index, facts in enumerate(work.new_rows):
         row = row_numbers[index] if index < len(row_numbers) else None
+        # A row blank because the provider failed was not an attempt: 0, so it
+        # keeps all three later tries (and 0 is how such a row is told apart
+        # from one the model answered unreadably, which starts at 1).
+        attempts = 0 if facts.message_id in work.call_failed else 1
         message_docs[facts.message_id] = _message_doc(
-            facts, attempts=1, sheet_row=row, address=work.address
+            facts, attempts=attempts, sheet_row=row, address=work.address
         )
     message_docs.update(work.retry_docs)
     if message_docs:
@@ -1013,6 +1315,9 @@ def _persist(
                 "failed fire(s)", user_label(user_id), breaker.get("failures") or "?",
             )
         patch["sheet_breaker"] = {"failures": 0, "open_until": None, "opened_at": None}
+    if (doc.get("deferred") or {}).get("count"):
+        # A poll completed: the run of postponed ones is over.
+        patch["deferred"] = {"at": None, "reason": None, "count": 0}
     firestore_repo.save_inbox_connection(user_id, patch)
 
 
@@ -1193,7 +1498,8 @@ def _new_mail_ids(work: _Work, doc: dict, now: datetime) -> tuple[list[str], str
 def _retry(work: _Work, due: list[dict], now: datetime) -> None:
     """Re-ask the rows the model could not read. The row is found through the
     id map read this fire — never the remembered ``sheet_row`` — because she
-    reorders the sheet freely."""
+    reorders the sheet freely. Only a reply counts as an attempt; a provider
+    error leaves the row due, at the same count, for the next fire."""
     for entry in due:
         if work.out_of_time():
             break
@@ -1213,6 +1519,12 @@ def _retry(work: _Work, due: list[dict], now: datetime) -> None:
                 **_tracking(_placeholder(message_id), attempts=attempts, sheet_row=row),
                 "retry_due": False,
             }
+            continue
+        if message_id in work.call_failed:
+            # The provider failed, not the message: the tracking document is
+            # left exactly as it was — same count, still due — and the row is
+            # not rewritten. Until 2026-12-01 this burned an attempt, and a
+            # dead model exhausted every retry in three fires.
             continue
         attempts += 1
         if facts.category != NEEDS_REVIEW:
@@ -1244,13 +1556,16 @@ def _retriage(work: _Work, retriage: dict, spreadsheet_id: str, sheets) -> None:
             break
         worked += 1
         facts = work.triage(message_id)
+        if facts is not None and message_id in work.call_failed:
+            continue  # the provider failed: asked again next fire, not given up on
         if facts is None or facts.category == NEEDS_REVIEW:
             skipped.append(message_id)  # the old row stays exactly as it was
             continue
         work.updated_rows[work.id_map[message_id]] = facts
         work.retriaged += 1
     retriage["skipped"] = skipped[-RETRIAGE_SKIP_CAP:]
-    retriage["state"] = RETRIAGE_DONE if worked == len(pending) else RETRIAGE_RUNNING
+    unfinished = worked < len(pending) or any(m in work.call_failed for m in pending)
+    retriage["state"] = RETRIAGE_RUNNING if unfinished else RETRIAGE_DONE
 
 
 def _placeholder(message_id: str) -> RowFacts:
@@ -1306,9 +1621,7 @@ def _worktree_pass(
             "untagged": 0, "hash": None, "error": None,
         }
 
-    backfilling = any(
-        sub.get("state") != BACKFILL_DONE for sub in (thread_backfill, sent_backfill)
-    ) or int(sent_backfill.get("unstamped") or 0) > 0
+    backfilling = _worktree_backfilling(doc)
     changed = bool(work.new_rows or work.updated_rows)
     built_at = _parse_iso(state.get("at"))
     stale = built_at is None or (now - built_at).total_seconds() >= WORKTREE_REFRESH_SECONDS

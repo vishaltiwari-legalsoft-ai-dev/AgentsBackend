@@ -65,6 +65,35 @@ class FakeStore:
         self.users: dict[str, dict] = {}
         self.events: list[str] = []
         self.lease_attempts: list[str] = []
+        #: The global model breaker document, ``None`` until first written.
+        self.model_breaker: dict | None = None
+        self.probe_claims: list[str] = []
+
+    def get_inbox_model_breaker(self):
+        return copy.deepcopy(self.model_breaker)
+
+    def open_inbox_model_breaker(self, *, now, until, reason, status, probe_result=None):
+        """The real write, through the real (pure) rule for ``since``."""
+        self.model_breaker = firestore_repo.opened_inbox_model_breaker(
+            self.model_breaker, now=now, until=until, reason=reason, status=status,
+            probe_result=probe_result,
+        )
+        self.events.append("breaker:open")
+        return copy.deepcopy(self.model_breaker)
+
+    def claim_inbox_model_probe(self, *, now, until):
+        """One claim per cool-off, by the real rule."""
+        self.probe_claims.append(now.isoformat())
+        if firestore_repo.inbox_model_breaker_state(self.model_breaker, now) != firestore_repo.MODEL_BREAKER_PROBE_DUE:
+            return False
+        self.model_breaker.update(open_until=until.isoformat(), probe_at=now.isoformat(), probe_result=None)
+        return True
+
+    def close_inbox_model_breaker(self, *, now, probe_result="ok"):
+        self.model_breaker = {**(self.model_breaker or {}), "open": False, "open_until": None,
+                              "since": None, "reason": None, "closed_at": now.isoformat(),
+                              "probe_result": probe_result}
+        self.events.append("breaker:close")
 
     def get_inbox_connection(self, user_id):
         return copy.deepcopy(self.connections.get(user_id))
@@ -373,6 +402,8 @@ STORE_SEAMS = (
     "list_inbox_messages", "save_inbox_messages", "delete_inbox_messages", "get_users_by_ids",
     "take_inbox_lease", "renew_inbox_lease", "release_inbox_lease",
     "list_connected_inbox_user_ids",
+    "get_inbox_model_breaker", "open_inbox_model_breaker", "claim_inbox_model_probe",
+    "close_inbox_model_breaker",
 )
 
 
@@ -841,6 +872,9 @@ def test_status_for_a_user_who_never_connected_is_enabled_with_nulls(store, shee
         "last_poll": {"at": None, "ok": None, "messages_read": 0, "error": None},
         "next_poll_at": None,
         "sheet_breaker": {"open": False, "open_until": None, "failures": 0},
+        "model_breaker": {"open": False, "open_until": None, "reason": None, "since": None,
+                          "status": None},
+        "deferred": {"at": None, "reason": None, "count": 0},
         "rows_24h": 0, "needs_review": 0, "generated_at": NOW.isoformat(),
     }
 
@@ -3323,3 +3357,434 @@ def test_the_fire_bounds_every_sheets_retry_by_its_own_deadline(connected, mailb
     report = pipeline.fire(UID, email=EMAIL, now=NOW, budget_seconds=100.0)
     assert report.ok is True and seen == [1100.0]
     assert sheet_writer.current_deadline() is None, "cleared when the fire ends"
+
+
+# --------------------------------------------------------------------------- #
+# Pinned 2026-12-01: the model outage. OpenRouter answered 402 (no credits)
+# from 11-24 16:16Z to 11-30 17:20Z. Each message became a blank
+# ``needs_review`` row, every retry was burned against the dead account until
+# ``attempts=4, retry_due=false`` (73 rows blank for good), and the cron
+# answered 207 — never 5xx — because a share smaller than the reserves did
+# nothing and reported ok. These pin: a refusal is the account's, raised on
+# the first message with no row and no attempt; it opens one breaker for
+# every user, probed once per cool-off; a provider error is never charged as
+# an attempt; and a share that cannot cover its reserves is ``deferred``.
+# --------------------------------------------------------------------------- #
+
+import httpx2  # noqa: E402
+import openai  # noqa: E402
+
+from app.services import google_http  # noqa: E402
+from inbox_triage_agent.summarise import ModelRefused  # noqa: E402
+
+MODEL_COOLOFF = timedelta(seconds=pipeline.MODEL_BREAKER_COOLOFF_DEFAULT_SECONDS)
+#: The platform key, set where a test needs one: it must never reach a log line.
+SHARED_KEY = "sk-or-v1-NEVER-IN-A-LOG"
+
+
+def _provider_error(status: int, body: dict | None = None) -> openai.APIStatusError:
+    """What ``ChatOpenAI.invoke`` raises: the OpenAI SDK's own exception, built
+    as the SDK builds it (``body`` is the inner ``error`` object)."""
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    response = httpx2.Response(status, request=request)
+    kinds = {401: openai.AuthenticationError, 403: openai.PermissionDeniedError,
+             429: openai.RateLimitError}
+    kind = kinds.get(status, openai.InternalServerError if status >= 500 else openai.APIStatusError)
+    return kind(f"Error code: {status}", response=response,
+                body=body if body is not None else {"message": "refused", "code": status})
+
+
+class ScriptedLLM(FakeLLM):
+    """:class:`FakeLLM` whose every call raises ``error`` while it is set."""
+
+    def __init__(self):
+        super().__init__()
+        self.error: Exception | None = None
+
+    def invoke(self, conversation):
+        if self.error is not None:
+            self.invocations += 1
+            raise self.error
+        return super().invoke(conversation)
+
+
+@pytest.fixture()
+def scripted(monkeypatch) -> ScriptedLLM:
+    fake = ScriptedLLM()
+    monkeypatch.setattr(summarise, "build_llm", lambda: fake)
+    return fake
+
+
+def _done_backfills(doc: dict) -> None:
+    """A connection whose two one-time Worktree backfills have finished."""
+    doc["thread_backfill"] = {"state": "done", "cursor": None, "tagged": 0, "pages": 1, "unresolved": 0}
+    doc["sent_backfill"] = {"state": "done", "cursor": None, "pages": 1, "markers": 0,
+                            "stamped": 0, "unstamped": 0}
+
+
+# ---- summarise: the status decides --------------------------------------------
+
+@pytest.mark.parametrize("status, words", [
+    (401, "rejected the API key"), (402, "out of credits"), (403, "model is not allowed"),
+])
+def test_401_402_403_refuse_the_account_at_once_and_log_the_platform_alert_line(
+    status, words, monkeypatch, caplog
+):
+    monkeypatch.setattr(settings, "openrouter_api_key", SHARED_KEY, raising=False)
+    llm = ScriptedLLM()
+    llm.error = _provider_error(status)
+    with caplog.at_level(_logging.INFO, logger="agentos.inbox.summarise"):
+        with pytest.raises(ModelRefused) as caught:
+            summarise.summarise(_message("m1"), llm=llm)
+    assert caught.value.status == status
+    assert words in str(caught.value) and f"HTTP {status}" in str(caught.value)
+    assert not isinstance(caught.value, ModelCallFailed), "never caught as one message's failure"
+    assert llm.invocations == 1, "no re-ask and no retry against a refused account"
+    lines = [r.getMessage() for r in caplog.records if "model call failed" in r.getMessage()]
+    assert len(lines) == 1
+    assert f"status={status}" in lines[0] and "status_class=4xx" in lines[0]
+    assert "outcome=account_refused" in lines[0]
+    # The line the platform PAGE alert greps, across every agent: exact text.
+    alert = [r for r in caplog.records if r.getMessage().startswith("provider_error ")]
+    assert [r.getMessage() for r in alert] == [
+        f"provider_error provider=openrouter status={status} agent=a12"
+    ]
+    assert alert[0].levelno == _logging.ERROR
+    assert SHARED_KEY not in caplog.text and "Paralegal" not in caplog.text
+
+
+@pytest.mark.parametrize("status", [429, 500, 502, 503])
+def test_429_and_5xx_stay_one_messages_call_failure_with_the_status_logged(status, caplog):
+    llm = ScriptedLLM()
+    llm.error = _provider_error(status)
+    with caplog.at_level(_logging.WARNING, logger="agentos.inbox.summarise"):
+        with pytest.raises(ModelCallFailed, match=f"HTTP {status}"):
+            summarise.summarise(_message("m1"), llm=llm)
+    line = next(r.getMessage() for r in caplog.records if "model call failed" in r.getMessage())
+    assert f"status={status}" in line and f"status_class={status // 100}xx" in line
+    assert "outcome=call_failed" in line
+    assert "provider_error" not in caplog.text, "a blip is not an account refusal: no page"
+
+
+def test_a_timeout_has_no_status_and_is_a_call_failure():
+    llm = ScriptedLLM()
+    llm.error = TimeoutError("read timed out")
+    with pytest.raises(ModelCallFailed, match="TimeoutError"):
+        summarise.summarise(_message("m1"), llm=llm)
+
+
+def test_a_moderation_403_is_this_messages_needs_review_not_the_accounts_refusal(caplog):
+    """A flagged email must not pause every inbox (the probe would pass, the
+    same email would refuse again, and the breaker would never stay closed)
+    and must not page the platform."""
+    llm = ScriptedLLM()
+    llm.error = _provider_error(403, {
+        "code": 403, "message": "Input was flagged by moderation",
+        "metadata": {"reasons": ["harassment"], "flagged_input": "..."},
+    })
+    with caplog.at_level(_logging.INFO, logger="agentos.inbox.summarise"):
+        verdict = summarise.summarise(_message("m1"), llm=llm)
+    assert isinstance(verdict, Rejected) and verdict.reason == summarise.FLAGGED_REASON
+    assert "provider_error" not in caplog.text
+
+
+def test_a12_resolves_the_one_shared_key_as_every_agent_override_then_environment(
+    monkeypatch, caplog
+):
+    """Owner decision 2026-12-01: one shared OpenRouter key, no a12 key of its
+    own. Prod's key is the admin override (``app_config/global``), which
+    differs from the env one: a12 must reach it through the real ``get_llm``
+    and ``runtime_config`` — override first, then env — never the env itself."""
+    monkeypatch.delenv("INBOX_OFFLINE", raising=False)
+    override: dict = {"openrouter_api_key": "sk-or-OVERRIDE"}
+    monkeypatch.setattr(firestore_repo, "get_app_config", lambda: dict(override))
+    monkeypatch.setattr(settings, "openrouter_api_key", "sk-or-ENV", raising=False)
+
+    def key_used() -> str:
+        with caplog.at_level(_logging.DEBUG):
+            return summarise.build_llm().openai_api_key.get_secret_value()
+
+    assert key_used() == "sk-or-OVERRIDE", "the admin override wins, as for every agent"
+    override.clear()
+    assert key_used() == "sk-or-ENV", "no override: the environment"
+    assert not hasattr(settings, "inbox_openrouter_api_key"), "no a12 key seam"
+    for value in ("OVERRIDE", "sk-or-ENV"):
+        assert value not in caplog.text, "no key value is ever logged"
+
+
+# ---- the fire: no row, no attempt, the breaker --------------------------------
+
+def test_a_402_on_the_first_message_writes_no_row_charges_no_attempt_and_opens_the_breaker(
+    connected, mailbox, sheet, scripted, monkeypatch, caplog
+):
+    monkeypatch.setattr(settings, "openrouter_api_key", SHARED_KEY, raising=False)
+    scripted.error = _provider_error(402, {"message": "Insufficient credits", "code": 402})
+    mailbox.messages = {m: _message(m) for m in ("a", "b", "c")}
+    mailbox.history_added = ["a", "b", "c"]
+
+    with caplog.at_level(_logging.INFO):
+        report = pipeline.fire(UID, email=EMAIL, now=NOW)
+
+    assert report.ok is False and report.model_refused is True and report.skipped is None
+    assert "out of credits" in report.error and "Every inbox is paused" in report.error
+    assert scripted.invocations == 1 and mailbox.fetched == ["a"], "raised on the FIRST message"
+    assert sheet.inserted == [] and sheet.updated == {}, "no blank row"
+    assert connected.messages == {}, "no tracking document, so no attempt"
+    doc = connected.connections[UID]
+    assert doc["checkpoint"]["history_id"] == "800", "the checkpoint is held"
+    assert doc["last_poll"]["ok"] is False and doc["lease_until"] is None
+    assert connected.model_breaker == {
+        "open": True, "open_until": (NOW + MODEL_COOLOFF).isoformat(), "since": NOW.isoformat(),
+        "reason": report.error, "status": 402, "last_refusal_at": NOW.isoformat(),
+        "probe_at": None, "probe_result": None, "closed_at": None,
+    }
+    assert "a12 model breaker OPEN: status=402" in caplog.text
+    assert "provider_error provider=openrouter status=402 agent=a12" in caplog.text
+    assert SHARED_KEY not in caplog.text and UID not in caplog.text
+
+
+def test_a_refusal_on_the_retry_pass_leaves_the_retried_row_exactly_as_it_was(
+    connected, mailbox, sheet, scripted
+):
+    mailbox.messages = {"odd": _message("odd")}
+    sheet.rows = {"odd": 7}
+    tracked = {"user_id": UID, "message_id": "odd", "status": "needs_review", "attempts": 2,
+               "retry_due": True, "sheet_row": 7}
+    connected.messages[f"{UID}__odd"] = dict(tracked)
+    scripted.error = _provider_error(401)
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.model_refused is True and sheet.updated == {}
+    assert connected.messages[f"{UID}__odd"] == tracked
+
+
+def test_a_provider_error_on_a_retry_is_not_an_attempt_and_a_later_answer_still_lands(
+    connected, mailbox, sheet, scripted
+):
+    mailbox.messages = {"odd": _message("odd")}
+    sheet.rows = {"odd": 7}
+    connected.messages[f"{UID}__odd"] = {
+        "user_id": UID, "message_id": "odd", "status": "needs_review", "attempts": 1,
+        "retry_due": True, "sheet_row": 7,
+    }
+    scripted.error = _provider_error(503)
+    # Before 12-01 three of these fires exhausted the row for good.
+    for minute in (0, 5, 10, 15, 20):
+        report = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=minute))
+        assert report.ok is True and report.model_refused is False
+        tracked = connected.messages[f"{UID}__odd"]
+        assert (tracked["attempts"], tracked["retry_due"]) == (1, True), minute
+    assert sheet.updated == {} and connected.model_breaker is None, "a 5xx opens no breaker"
+
+    scripted.error = None
+    report = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=25))
+    assert report.retried_rows == 1 and sheet.updated[7][CAT] == ASKS
+    tracked = connected.messages[f"{UID}__odd"]
+    assert (tracked["status"], tracked["attempts"], tracked["retry_due"]) == ("ok", 2, False)
+
+
+def test_a_row_blank_because_the_provider_failed_starts_at_zero_attempts(connected, mailbox, sheet, model):
+    mailbox.messages = {"a": _message("a", subject="BOOM"), "b": _message("b", subject="GARBLE")}
+    mailbox.history_added = ["a", "b"]
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    flaky, unreadable = connected.messages[f"{UID}__a"], connected.messages[f"{UID}__b"]
+    assert (flaky["status"], flaky["attempts"], flaky["retry_due"]) == ("needs_review", 0, True)
+    assert (unreadable["status"], unreadable["attempts"]) == ("needs_review", 1), "a reply is an attempt"
+
+
+def test_the_retriage_does_not_give_up_on_a_row_the_provider_failed(connected, mailbox, sheet, scripted):
+    mailbox.messages = {"old1": _message("old1")}
+    sheet.rows = {"old1": 2}
+    sheet.blank_actions = ["old1"]
+    scripted.error = _provider_error(502)
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    retriage = connected.connections[UID]["retriage"]
+    assert retriage["state"] == "running" and "old1" not in retriage["skipped"]
+
+    scripted.error = None
+    report = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert report.retriaged_rows == 1 and connected.connections[UID]["retriage"]["state"] == "done"
+
+
+def test_while_the_model_breaker_is_open_a_fire_asks_nothing_and_never_probes(
+    connected, mailbox, sheet, scripted
+):
+    connected.open_inbox_model_breaker(
+        now=NOW, until=NOW + MODEL_COOLOFF, reason="refused", status=402,
+    )
+    mailbox.messages = {"a": _message("a")}
+    mailbox.history_added = ["a"]
+    events, leases = list(connected.events), list(connected.lease_attempts)
+    for moment in (NOW + timedelta(minutes=5), NOW + MODEL_COOLOFF + timedelta(minutes=1)):
+        report = pipeline.fire(UID, email=EMAIL, now=moment)
+        assert report.skipped == pipeline.SKIPPED_MODEL_BREAKER and report.ok is True
+        assert report.error is None and report.deferred is None
+    assert connected.events == events and connected.lease_attempts == leases
+    assert mailbox.events == [] and scripted.invocations == 0, "probing is the cron's, not a fire's"
+    assert connected.connections[UID]["checkpoint"]["history_id"] == "800"
+
+
+def test_the_gate_probes_once_per_cool_off_re_arms_on_refusal_and_closes_on_an_answer(
+    store, scripted, caplog
+):
+    assert pipeline.model_gate(NOW) == pipeline.ModelGate(open=False)
+    assert scripted.invocations == 0 and store.probe_claims == [], "closed: nothing but the read"
+
+    store.open_inbox_model_breaker(now=NOW, until=NOW + MODEL_COOLOFF, reason="r", status=402)
+    gate = pipeline.model_gate(NOW + timedelta(minutes=5))
+    assert gate.open and not gate.probed and scripted.invocations == 0, "cooling off: no call"
+    assert gate.view["status"] == 402 and gate.view["since"] == NOW.isoformat()
+
+    # The cool-off ends with the account still refused: one probe, re-armed,
+    # and the episode still dates from its first refusal.
+    scripted.error = _provider_error(402)
+    first_probe = NOW + MODEL_COOLOFF
+    gate = pipeline.model_gate(first_probe)
+    assert gate.open and gate.probed and scripted.invocations == 1
+    assert store.model_breaker["since"] == NOW.isoformat()
+    assert store.model_breaker["open_until"] == (first_probe + MODEL_COOLOFF).isoformat()
+    assert "out of credits" in store.model_breaker["reason"]
+    assert pipeline.model_gate(first_probe + timedelta(minutes=1)).open and scripted.invocations == 1
+
+    # Inconclusive (a 5xx): still shut for another cool-off, reason kept.
+    scripted.error = _provider_error(503)
+    second_probe = first_probe + MODEL_COOLOFF
+    gate = pipeline.model_gate(second_probe)
+    assert gate.open and scripted.invocations == 2
+    assert store.model_breaker["probe_result"].startswith("inconclusive")
+    assert "out of credits" in store.model_breaker["reason"]
+
+    # Topped up: the probe's answer closes it, for everyone, said once.
+    scripted.error = None
+    third_probe = second_probe + MODEL_COOLOFF
+    with caplog.at_level(_logging.WARNING, logger="agentos.inbox.pipeline"):
+        gate = pipeline.model_gate(third_probe)
+    assert gate == pipeline.ModelGate(open=False, probed=True) and scripted.invocations == 3
+    assert store.model_breaker["open"] is False and store.model_breaker["since"] is None
+    assert "model breaker CLOSED" in caplog.text
+    assert pipeline.model_gate(third_probe + timedelta(minutes=5)).open is False
+    assert scripted.invocations == 3
+
+
+def test_of_two_fires_that_find_the_probe_due_exactly_one_claims_it(store):
+    store.open_inbox_model_breaker(now=NOW, until=NOW + MODEL_COOLOFF, reason="r", status=402)
+    due = NOW + MODEL_COOLOFF
+    later = due + MODEL_COOLOFF
+    assert store.claim_inbox_model_probe(now=due, until=later) is True
+    assert store.claim_inbox_model_probe(now=due, until=later) is False
+    state = firestore_repo.inbox_model_breaker_state
+    assert state(store.model_breaker, due) == firestore_repo.MODEL_BREAKER_OPEN
+    assert state(None, due) == firestore_repo.MODEL_BREAKER_CLOSED
+    assert state({"open": True, "open_until": "garbage"}, due) == firestore_repo.MODEL_BREAKER_PROBE_DUE
+
+
+def test_the_panel_shows_the_global_model_breaker_and_when_mail_is_next_tried(connected, sheet):
+    connected.connections[UID]["last_poll"] = {
+        "at": NOW.isoformat(), "ok": False, "messages_read": 0, "error": "x"}
+    connected.open_inbox_model_breaker(
+        now=NOW, until=NOW + MODEL_COOLOFF, reason="OpenRouter refused the triage model call.",
+        status=402,
+    )
+    shown = pipeline.status_payload(UID, now=NOW + timedelta(minutes=1))
+    assert shown["model_breaker"] == {
+        "open": True, "open_until": (NOW + MODEL_COOLOFF).isoformat(),
+        "reason": "OpenRouter refused the triage model call.", "since": NOW.isoformat(),
+        "status": 402,
+    }
+    assert shown["next_poll_at"] == (NOW + MODEL_COOLOFF).isoformat()
+    assert pipeline.status_payload("anyone-else", now=NOW)["model_breaker"]["open"] is True, "global"
+    connected.close_inbox_model_breaker(now=NOW + MODEL_COOLOFF)
+    assert pipeline.status_payload(UID, now=NOW + MODEL_COOLOFF)["model_breaker"] == {
+        "open": False, "open_until": None, "reason": None, "since": None, "status": None,
+    }
+
+
+def test_the_model_breaker_cool_off_is_env_configurable_and_bounded(monkeypatch):
+    monkeypatch.delenv("INBOX_MODEL_BREAKER_COOLOFF_SECONDS", raising=False)
+    assert pipeline._model_breaker_cooloff_seconds() == 900.0
+    for raw, expected in (("600", 600.0), ("5", 300.0), ("1e9", 86400.0), ("soon", 900.0)):
+        monkeypatch.setenv("INBOX_MODEL_BREAKER_COOLOFF_SECONDS", raw)
+        assert pipeline._model_breaker_cooloff_seconds() == expected, raw
+
+
+# ---- the work window ----------------------------------------------------------
+
+def test_a_share_smaller_than_the_reserves_is_deferred_not_a_silent_ok(connected, mailbox, sheet, scripted):
+    mailbox.messages = {"a": _message("a")}
+    mailbox.history_added = ["a"]
+    # The Worktree backfills of the connected doc have not run: 20s + 45s are
+    # kept back, so a 60s share has no work time in it at all.
+    report = pipeline.fire(UID, email=EMAIL, now=NOW, budget_seconds=60.0)
+    assert report.ok is False and report.error is None and report.skipped is None
+    assert "postponed" in report.deferred and "60s left" in report.deferred
+    assert connected.lease_attempts == [] and mailbox.events == [] and sheet.checks == 0
+    assert scripted.invocations == 0 and sheet.inserted == []
+    assert connected.connections[UID]["checkpoint"]["history_id"] == "800"
+    shown = pipeline.status_payload(UID, now=NOW)["deferred"]
+    assert shown["at"] == NOW.isoformat() and shown["count"] == 1 and "postponed" in shown["reason"]
+
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5), budget_seconds=60.0)
+    assert connected.connections[UID]["deferred"]["count"] == 2
+    report = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=10))
+    assert report.ok is True and report.new_rows == 1 and report.deferred is None
+    assert pipeline.status_payload(UID, now=NOW)["deferred"] == {"at": None, "reason": None, "count": 0}
+
+
+def test_a_share_eaten_by_the_sheet_check_is_deferred_after_it_with_the_lease_released(
+    connected, mailbox, sheet, monkeypatch
+):
+    clock = _Clock()
+    monkeypatch.setattr(pipeline.time, "monotonic", clock.monotonic)
+    connected.connections[UID]["sheet"]["checked_at"] = (NOW - timedelta(hours=2)).isoformat()
+    real_check = sheet.check
+
+    def slow_check(*args, **kwargs):
+        clock.t += 30.0
+        return real_check(*args, **kwargs)
+    monkeypatch.setattr(sheet_writer, "check", slow_check)
+    mailbox.messages = {"a": _message("a")}
+    mailbox.history_added = ["a"]
+    report = pipeline.fire(UID, email=EMAIL, now=NOW, budget_seconds=100.0)  # 100 - 30 - 65 < 15
+    assert report.ok is False and report.deferred and report.error is None
+    assert sheet.checks == 1 and mailbox.events == [] and sheet.inserted == []
+    assert connected.connections[UID]["lease_until"] is None
+    assert connected.connections[UID]["deferred"]["count"] == 1
+
+
+def test_the_worktree_reserve_is_held_only_when_its_pass_will_need_it(connected, mailbox, sheet, monkeypatch):
+    doc = connected.connections[UID]
+    assert pipeline._reserve_seconds(doc) == 65.0, "backfills running: the full Worktree reserve"
+    _done_backfills(doc)
+    assert pipeline._reserve_seconds(doc) == 32.0, "backfills done: only the tab's read and write"
+    doc["sheet"]["worktree"] = "claimed"
+    assert pipeline._reserve_seconds(doc) == 20.0, "a tab that is hers: nothing for the Worktree"
+    doc["sheet"]["worktree"] = "ours"
+
+    # End to end: 100s with the backfills done is 68s of fetching, not 35s.
+    clock = _Clock()
+    monkeypatch.setattr(pipeline.time, "monotonic", clock.monotonic)
+    real_fetch = mailbox.fetch
+
+    def slow_fetch(svc, message_id):
+        clock.t += 30.0
+        return real_fetch(svc, message_id)
+    monkeypatch.setattr(gmail_client, "fetch", slow_fetch)
+    mailbox.messages = {f"m{i}": _message(f"m{i}") for i in range(6)}
+    mailbox.history_added = [f"m{i}" for i in range(6)]
+    report = pipeline.fire(UID, email=EMAIL, now=NOW, budget_seconds=100.0)
+    assert report.ok is True and mailbox.fetched == ["m0", "m1", "m2"]
+
+
+def test_the_fire_deadline_reaches_the_gmail_reads_too(connected, mailbox, sheet, monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(pipeline.time, "monotonic", clock.monotonic)
+    real, seen = mailbox.history_since, []
+
+    def recording(svc, history_id):
+        seen.append(google_http.current_deadline())
+        return real(svc, history_id)
+    monkeypatch.setattr(gmail_client, "history_since", recording)
+    assert google_http.current_deadline() is None
+    report = pipeline.fire(UID, email=EMAIL, now=NOW, budget_seconds=100.0)
+    assert report.ok is True and seen == [1100.0]
+    assert google_http.current_deadline() is None, "cleared when the fire ends"
+    assert sheet_writer.within_deadline is google_http.within_deadline, "one scope for both"
