@@ -115,9 +115,9 @@ All routes are mounted under `/api` unless noted.
 | GET | `/api/admin/analytics` | Admin | Creative-request analytics (monthly, by brand/category) |
 
 **Note:** this table is a sample. Only `/`, `/api/health` and `/api/auth/google`
-are public, and the four `/api/*/cron/*` endpoints take the cron key header;
-every other route needs the Bearer JWT. The complete route list, with each
-route's tenancy class, is `ROUTE_LEDGER` in
+are public, and the cron endpoints (`CRON_SECRET` in the ledger) take the cron
+key header; every other route needs the Bearer JWT. The complete route list,
+with each route's tenancy class, is `ROUTE_LEDGER` in
 `app/routers/tests/test_route_tenancy_conformance.py`.
 
 ---
