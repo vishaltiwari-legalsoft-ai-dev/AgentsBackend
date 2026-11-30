@@ -16,7 +16,10 @@ Full-app TestClient pattern follows ``test_admin_refresh_packs.py``.
 from __future__ import annotations
 
 import app  # noqa: F401 - side effect: registers agent roots on sys.path
+import httpx
+import openai
 import pytest
+from langchain_openai import ChatOpenAI
 from fastapi.testclient import TestClient
 
 from app.main import app as fastapi_app
@@ -594,3 +597,122 @@ def test_default_image_model_rejects_an_override_outside_the_catalog(app_config)
 
     app_config["openrouter_image_model"] = "someone/typo-model"
     assert agent_config.default_image_model() in agent_config.IMAGE_MODEL_IDS
+
+
+# --------------------------------------------------------------------------- #
+# provider_error: the "credit is gone" signal, written by the shared client.
+#
+# One uncapped key, no visible balance: the 402 itself is what pages. Every
+# OpenRouter call through app.services.openrouter writes one structured line on
+# 401/402/403 — never the key. Offline: the model call is stubbed below the
+# LangChain callback layer, the raw path at httpx.post.
+# --------------------------------------------------------------------------- #
+
+def _status_error(status: int) -> openai.APIStatusError:
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    return openai.APIStatusError(
+        f"Error code: {status}", response=httpx.Response(status, request=request), body=None)
+
+
+def _failing_generate(status: int):
+    def generate(self, *a, **k):
+        raise _status_error(status)
+    return generate
+
+
+def _provider_lines(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records
+            if r.getMessage().startswith("provider_error ")]
+
+
+@pytest.mark.parametrize("status", [401, 402, 403])
+def test_a_credit_or_auth_failure_writes_one_provider_error_line(app_config, monkeypatch,
+                                                                 caplog, status):
+    monkeypatch.setattr(ChatOpenAI, "_generate", _failing_generate(status))
+    llm = openrouter_service.get_llm(agent_id="a9")
+    with caplog.at_level("ERROR", logger="agentos.openrouter"), pytest.raises(openai.APIStatusError):
+        llm.invoke("hello")
+    assert _provider_lines(caplog) == [
+        f"provider_error provider=openrouter status={status} agent=a9 surface=llm"]
+    assert all("sk-test" not in r.getMessage() for r in caplog.records)
+
+
+def test_other_failures_are_not_the_credit_signal(app_config, monkeypatch, caplog):
+    monkeypatch.setattr(ChatOpenAI, "_generate", _failing_generate(500))
+    with caplog.at_level("ERROR", logger="agentos.openrouter"), pytest.raises(openai.APIStatusError):
+        openrouter_service.get_llm(agent_id="a9").invoke("hello")
+    assert _provider_lines(caplog) == []
+
+
+def test_caller_names_the_agent_without_choosing_its_model(app_config, monkeypatch, caplog):
+    """SEO's helpers run on the global model (no agent_id) but must still be
+    named on the line."""
+    monkeypatch.setattr(ChatOpenAI, "_generate", _failing_generate(402))
+    llm = openrouter_service.get_llm(fast=True, caller="a2")
+    assert llm.model_name == "global/fast-model"
+    with caplog.at_level("ERROR", logger="agentos.openrouter"), pytest.raises(openai.APIStatusError):
+        llm.invoke("hello")
+    assert _provider_lines(caplog) == [
+        "provider_error provider=openrouter status=402 agent=a2 surface=llm"]
+
+
+def test_the_raw_chat_path_writes_the_same_line(app_config, monkeypatch, caplog):
+    monkeypatch.setattr(openrouter_service.httpx, "post",
+                        lambda *a, **k: httpx.Response(402, text="Insufficient credits"))
+    with caplog.at_level("ERROR", logger="agentos.openrouter"), \
+            pytest.raises(openrouter_service.OpenRouterHTTPError):
+        openrouter_service.chat_completion({"model": "m", "messages": []}, agent="a6")
+    assert _provider_lines(caplog) == [
+        "provider_error provider=openrouter status=402 agent=a6 surface=chat_completion"]
+
+
+def test_the_image_path_writes_the_line_once_and_does_not_retry_a_402(app_config, monkeypatch,
+                                                                      caplog):
+    calls = []
+
+    def post(*a, **k):
+        calls.append(1)
+        return httpx.Response(402, json={"error": {"message": "Insufficient credits"}})
+
+    monkeypatch.setattr(openrouter_service.httpx, "post", post)
+    with caplog.at_level("ERROR", logger="agentos.openrouter"), \
+            pytest.raises(openrouter_service.ImageProviderError):
+        openrouter_service.generate_image("a poster", model="google/gemini-2.5-flash-image",
+                                          agent_id="a1")
+    assert len(calls) == 1
+    assert _provider_lines(caplog) == [
+        "provider_error provider=openrouter status=402 agent=a1 surface=image"]
+
+
+def test_a_moderation_403_refuses_one_input_and_never_pages(app_config, monkeypatch, caplog):
+    """A flagged prompt is not a dead account; the same reading a12 applies."""
+    request = httpx.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    flagged = openai.APIStatusError(
+        "Error code: 403", response=httpx.Response(403, request=request),
+        body={"code": 403, "message": "Input was flagged by moderation",
+              "metadata": {"reasons": ["harassment"], "flagged_input": "..."}})
+
+    def generate(self, *a, **k):
+        raise flagged
+
+    monkeypatch.setattr(ChatOpenAI, "_generate", generate)
+    with caplog.at_level("ERROR", logger="agentos.openrouter"), pytest.raises(openai.APIStatusError):
+        openrouter_service.get_llm(agent_id="a9").invoke("hello")
+    assert _provider_lines(caplog) == []
+
+    monkeypatch.setattr(openrouter_service.httpx, "post", lambda *a, **k: httpx.Response(
+        403, json={"error": {"message": "Input was flagged by moderation"}}))
+    with caplog.at_level("ERROR", logger="agentos.openrouter"), \
+            pytest.raises(openrouter_service.OpenRouterHTTPError):
+        openrouter_service.chat_completion({"model": "m", "messages": []}, agent="a6")
+    assert _provider_lines(caplog) == []
+
+
+def test_a_key_403_still_pages(app_config, monkeypatch, caplog):
+    monkeypatch.setattr(openrouter_service.httpx, "post", lambda *a, **k: httpx.Response(
+        403, json={"error": {"message": "Key is disabled"}}))
+    with caplog.at_level("ERROR", logger="agentos.openrouter"), \
+            pytest.raises(openrouter_service.OpenRouterHTTPError):
+        openrouter_service.chat_completion({"model": "m", "messages": []}, agent="a6")
+    assert _provider_lines(caplog) == [
+        "provider_error provider=openrouter status=403 agent=a6 surface=chat_completion"]

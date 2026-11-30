@@ -166,6 +166,98 @@ def test_every_brand_failing_reports_502_to_the_scheduler(client, monkeypatch):
     assert res.json()["status"] == "failed"
 
 
+def _swept(monkeypatch, status: str, degraded_engines: dict | None = None) -> None:
+    monkeypatch.setattr(geo_poll, "ensure_config", lambda brand: {})
+    monkeypatch.setattr(geo_poll, "poll_until_done", lambda brand, **k: {
+        "brand_id": brand["id"], "steps": 3, "done": 6, "total": 9,
+        "completed": False, "stopped_because": "gemini has failed every call",
+        "status": status, "degraded_engines": degraded_engines or {},
+    })
+
+
+def test_a_sweep_with_a_dead_engine_is_degraded_not_ok(client, monkeypatch, caplog):
+    """The four-week blind spot: Gemini failed every call and the cron said 200."""
+    _swept(monkeypatch, geo_poll.RUN_DEGRADED,
+           {"gemini": "6 of 6 calls failed — openrouter: HTTP 402 Insufficient credits"})
+
+    with caplog.at_level("WARNING", logger="agentos.geo"):
+        res = client.post("/api/geo/cron/poll", headers={"x-cron-key": CRON_KEY})
+
+    assert res.status_code == 207
+    body = res.json()
+    assert body["status"] == "degraded" and body["degraded"] == ["legalsoft"]
+    assert body["brands"]["legalsoft"]["degraded_engines"]["gemini"].startswith("6 of 6")
+    # the log line an alert can match names the brand, the engine and the reason
+    assert any("legalsoft/gemini" in r.getMessage() and "HTTP 402" in r.getMessage()
+               for r in caplog.records)
+
+
+def test_a_sweep_that_measured_nothing_counts_as_failed(client, monkeypatch):
+    _swept(monkeypatch, geo_poll.RUN_FAILED, {"perplexity": "all failed"})
+
+    res = client.post("/api/geo/cron/poll", headers={"x-cron-key": CRON_KEY})
+
+    assert res.status_code == 502
+    assert (res.json()["status"], res.json()["ok"], res.json()["failed"]) == ("failed", 0, 1)
+
+
+def test_a_brand_with_no_prompts_is_not_configured_not_failed(client, monkeypatch):
+    """A self-serve brand nobody has set up must not 502 the cron every day."""
+    def no_prompts(brand, **kwargs):
+        raise geo_poll.NoPromptsConfigured("No enabled prompts — generate the prompt universe first")
+
+    monkeypatch.setattr(geo_poll, "ensure_config", lambda brand: {})
+    monkeypatch.setattr(geo_poll, "poll_until_done", no_prompts)
+
+    res = client.post("/api/geo/cron/poll", headers={"x-cron-key": CRON_KEY})
+
+    assert res.status_code == 200
+    body = res.json()
+    assert (body["status"], body["failed"], body["degraded"]) == ("ok", 0, [])
+    assert body["not_configured"]["legalsoft"].startswith("No enabled prompts")
+    assert body["skipped"]["legalsoft"].startswith("not configured:")
+
+
+def test_an_unconfigured_brand_does_not_hide_a_real_failure(client, monkeypatch, three_brands):
+    def sweep(brand, **kwargs):
+        if brand["id"] == "stale":
+            raise geo_poll.NoPromptsConfigured("No enabled prompts")
+        return {"brand_id": brand["id"], "steps": 1, "done": 0, "total": 9,
+                "completed": False, "stopped_because": "x",
+                "status": geo_poll.RUN_FAILED, "degraded_engines": {"perplexity": "all failed"}}
+
+    monkeypatch.setattr(geo_poll, "ensure_config", lambda brand: {})
+    monkeypatch.setattr(geo_poll, "poll_until_done", sweep)
+
+    res = client.post("/api/geo/cron/poll", headers={"x-cron-key": CRON_KEY})
+
+    assert res.status_code == 502
+    assert set(res.json()["not_configured"]) == {"stale"}
+
+
+def test_a_spent_serp_budget_is_skipped_with_its_reason_not_failed(client, monkeypatch):
+    def spent(brand, **kwargs):
+        raise geo_poll.SerpBudgetSpent("SERP monthly call budget is spent — resumes next month")
+
+    monkeypatch.setattr(geo_poll, "ensure_config", lambda brand: {})
+    monkeypatch.setattr(geo_poll, "poll_until_done", spent)
+
+    res = client.post("/api/geo/cron/poll", headers={"x-cron-key": CRON_KEY})
+
+    assert res.status_code == 200
+    assert (res.json()["status"], res.json()["failed"]) == ("ok", 0)
+    assert "SERP monthly call budget is spent" in res.json()["skipped"]["legalsoft"]
+
+
+def test_a_healthy_sweep_still_answers_200(client, monkeypatch):
+    _swept(monkeypatch, geo_poll.RUN_OK)
+
+    res = client.post("/api/geo/cron/poll", headers={"x-cron-key": CRON_KEY})
+
+    assert res.status_code == 200
+    assert (res.json()["status"], res.json()["degraded"]) == ("ok", [])
+
+
 def test_budget_is_env_tunable_and_clamped(client, monkeypatch):
     calls: list = []
     _sweeps(monkeypatch, calls)

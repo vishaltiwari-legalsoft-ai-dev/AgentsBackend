@@ -286,7 +286,10 @@ def refresh() -> None:
 
 
 def _dynamic_enabled() -> bool:
-    return _DYNAMIC_SOURCE is not None and os.getenv("GD_DYNAMIC_BRANDS") == "1"
+    """Default on, matching production; ``GD_DYNAMIC_BRANDS=0`` (or
+    ``false``/``off``) is the kill switch back to the static packs only."""
+    return _DYNAMIC_SOURCE is not None and (
+        os.getenv("GD_DYNAMIC_BRANDS", "1").strip().lower() not in ("0", "false", "off"))
 
 
 def _observe_version(*, force: bool = False) -> int | None:

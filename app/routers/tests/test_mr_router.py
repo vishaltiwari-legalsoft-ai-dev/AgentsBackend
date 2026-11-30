@@ -759,11 +759,11 @@ def test_the_dataset_read_still_returns_every_component(monkeypatch):
 # Board report (POST /api/mr/board-report)
 # --------------------------------------------------------------------------- #
 # Two things are being pinned here and they pull in opposite directions: the
-# route has to WORK when a deployment enables it, and it has to be completely
-# invisible when one has not. Every test below therefore says explicitly which
-# state it is in — a board test that forgets to set MR_BOARD_REPORT passes for
-# the wrong reason, because 404 is also the answer to "no data yet" on most of
-# this router.
+# route has to WORK (it is on by default), and it has to be completely
+# invisible when a deployment switches it off with MR_BOARD_REPORT=0. Every
+# test below therefore says explicitly which state it is in — a switched-off
+# test that 404s for any other reason passes for the wrong reason, because 404
+# is also the answer to "no data yet" on most of this router.
 
 #: One month of official roll-up figures, in the shape ``_load_dataset`` reads
 #: them out of an ``official_spend`` run. Written straight into the store rather
@@ -807,8 +807,9 @@ def board_on(monkeypatch):
     monkeypatch.setenv("MR_BOARD_REPORT", "1")
 
 
-def test_the_board_report_route_is_dark_until_a_deployment_enables_it(monkeypatch):
-    """Unset switch -> 404, and the SAME 404 an unknown path gives.
+def test_the_board_report_route_is_on_by_default_and_dark_when_switched_off(monkeypatch):
+    """Unset switch -> the report builds. Switched off -> 404, and the SAME 404
+    an unknown path gives.
 
     Asserted against a seeded, entirely buildable workspace, so the 404 can only
     be the switch. A "no data" 404 would pass a weaker version of this test
@@ -816,6 +817,10 @@ def test_the_board_report_route_is_dark_until_a_deployment_enables_it(monkeypatc
     """
     monkeypatch.delenv("MR_BOARD_REPORT", raising=False)
     _seed_official()
+    live = client.post("/api/mr/board-report", json={"period": "2026-Q1"})
+    assert live.status_code == 200, live.text
+
+    monkeypatch.setenv("MR_BOARD_REPORT", "0")
     dark = client.post("/api/mr/board-report", json={"period": "2026-Q1"})
     assert dark.status_code == 404
     # Byte-for-byte what an unrouted path answers. A friendlier detail here
@@ -823,7 +828,7 @@ def test_the_board_report_route_is_dark_until_a_deployment_enables_it(monkeypatc
     # probing for it, which is the one thing shipping dark is meant to avoid.
     assert dark.json()["detail"] == "Not Found"
 
-    for off in ("0", "false", "off"):
+    for off in ("false", "off"):
         monkeypatch.setenv("MR_BOARD_REPORT", off)
         assert client.post("/api/mr/board-report",
                            json={"period": "2026-Q1"}).status_code == 404, off
@@ -1154,7 +1159,7 @@ def _pdf_bytes(size: int = 400) -> bytes:
     return b"%PDF-1.7\n" + b"0" * size + b"\n%%EOF"
 
 
-def test_the_board_document_routes_are_dark_until_a_deployment_enables_it(monkeypatch):
+def test_the_board_document_routes_are_dark_when_a_deployment_switches_them_off(monkeypatch):
     """Same kill switch as the POST, and the same 404 an unrouted path gives.
 
     Asserted against a run that really exists and really is the caller's, so the
@@ -1162,7 +1167,7 @@ def test_the_board_document_routes_are_dark_until_a_deployment_enables_it(monkey
     """
     monkeypatch.setenv("MR_BOARD_REPORT", "1")
     run_id = _board_run_id()
-    monkeypatch.delenv("MR_BOARD_REPORT")
+    monkeypatch.setenv("MR_BOARD_REPORT", "0")
 
     for suffix in ("html", "pdf"):
         resp = client.get(f"/api/mr/board-report/{run_id}/{suffix}")

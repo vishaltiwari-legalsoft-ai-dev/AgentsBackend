@@ -18,7 +18,6 @@ from app.routers import (
     auth,
     blog_writer,
     brands,
-    canva,
     creative_agent,
     cron,
     gd_brands,
@@ -143,7 +142,6 @@ for router in (
     library,
     reference_library,
     admin,
-    canva,
     graphics_designer,
     gd_brands,
     creative_agent,
@@ -164,10 +162,9 @@ for router in (
         router.router, prefix="/api", dependencies=[Depends(deny_outside_geo)]
     )
 
-# Firestore-backed brands become available to the Graphics Designer registry
-# once GD_DYNAMIC_BRANDS=1 (see graphics_designer_agent.registry._registry).
-# Unconditional and harmless when the flag is unset: firestore_spec_source is
-# simply never invoked.
+# Firestore-backed brands in the Graphics Designer registry (see
+# graphics_designer_agent.registry._registry). On by default; with
+# GD_DYNAMIC_BRANDS=0 firestore_spec_source is simply never invoked.
 gd_registry.register_dynamic_source(firestore_spec_source)
 # ...and the version those brands are at, so a brand created on one Cloud Run
 # instance is picked up by every other within registry.VERSION_CHECK_SECONDS

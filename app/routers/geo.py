@@ -978,6 +978,17 @@ def strategy_action_update(
 
 # ------------------------------- cron -------------------------------
 
+def _engine_failures(results: dict[str, dict]) -> str:
+    """One log-line clause naming every brand's failing engines and why."""
+    parts = []
+    for brand_id, r in sorted(results.items()):
+        if r.get("error"):
+            parts.append(f"{brand_id}: {str(r['error'])[:200]}")
+        for engine, why in sorted((r.get("degraded_engines") or {}).items()):
+            parts.append(f"{brand_id}/{engine}: {why}")
+    return "; ".join(parts) or "no engine detail"
+
+
 @router.post("/geo/cron/poll")
 def cron_poll(request: Request, response: Response,
               act: Activity = trail.records("cron_poll", "Scheduled AI answer poll",
@@ -1001,7 +1012,12 @@ def cron_poll(request: Request, response: Response,
     reported by name rather than silently skipped.
 
     Status is honest, because Cloud Scheduler only reads the code: 200 every
-    due brand swept, 207 some failed, 502 every one failed.
+    due brand swept healthy, 207 some failed OR some sweep was degraded (an
+    engine failing most of its calls, answering mostly through its fallback,
+    or stopping the sweep), 502 every swept brand failed or measured nothing.
+    A sweep that ran is not a sweep that measured: until 2026-12 a brand whose
+    Gemini calls all failed still counted as ok here, and the cron answered
+    200 for four weeks while that engine's data was missing.
     """
     expected = os.environ.get("GEO_CRON_KEY", "")
     if not expected:
@@ -1013,6 +1029,7 @@ def cron_poll(request: Request, response: Response,
     deadline = time.monotonic() + budget
     results: dict[str, dict] = {}
     skipped: dict[str, str] = {}
+    not_configured: dict[str, str] = {}
     unreached: list[str] = []
 
     due: list[tuple[float, dict]] = []
@@ -1039,19 +1056,33 @@ def cron_poll(request: Request, response: Response,
             continue
         try:
             results[brand["id"]] = geo_poll.poll_until_done(brand, budget_seconds=remaining)
-        except CredentialMissing as exc:
-            # no engine key is a configuration fact, not a sweep failure — it
-            # must not put the scheduler into a retry loop
+        except (CredentialMissing, geo_poll.NoPromptsConfigured) as exc:
+            # no engine key, or no enabled prompts, is a configuration fact,
+            # not a sweep failure — it must not put the scheduler into a retry
+            # loop, nor page anyone daily for a self-serve brand nobody has set
+            # up. Named in ``not_configured`` and on the brand's run log.
             skipped[brand["id"]] = f"not configured: {exc}"
+            not_configured[brand["id"]] = str(exc)
+        except geo_poll.SerpBudgetSpent as exc:
+            # the monthly SERP guard did its job; nothing failed
+            skipped[brand["id"]] = f"budget: {exc}"
         except Exception as exc:  # noqa: BLE001 — one bad brand must not kill the sweep
             logger.exception("geo cron poll failed for %s", brand["id"])
             results[brand["id"]] = {"ok": False, "error": str(exc)}
 
-    ok = sum(1 for r in results.values() if r.get("ok", True))
-    failed = len(results) - ok
+    # A brand "failed" when its sweep raised OR measured nothing at all; it is
+    # "degraded" when it measured, but an engine did not (geo_poll.engine_health).
+    failed_ids = [b for b, r in results.items()
+                  if not r.get("ok", True) or r.get("status") == geo_poll.RUN_FAILED]
+    degraded = {b: r.get("degraded_engines") or {} for b, r in results.items()
+                if r.get("status") == geo_poll.RUN_DEGRADED}
+    failed = len(failed_ids)
+    ok = len(results) - failed
     out: dict = {
-        "brands": results, "skipped": skipped, "unreached": unreached,
-        "ok": ok, "failed": failed, "budget_seconds": budget, "status": "ok",
+        "brands": results, "skipped": skipped, "not_configured": not_configured,
+        "unreached": unreached,
+        "ok": ok, "failed": failed, "degraded": sorted(degraded),
+        "budget_seconds": budget, "status": "ok",
     }
     if unreached:
         logger.warning(
@@ -1061,11 +1092,18 @@ def cron_poll(request: Request, response: Response,
     if results and ok == 0:
         out["status"] = "failed"
         response.status_code = 502
-        logger.error("GEO cron poll FAILED: all %d brands errored", failed)
+        logger.error("GEO cron poll FAILED: all %d brands errored or measured nothing — %s",
+                     failed, _engine_failures(results))
     elif failed:
         out["status"] = "partial"
         response.status_code = 207
-        logger.warning("GEO cron poll degraded: %d/%d brands failed", failed, len(results))
+        logger.warning("GEO cron poll degraded: %d/%d brands failed — %s",
+                       failed, len(results), _engine_failures(results))
+    elif degraded:
+        out["status"] = "degraded"
+        response.status_code = 207
+        logger.warning("GEO cron poll degraded: engines failing for %d/%d brands — %s",
+                       len(degraded), len(results), _engine_failures(results))
 
     swept = ", ".join(f"{b}: {r.get('done')}/{r.get('total')}" for b, r in results.items())
     act.note(f"Scheduled AI answer poll — {len(results)} swept, {len(skipped)} not due, "

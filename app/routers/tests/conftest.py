@@ -74,6 +74,23 @@ def _isolated_dependency_overrides():
         fastapi_app.dependency_overrides.update(saved)
 
 
+@pytest.fixture(autouse=True)
+def _local_stores_in_tmp(monkeypatch, tmp_path):
+    """Point the file-backed local stores at this test's ``tmp_path``.
+
+    These suites drive real handlers, and with the env unset two of them
+    default to paths outside temp: ``POST /api/mr/targets`` wrote a ``u-probe``
+    entry into ``agents/Marketing Research agent/targets.json``, the GD
+    reference routes rewrote ``<backend>/../Data/_reference_mock`` (the real
+    ``ghi/Data`` folder on a dev box), and the MR snapshot routes created (and
+    read) the in-tree ``snapshots/`` folder. A test that needs its own location
+    sets the variable again; the later ``setenv`` wins.
+    """
+    monkeypatch.setenv("MR_TARGETS_FILE", str(tmp_path / "mr_targets.json"))
+    monkeypatch.setenv("GD_REFERENCE_DIR", str(tmp_path / "gd_reference"))
+    monkeypatch.setenv("MR_SNAPSHOTS_DIR", str(tmp_path / "mr_snapshots"))
+
+
 @pytest.fixture()
 def as_caller(_isolated_dependency_overrides) -> Callable[..., dict[str, Any]]:
     """Install the authenticated caller for this test.

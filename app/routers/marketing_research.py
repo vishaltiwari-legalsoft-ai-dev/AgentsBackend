@@ -1830,9 +1830,9 @@ def board_report(body: dict | None = None, user=Depends(get_current_user),
     route that returns a document lands with it, and until then this returns the
     ledger and nothing pretends to be a document.
 
-    **Dark by default.** With ``MR_BOARD_REPORT`` unset this answers 404 with
-    the same ``"Not Found"`` detail an unrouted path gives, so a deployment
-    that has not enabled the feature builds no report and writes no run. It
+    **Kill switch.** On by default; with ``MR_BOARD_REPORT=0`` this answers 404
+    with the same ``"Not Found"`` detail an unrouted path gives, so a
+    deployment that has switched it off builds no report and writes no run. It
     does not hide that the route is registered: FastAPI parses the body before
     it resolves dependencies, so a malformed body answers 422 here and 404 on
     a path that does not exist. This is a kill switch, not concealment.
@@ -2316,7 +2316,7 @@ def board_report_pdf(run_id: str, user=Depends(get_current_user),
 # --------------------------------------------------------------------------- #
 # Mirrors the board report exactly: one POST that builds (or serves the stored
 # run, idempotent on its inputs), and two document routes that READ the stored
-# run rather than re-deriving it, all behind ``MR_VENDOR_REPORT`` (default off),
+# run rather than re-deriving it, all behind ``MR_VENDOR_REPORT`` (default on),
 # checked INSIDE the handler after ``Depends(get_current_user)`` so an anonymous
 # caller gets 401 whether the feature is on or off. The periods route is the
 # one exception to the 404: it answers ``enabled: false`` so the console can
@@ -2578,7 +2578,7 @@ def vendor_report_pdf(run_id: str, user=Depends(get_current_user),
 # Owner decisions (2026-10-08): the template is the WORKSPACE's; ANY member may
 # read a sample, check an HTML file, preview, save or switch versions — so these
 # are WORKSPACE_SHARED with no admin gate, deliberately. Everything sits behind
-# ``MR_REPORT_TEMPLATES`` (and the vendor report's own switch), default off,
+# ``MR_REPORT_TEMPLATES`` (and the vendor report's own switch), default on,
 # checked INSIDE the handler after auth so an anonymous caller gets 401 either
 # way; the listing answers ``enabled: false`` instead of 404 so the console can
 # hide the panel without a failed click.

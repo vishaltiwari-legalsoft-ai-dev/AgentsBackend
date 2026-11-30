@@ -9,9 +9,13 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from pathlib import Path
+from typing import Callable
 
 _COLLECTION = "blog_writer"
+# Serialises update() on the offline JSON files (dev and tests: one process).
+_LOCAL_LOCK = threading.Lock()
 
 
 def use_cloud() -> bool:
@@ -31,13 +35,50 @@ def _firestore_doc(doc_id: str):
     return firestore_repo._db().collection(_COLLECTION).document(doc_id)
 
 
-def save(doc_id: str, data: dict) -> None:
+def _safe(data: dict) -> dict:
     # JSON round-trip keeps payloads Firestore-safe (no dataclasses, dates, sets).
-    payload = json.loads(json.dumps(data, default=str))
+    return json.loads(json.dumps(data, default=str))
+
+
+def _write_local(doc_id: str, payload: dict) -> None:
+    (_local_dir() / f"{doc_id}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def save(doc_id: str, data: dict) -> None:
+    payload = _safe(data)
     if use_cloud():
         _firestore_doc(doc_id).set(payload)
     else:
-        (_local_dir() / f"{doc_id}.json").write_text(json.dumps(payload), encoding="utf-8")
+        _write_local(doc_id, payload)
+
+
+def update(doc_id: str, mutate: Callable[[dict | None], dict]) -> dict:
+    """Atomic read-modify-write of one document; returns what was written.
+
+    ``mutate`` gets the current content (``None`` when the doc is absent) and
+    returns the new content. A ``load`` then ``save`` lets a second writer land
+    in between and be overwritten; here the read and the write commit as one
+    Firestore transaction (``firestore_repo._transact``), which re-runs
+    ``mutate`` on the fresh document when another write got there first - so
+    ``mutate`` must derive its result from its argument alone. Offline, a
+    process lock serialises the same sequence.
+    """
+    if use_cloud():
+        from app.services import firestore_repo
+
+        ref = _firestore_doc(doc_id)
+
+        def _in_txn(txn) -> dict:
+            snap = ref.get(transaction=txn)
+            payload = _safe(mutate(snap.to_dict() if snap.exists else None))
+            txn.set(ref, payload)
+            return payload
+
+        return firestore_repo._transact(_in_txn)
+    with _LOCAL_LOCK:
+        payload = _safe(mutate(load(doc_id)))
+        _write_local(doc_id, payload)
+        return payload
 
 
 def load(doc_id: str) -> dict | None:

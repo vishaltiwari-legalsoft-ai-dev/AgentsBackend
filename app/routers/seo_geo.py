@@ -216,6 +216,7 @@ def _last_run_card(run: dict) -> dict:
         "at": run["at"],
         "summary": run["summary"],
         "degraded": run["degraded"],
+        "status": run.get("status") or insights.RUN_OK,
         "todo_count": len(todos),
         "topic_count": len(run.get("topics") or []),
         "open_count": sum(1 for t in todos if t.get("status") != "done"),
@@ -270,8 +271,11 @@ def run_brand(brand_id: str, user=Depends(get_current_user),
         run = insights.run_brand(brand, trigger=f"manual:{user['email']}")
     except CredentialMissing as exc:
         raise _seo_unavailable(exc, "the data refresh") from exc
-    act.note(f"Full SEO refresh — {len(run['todos'])} to-dos, {len(run['topics'])} topics")
+    act.note(f"Full SEO refresh — {len(run['todos'])} to-dos, {len(run['topics'])} topics",
+             **({"status": insights.RUN_DEGRADED}
+                if run.get("status") == insights.RUN_DEGRADED else {}))
     return {"at": run["at"], "summary": run["summary"], "degraded": run["degraded"],
+            "status": run.get("status") or insights.RUN_OK,
             "todo_count": len(run["todos"]), "topic_count": len(run["topics"])}
 
 
@@ -748,9 +752,10 @@ def cron_run(request: Request, response: Response,
                                            unit=JOB, actor=CRON)):
     """Scheduled per-brand sweep.
 
-    Status is honest: 200 every brand ran, 207 some brands failed, 502 EVERY
-    brand failed. Cloud Scheduler only reads the status code, so the old
-    unconditional 200 meant a sweep could be dead for weeks with the reason
+    Status is honest: 200 every brand ran healthy, 207 some brands failed OR
+    some run was degraded (its AI model calls failed, so part of its output is
+    missing), 502 EVERY brand failed. Cloud Scheduler only reads the status
+    code, so the old unconditional 200 meant a sweep could be dead for weeks with the reason
     buried in a response body nobody reads. 207 stays 2xx on purpose — one
     permanently broken brand must not put the job into an endless retry loop —
     and the log line is what a human alerts on.
@@ -774,7 +779,10 @@ def cron_run(request: Request, response: Response,
             continue
         try:
             run = insights.run_brand(brand, trigger="cron")
-            entry = {"ok": True, "todo_count": len(run["todos"])}
+            entry = {"ok": True, "todo_count": len(run["todos"]),
+                     "status": run.get("status") or insights.RUN_OK}
+            if run.get("degraded_reasons"):
+                entry["degraded_reasons"] = list(run["degraded_reasons"])
             # Tracking extras are best-effort: missing keys must not fail the
             # sweep, and they deliberately do NOT count toward the status below.
             if insights.checked_ranks(run):
@@ -802,7 +810,9 @@ def cron_run(request: Request, response: Response,
             results[brand["id"]] = {"ok": False, "error": str(exc)}
     ok = sum(1 for r in results.values() if r.get("ok"))
     failed = len(results) - ok
-    out = {"brands": results, "ok": ok, "failed": failed, "rank_checks_failed": len(rank_failed)}
+    degraded = sorted(b for b, r in results.items() if r.get("status") == insights.RUN_DEGRADED)
+    out = {"brands": results, "ok": ok, "failed": failed, "degraded": degraded,
+           "rank_checks_failed": len(rank_failed)}
     if rank_failed:
         logger.warning("SEO cron sweep: rankings not updated for %d brand(s): %s",
                        len(rank_failed), ", ".join(rank_failed))
@@ -814,8 +824,14 @@ def cron_run(request: Request, response: Response,
         out["status"] = "partial"
         response.status_code = 207
         logger.warning("SEO cron sweep degraded: %d/%d brands failed", failed, len(results))
+    elif degraded:
+        out["status"] = "degraded"
+        response.status_code = 207
+        logger.warning("SEO cron sweep degraded: AI model unavailable for %d/%d brands: %s",
+                       len(degraded), len(results), ", ".join(degraded))
     else:
         out["status"] = "ok"
-    act.note(f"Scheduled sweep across {len(results)} brands — {ok} ok, {failed} failed",
+    act.note(f"Scheduled sweep across {len(results)} brands — {ok} ok, {failed} failed, "
+             f"{len(degraded)} degraded",
              status=str(out["status"]))
     return out

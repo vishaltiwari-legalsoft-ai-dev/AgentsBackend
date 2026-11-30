@@ -43,6 +43,7 @@ Usage (from ``backend/``)::
 from __future__ import annotations
 
 import argparse
+import copy
 import secrets
 import sys
 import time
@@ -63,6 +64,7 @@ STAGING_BUCKET = "ls_agent_team_staging"
 #: so the two layers never share a trust boundary. See the module docstring.
 REGENERATED = (
     "JWT_SECRET", "GEO_CRON_KEY", "SEO_CRON_KEY", "MR_CRON_KEY", "INBOX_CRON_KEY",
+    "PROVIDER_BALANCE_CRON_KEY",
 )
 
 #: Regenerated too, but SHAPED: a Fernet key is 32 random bytes urlsafe-base64
@@ -71,6 +73,11 @@ REGENERATED = (
 #: own so a staging database copied from production could never open a
 #: production Gmail grant.
 FERNET_KEYS = ("INBOX_TOKEN_KEY",)
+
+#: Production Secret Manager secret -> the one a staging service reads instead.
+#: A reference to a secret not listed here is carried over as the SAME reference
+#: (deliberately shared, like the Google OAuth client secret) — never as a value.
+STAGING_SECRETS = {"renderer-token": "renderer-token-staging"}
 
 #: Env vars that must point somewhere different in staging.
 def _overrides() -> dict[str, str]:
@@ -177,24 +184,49 @@ def get_service(session, name: str) -> dict | None:
     return r.json() if r.status_code == 200 else None
 
 
+def _carry(entry: dict) -> dict:
+    """One production env entry (Cloud Run v2 shape) as staging carries it.
+
+    A literal stays a literal; v2 omits an empty ``value``, so a bare
+    ``{"name": ...}`` is an empty literal. Anything else is a reference
+    (``valueSource.secretKeyRef``, which the v1 API calls ``valueFrom``) and
+    stays a reference, re-pointed per :data:`STAGING_SECRETS`. Reading
+    ``e.get("value", "")`` for every entry used to write every secret
+    reference as an empty string on a fresh provision.
+    """
+    if "value" in entry or set(entry) == {"name"}:
+        return {"name": entry["name"], "value": entry.get("value", "")}
+    carried = copy.deepcopy(entry)
+    ref = (carried.get("valueSource") or {}).get("secretKeyRef") or {}
+    if ref.get("secret") in STAGING_SECRETS:
+        ref["secret"] = STAGING_SECRETS[ref["secret"]]
+        ref["version"] = "latest"  # prod's pinned version number means nothing there
+    return carried
+
+
 def staging_env(prod: dict) -> list[dict]:
     """Production's environment, with the isolating values replaced."""
     container = prod["template"]["containers"][0]
-    env = {e["name"]: e.get("value", "") for e in container.get("env", [])}
-    env.update(_overrides())
+    env = {e["name"]: _carry(e) for e in container.get("env", [])}
+
+    def literal(name: str, value: str) -> None:
+        env[name] = {"name": name, "value": value}
+
+    for key, value in _overrides().items():
+        literal(key, value)
     for key in REGENERATED:
         if key in env or key in ("JWT_SECRET",):
-            env[key] = secrets.token_urlsafe(48)
+            literal(key, secrets.token_urlsafe(48))
     for key in FERNET_KEYS:
         if key in env:
             from cryptography.fernet import Fernet
 
-            env[key] = Fernet.generate_key().decode()
+            literal(key, Fernet.generate_key().decode())
     # The staging API is called by the staging frontend, which does not exist
     # yet; localhost keeps it usable from a dev machine on day one.
-    env["CORS_ORIGINS"] = "http://localhost:3000,http://localhost:3001"
-    env["APP_PUBLIC_URL"] = ""  # filled in after the service reports its URI
-    return [{"name": k, "value": v} for k, v in sorted(env.items())]
+    literal("CORS_ORIGINS", "http://localhost:3000,http://localhost:3001")
+    literal("APP_PUBLIC_URL", "")  # filled in after the service reports its URI
+    return [env[k] for k in sorted(env)]
 
 
 def create_service(session, prod: dict) -> str:

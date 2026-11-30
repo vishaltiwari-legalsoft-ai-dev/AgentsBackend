@@ -43,12 +43,10 @@ _PUBLIC_PATHS = {
     "/",                     # service banner: name + doc links, no data
     "/api/health",           # Cloud Run liveness — must answer without a token
     "/api/auth/google",      # the sign-in door itself
-    # OAuth redirect: the provider drives the *browser* here, so there is no
-    # Authorization header to read. Gated on a signed canva `state` instead,
-    # which is the standard substitute. (The Search Console callback that sat
-    # here was removed on 2026-10-14: Google now returns to the console, which
-    # posts the code to the authenticated POST /api/seo-geo/oauth/complete.)
-    "/api/canva/callback",
+    # No OAuth redirect is public any more: the Search Console callback went on
+    # 2026-10-14 (Google returns to the console, which posts the code to the
+    # authenticated POST /api/seo-geo/oauth/complete) and the Canva callback
+    # with the rest of the dead Canva surface on 2026-12-01.
     "/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc",
 }
 

@@ -501,7 +501,9 @@ def test_cron_inert_without_key_then_gated(monkeypatch):
     assert r.status_code == 200, r.text  # every brand ran → clean 200
     body = r.json()
     assert body["brands"]["legalsoft"]["ok"] is True
+    assert body["brands"]["legalsoft"]["status"] == "ok"
     assert body["status"] == "ok" and body["ok"] == 1 and body["failed"] == 0
+    assert body["degraded"] == []
 
 
 def test_cron_all_brands_failed_is_not_200(monkeypatch):
@@ -521,6 +523,24 @@ def test_cron_all_brands_failed_is_not_200(monkeypatch):
     body = r.json()
     assert body["status"] == "failed" and body["ok"] == 0 and body["failed"] == 1
     assert body["brands"]["legalsoft"] == {"ok": False, "error": "GSC token revoked"}
+
+
+def test_cron_sweep_with_the_ai_model_down_is_degraded_not_ok(monkeypatch):
+    """Every brand ran, but its model calls failed (OpenRouter 402): the data
+    parts were saved and the ideas were not. That is a 207 ``degraded`` a human
+    can act on, never the clean 200 the outage week got."""
+    from seo_geo_agent import insights
+
+    monkeypatch.setenv("SEO_CRON_KEY", "s3cret")
+    raw = "New-topic ideation skipped: LLM unavailable: Error code: 402 - more credits"
+    monkeypatch.setattr(insights.topics, "build_topics", lambda *a, **k: ([], [raw]))
+    r = client.post("/api/seo-geo/cron/run", headers={"x-cron-key": "s3cret"})
+    assert r.status_code == 207, r.text
+    body = r.json()
+    assert (body["status"], body["ok"], body["failed"], body["degraded"]) == (
+        "degraded", 1, 0, ["legalsoft"])
+    assert body["brands"]["legalsoft"]["status"] == "degraded"
+    assert body["brands"]["legalsoft"]["degraded_reasons"] == ["ai_model_unavailable"]
 
 
 def test_cron_partial_sweep_is_207(monkeypatch, as_creator):

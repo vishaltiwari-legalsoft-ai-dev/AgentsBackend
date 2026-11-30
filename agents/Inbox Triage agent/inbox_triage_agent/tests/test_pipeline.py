@@ -65,6 +65,42 @@ class FakeStore:
         self.users: dict[str, dict] = {}
         self.events: list[str] = []
         self.lease_attempts: list[str] = []
+        #: The global model breaker document, ``None`` until first written.
+        self.model_breaker: dict | None = None
+        self.probe_claims: list[str] = []
+
+    def get_inbox_model_breaker(self):
+        return copy.deepcopy(self.model_breaker)
+
+    def open_inbox_model_breaker(self, *, now, until, reason, status, probe_result=None):
+        """The real write, through the real (pure) rule for ``since``."""
+        self.model_breaker = firestore_repo.opened_inbox_model_breaker(
+            self.model_breaker, now=now, until=until, reason=reason, status=status,
+            probe_result=probe_result,
+        )
+        self.events.append("breaker:open")
+        return copy.deepcopy(self.model_breaker)
+
+    def claim_inbox_model_probe(self, *, now, until):
+        """One claim per cool-off, by the real rule."""
+        self.probe_claims.append(now.isoformat())
+        if firestore_repo.inbox_model_breaker_state(self.model_breaker, now) != firestore_repo.MODEL_BREAKER_PROBE_DUE:
+            return False
+        self.model_breaker.update(open_until=until.isoformat(), probe_at=now.isoformat(), probe_result=None)
+        return True
+
+    def close_inbox_model_breaker(self, *, now, probe_at, open_until, probe_result="ok"):
+        """Closed only while it is still the probe's claim — the real rule."""
+        if not firestore_repo.inbox_model_probe_still_ours(
+            self.model_breaker, probe_at=probe_at.isoformat(), open_until=open_until.isoformat()
+        ):
+            self.events.append("breaker:close refused")
+            return False
+        self.model_breaker = {**(self.model_breaker or {}), "open": False, "open_until": None,
+                              "since": None, "reason": None, "closed_at": now.isoformat(),
+                              "probe_result": probe_result}
+        self.events.append("breaker:close")
+        return True
 
     def get_inbox_connection(self, user_id):
         return copy.deepcopy(self.connections.get(user_id))
@@ -253,6 +289,8 @@ class FakeSheet:
         self.checked_for: list[str] = []
         #: whether each check was allowed to run the one-time reorder
         self.reorders: list[bool] = []
+        #: the ``filtered`` answer each check was handed to carry forward ("" = none)
+        self.known: list[str] = []
         self.check_holds: list = []
         self.events: list[str] = []
         #: 1-based row number -> the eleven cells A..K, hers included
@@ -283,10 +321,11 @@ class FakeSheet:
     def worktree_column(self, name: str) -> list[str]:
         return [row[WORKTREE_HEADERS.index(name)] for row in self.worktree]
 
-    def check(self, spreadsheet_id, *, caller_email, reorder=False, hold=None):
+    def check(self, spreadsheet_id, *, caller_email, reorder=False, hold=None, ordering_known=""):
         self.checks += 1
         self.checked_for.append(caller_email)
         self.reorders.append(reorder)
+        self.known.append(ordering_known)
         #: what a poll hands the writer so the sort can prove the lease
         self.check_holds.append(hold)
         return self.check_result
@@ -370,6 +409,8 @@ STORE_SEAMS = (
     "list_inbox_messages", "save_inbox_messages", "delete_inbox_messages", "get_users_by_ids",
     "take_inbox_lease", "renew_inbox_lease", "release_inbox_lease",
     "list_connected_inbox_user_ids",
+    "get_inbox_model_breaker", "open_inbox_model_breaker", "claim_inbox_model_probe",
+    "close_inbox_model_breaker",
 )
 
 
@@ -838,6 +879,9 @@ def test_status_for_a_user_who_never_connected_is_enabled_with_nulls(store, shee
         "last_poll": {"at": None, "ok": None, "messages_read": 0, "error": None},
         "next_poll_at": None,
         "sheet_breaker": {"open": False, "open_until": None, "failures": 0},
+        "model_breaker": {"open": False, "open_until": None, "reason": None, "since": None,
+                          "status": None},
+        "deferred": {"at": None, "reason": None, "count": 0},
         "rows_24h": 0, "needs_review": 0, "generated_at": NOW.isoformat(),
     }
 
@@ -1384,11 +1428,13 @@ def test_a_fire_that_starts_during_the_one_time_reorder_is_skipped_and_never_ask
     inner: list = []
     overlapped: list = []
 
-    def check_with_an_overlap(sid, *, caller_email, reorder=False, hold=None):
+    def check_with_an_overlap(sid, *, caller_email, reorder=False, hold=None, ordering_known=""):
         if not overlapped:  # the first fire's check only
             overlapped.append(True)
             inner.append(pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(seconds=30)))
-        return sheet.check(sid, caller_email=caller_email, reorder=reorder, hold=hold)
+        return sheet.check(
+            sid, caller_email=caller_email, reorder=reorder, hold=hold, ordering_known=ordering_known
+        )
     monkeypatch.setattr(sheet_writer, "check", check_with_an_overlap)
 
     first = pipeline.fire(UID, email=EMAIL, now=NOW)
@@ -2276,6 +2322,179 @@ def test_a_sheet_that_could_not_be_sorted_gets_its_mail_and_the_sort_waits_an_ho
     assert pipeline.status_payload(UID, now=NOW)["sheet"]["ordering_note"] is None
 
 
+def test_a_sheet_she_keeps_a_filter_on_is_filtered_gets_its_mail_and_is_looked_at_again_only_daily(
+    connected, mailbox, sheet
+):
+    """Pinned 2026-10-19. One manager runs the inbox agent for a team and
+    keeps a basic filter on her Inbox tab. That is how she works, not a
+    defect: the state is ``filtered`` with a neutral note, mail lands, the
+    hourly ownership check carries the answer forward instead of reading the
+    rows again, and only after a day is the tab looked at afresh."""
+    from inbox_triage_agent.sheet_layout import FILTERED_NOTE
+
+    connected.connections[UID]["sheet"]["ordering"] = "pending"
+    connected.connections[UID]["backfill"]["state"] = "done"
+    sheet.check_result = SheetCheck("ok", "Her inbox", "", "ours", "filtered", FILTERED_NOTE)
+    mailbox.messages = {"m1": _message("m1")}
+    mailbox.history_added = ["m1"]
+
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+
+    assert report.ok and report.skipped is None and report.error is None
+    assert report.new_rows == 1 and [row[ID] for row in sheet.inserted] == ["m1"], "mail landed"
+    assert sheet.checks == 1 and sheet.reorders == [True] and sheet.known == [""], \
+        "the first look is a real look, by the fire under its lease"
+    doc = connected.connections[UID]
+    assert doc["sheet"]["check"] == "ok"
+    assert (doc["sheet"]["ordering"], doc["sheet"]["ordering_note"]) == ("filtered", FILTERED_NOTE)
+    looked_at = doc["sheet"]["ordering_at"]
+    assert looked_at == doc["sheet"]["checked_at"], "dated when the rows were looked at"
+    # The stamps are wall-clock, as on every check; ``now`` below is derived from them.
+    assert doc["last_poll"]["ok"] is True and doc["last_poll"]["error"] is None
+    shown = pipeline.status_payload(UID, now=NOW)["sheet"]
+    assert (shown["ordering"], shown["ordering_note"]) == ("filtered", FILTERED_NOTE)
+    assert set(shown) == {"id", "url", "title", "check", "checked_at", "ordering", "ordering_note"}, \
+        "the panel's sheet block is unchanged in shape; the new state is a value, not a key"
+    for banned in ("every hour", "Remove filter", "not been put"):
+        assert banned not in FILTERED_NOTE
+
+    # The fires of the next hour write their mail and ask nothing.
+    checked_at = pipeline._parse_iso(doc["sheet"]["checked_at"])
+    for minutes in (5, 30, 59):
+        mailbox.messages[f"n{minutes}"] = _message(f"n{minutes}")
+        mailbox.history_added = [f"n{minutes}"]
+        later = pipeline.fire(UID, email=EMAIL, now=checked_at + timedelta(minutes=minutes))
+        assert later.ok and later.new_rows == 1
+    assert sheet.checks == 1
+
+    # Every hourly check for the rest of the day carries the answer: the
+    # writer is told the tab is filtered and reads nothing about its rows.
+    mailbox.history_added = []
+    t = checked_at
+    for _ in range(3):
+        t += timedelta(minutes=61)
+        assert pipeline.fire(UID, email=EMAIL, now=t).ok
+    assert sheet.checks == 4 and sheet.known == ["", "filtered", "filtered", "filtered"]
+    assert sheet.reorders == [True] * 4, "each is a fire's check, under its lease"
+    doc = connected.connections[UID]
+    assert doc["sheet"]["ordering_at"] == looked_at, "the answer's date is the day it was looked at"
+    assert doc["sheet"]["checked_at"] >= looked_at, "the ownership check itself moved on"
+    assert (doc["sheet"]["ordering"], doc["sheet"]["ordering_note"]) == ("filtered", FILTERED_NOTE)
+
+    # A day after the look, the next fire looks afresh — and finds the filter still there.
+    assert pipeline.FILTER_RECHECK_SECONDS == 86400
+    fresh = pipeline._parse_iso(looked_at) + timedelta(seconds=pipeline.FILTER_RECHECK_SECONDS + 60)
+    assert pipeline.fire(UID, email=EMAIL, now=fresh).ok
+    assert sheet.checks == 5 and sheet.known[-1] == "" and sheet.reorders[-1] is True
+    doc = connected.connections[UID]
+    assert doc["sheet"]["ordering"] == "filtered"
+    assert doc["sheet"]["ordering_at"] > looked_at, "dated afresh"
+    assert doc["sheet"]["ordering_at"] == doc["sheet"]["checked_at"]
+
+    # She removes the filter and re-checks from the panel: a panel check may
+    # not move rows, so it leaves the question open, and the next fire
+    # looks for real and sorts.
+    sheet.check_result = SheetCheck("ok", "Her inbox", "", "ours", "pending")
+    pipeline.recheck_sheet(UID, email=EMAIL)
+    assert sheet.reorders[-1] is False and sheet.known[-1] == ""
+    assert connected.connections[UID]["sheet"]["ordering"] == "pending"
+    sheet.check_result = SheetCheck("ok", "Her inbox", "", "ours", "applied")
+    assert pipeline.fire(UID, email=EMAIL, now=fresh + timedelta(minutes=5)).ok
+    assert sheet.reorders[-1] is True and sheet.known[-1] == ""
+    doc = connected.connections[UID]
+    assert (doc["sheet"]["ordering"], doc["sheet"]["ordering_note"]) == ("applied", "")
+    assert pipeline.status_payload(UID, now=NOW)["sheet"]["ordering_note"] is None
+
+
+def test_a_filtered_connection_is_settled_until_the_day_is_up_however_many_hourly_checks_passed(
+    connected, sheet
+):
+    """The pure gate: ``_ensure_sheet_checked`` on a document that says
+    ``filtered``. Fresh and inside the hour: no check at all. Stale: a
+    check that carries the answer. A day after ``ordering_at`` — however
+    recent ``checked_at`` is — a check that does not."""
+    from inbox_triage_agent.sheet_layout import FILTERED_NOTE
+
+    looked = NOW - timedelta(hours=20)
+    doc = connected.connections[UID]
+    doc["sheet"].update(ordering="filtered", ordering_note=FILTERED_NOTE,
+                        ordering_at=looked.isoformat(), checked_at=(NOW - timedelta(minutes=10)).isoformat())
+    sheet.check_result = SheetCheck("ok", "Her inbox", "", "ours", "filtered", FILTERED_NOTE)
+
+    assert pipeline._ensure_sheet_checked(UID, doc, NOW, email=EMAIL) is doc
+    assert sheet.checks == 0
+
+    doc["sheet"]["checked_at"] = (NOW - timedelta(minutes=61)).isoformat()
+    pipeline._ensure_sheet_checked(UID, doc, NOW, email=EMAIL)
+    assert sheet.checks == 1 and sheet.known == ["filtered"]
+    assert connected.connections[UID]["sheet"]["ordering_at"] == looked.isoformat()
+
+    doc = connected.connections[UID]
+    doc["sheet"]["checked_at"] = (NOW - timedelta(minutes=1)).isoformat()  # just checked
+    pipeline._ensure_sheet_checked(UID, doc, looked + timedelta(days=1, minutes=1), email=EMAIL)
+    assert sheet.checks == 2 and sheet.known == ["filtered", ""], "a day on: a real look, though not stale"
+
+    # A document from before ``ordering_at`` existed falls back to ``checked_at``.
+    doc = connected.connections[UID]
+    doc["sheet"].pop("ordering_at")
+    doc["sheet"]["checked_at"] = (NOW - timedelta(minutes=5)).isoformat()
+    assert pipeline._ensure_sheet_checked(UID, doc, NOW, email=EMAIL) is doc
+    doc["sheet"]["checked_at"] = (NOW - timedelta(days=2)).isoformat()
+    pipeline._ensure_sheet_checked(UID, doc, NOW, email=EMAIL)
+    assert sheet.known[-1] == ""
+
+
+def test_a_filtered_sheet_through_the_real_writer_gets_its_mail_on_top_and_is_not_re_read_hourly(
+    store, mailbox, model, grant, monkeypatch
+):
+    """The manager's sheet, end to end with the fire's own writer: a basic
+    filter hiding rows of a tab that is not newest first. Mail lands on top
+    inside her filter, no sort is sent, the panel reads ``filtered`` with the
+    neutral note, and the hourly check that follows reads neither the
+    tab's row metadata nor its Date column."""
+    from inbox_triage_agent.sheet_layout import FILTERED_NOTE
+    from inbox_triage_agent.tests.test_sheet_writer import _body, split_sheet
+
+    grid = split_sheet()
+    grid.filtered_rows = {2, 5, 9}
+    order = [row[ID] for row in _body(grid)]
+    before = {row[ID]: row for row in _body(grid)}
+    _real_sheet(monkeypatch, grid)
+    store.connections[UID] = _connected_doc()
+    store.connections[UID]["sheet"].pop("ordering")  # connected before the rule
+    store.connections[UID]["backfill"]["state"] = "done"
+    store.connections[UID]["retriage"] = {"state": "done", "skipped": []}
+    mailbox.messages = {"today": _message("today", at=_at(29, 10))}
+    mailbox.history_added = ["today"]
+
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+
+    assert report.ok and report.error is None and report.new_rows == 1
+    body = _body(grid)
+    assert [row[ID] for row in body] == ["today", *order], \
+        "new mail at the top, and the sheet in the order she keeps it"
+    assert {row[ID]: row for row in body if row[ID] != "today"} == before
+    assert "batchUpdate:order" not in grid.names()
+    assert grid.filtered_rows == {3, 6, 10}, "her filter's hidden rows moved down with the insert"
+    shown = pipeline.status_payload(UID, now=NOW)
+    assert shown["sheet"]["check"] == "ok"
+    assert (shown["sheet"]["ordering"], shown["sheet"]["ordering_note"]) == ("filtered", FILTERED_NOTE)
+    assert shown["last_poll"]["ok"] is True and shown["last_poll"]["error"] is None
+
+    # The hourly check: ownership proved, the layout batch sent, and not
+    # one read of the rows for their order.
+    mailbox.history_added = []
+    checked_at = pipeline._parse_iso(store.connections[UID]["sheet"]["checked_at"])
+    grid.calls.clear()
+    assert pipeline.fire(UID, email=EMAIL, now=checked_at + timedelta(minutes=61)).ok
+    assert "batchUpdate:layout" in grid.names()
+    assert all("ranges" not in kw for name, kw in grid.calls if name == "get"), \
+        "no whole-tab row-metadata read"
+    assert "values.get" not in grid.names(), "no Date column read"
+    assert "batchUpdate:order" not in grid.names()
+    assert store.connections[UID]["sheet"]["ordering"] == "filtered"
+
+
 def test_a_connection_stored_before_the_note_existed_reads_as_no_note(connected, sheet):
     stored = connected.connections[UID]["sheet"]
     assert "ordering_note" not in stored
@@ -3145,3 +3364,668 @@ def test_the_fire_bounds_every_sheets_retry_by_its_own_deadline(connected, mailb
     report = pipeline.fire(UID, email=EMAIL, now=NOW, budget_seconds=100.0)
     assert report.ok is True and seen == [1100.0]
     assert sheet_writer.current_deadline() is None, "cleared when the fire ends"
+
+
+# --------------------------------------------------------------------------- #
+# Pinned 2026-12-01: the model outage. OpenRouter answered 402 (no credits)
+# from 11-24 16:16Z to 11-30 17:20Z. Each message became a blank
+# ``needs_review`` row, every retry was burned against the dead account until
+# ``attempts=4, retry_due=false`` (73 rows blank for good), and the cron
+# answered 207 — never 5xx — because a share smaller than the reserves did
+# nothing and reported ok. These pin: a refusal is the account's, raised on
+# the first message with no row and no attempt; it opens one breaker for
+# every user, probed once per cool-off; a provider error is never charged as
+# an attempt; and a share that cannot cover its reserves is ``deferred``.
+# --------------------------------------------------------------------------- #
+
+import httpx2  # noqa: E402
+import openai  # noqa: E402
+
+from app.services import google_http  # noqa: E402
+from inbox_triage_agent.summarise import ModelRefused  # noqa: E402
+
+MODEL_COOLOFF = timedelta(seconds=pipeline.MODEL_BREAKER_COOLOFF_DEFAULT_SECONDS)
+#: The platform key, set where a test needs one: it must never reach a log line.
+SHARED_KEY = "sk-or-v1-NEVER-IN-A-LOG"
+
+
+def _provider_error(status: int, body: dict | None = None) -> openai.APIStatusError:
+    """What ``ChatOpenAI.invoke`` raises: the OpenAI SDK's own exception, built
+    as the SDK builds it (``body`` is the inner ``error`` object)."""
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    response = httpx2.Response(status, request=request)
+    kinds = {401: openai.AuthenticationError, 403: openai.PermissionDeniedError,
+             429: openai.RateLimitError}
+    kind = kinds.get(status, openai.InternalServerError if status >= 500 else openai.APIStatusError)
+    return kind(f"Error code: {status}", response=response,
+                body=body if body is not None else {"message": "refused", "code": status})
+
+
+class ScriptedLLM(FakeLLM):
+    """:class:`FakeLLM` whose every call raises ``error`` while it is set, and
+    whose calls for a subject in ``refuse`` raise that subject's error. Every
+    conversation it is handed is kept."""
+
+    def __init__(self):
+        super().__init__()
+        self.error: Exception | None = None
+        self.refuse: dict[str, Exception] = {}
+        self.conversations: list[list] = []
+
+    def invoke(self, conversation):
+        self.conversations.append(conversation)
+        if self.error is not None:
+            self.invocations += 1
+            raise self.error
+        for subject, error in self.refuse.items():
+            if f"Subject: {subject}" in conversation[1].content:
+                self.invocations += 1
+                raise error
+        return super().invoke(conversation)
+
+
+@pytest.fixture()
+def scripted(monkeypatch) -> ScriptedLLM:
+    fake = ScriptedLLM()
+    monkeypatch.setattr(summarise, "build_llm", lambda: fake)
+    return fake
+
+
+def _done_backfills(doc: dict) -> None:
+    """A connection whose two one-time Worktree backfills have finished."""
+    doc["thread_backfill"] = {"state": "done", "cursor": None, "tagged": 0, "pages": 1, "unresolved": 0}
+    doc["sent_backfill"] = {"state": "done", "cursor": None, "pages": 1, "markers": 0,
+                            "stamped": 0, "unstamped": 0}
+
+
+# ---- summarise: the status decides --------------------------------------------
+
+@pytest.mark.parametrize("status, words", [
+    (401, "rejected the API key"), (402, "out of credits"), (403, "model is not allowed"),
+])
+def test_401_402_403_refuse_the_account_at_once_and_log_the_platform_alert_line(
+    status, words, monkeypatch, caplog
+):
+    monkeypatch.setattr(settings, "openrouter_api_key", SHARED_KEY, raising=False)
+    llm = ScriptedLLM()
+    llm.error = _provider_error(status)
+    with caplog.at_level(_logging.INFO, logger="agentos.inbox.summarise"):
+        with pytest.raises(ModelRefused) as caught:
+            summarise.summarise(_message("m1"), llm=llm)
+    assert caught.value.status == status
+    assert words in str(caught.value) and f"HTTP {status}" in str(caught.value)
+    assert not isinstance(caught.value, ModelCallFailed), "never caught as one message's failure"
+    assert llm.invocations == 1, "no re-ask and no retry against a refused account"
+    lines = [r.getMessage() for r in caplog.records if "model call failed" in r.getMessage()]
+    assert len(lines) == 1
+    assert f"status={status}" in lines[0] and "status_class=4xx" in lines[0]
+    assert "outcome=account_refused" in lines[0]
+    assert "provider_error" not in caplog.text, "the shared model's callback writes that, once"
+    assert SHARED_KEY not in caplog.text and "Paralegal" not in caplog.text
+
+
+def test_a12s_refusals_write_the_platform_alert_line_once_through_the_shared_model(
+    monkeypatch, caplog
+):
+    """The PAGE alert keys off ``provider_error`` across every agent. a12's
+    model is built by ``get_llm``, whose callback writes it with agent=a12:
+    one line per refusal, none for a moderation 403 or a 5xx."""
+    monkeypatch.delenv("INBOX_OFFLINE", raising=False)
+    monkeypatch.setattr(firestore_repo, "get_app_config", lambda: {"openrouter_api_key": "sk-or-TEST"})
+    hooks = [cb for cb in summarise.build_llm().callbacks or [] if hasattr(cb, "on_llm_error")]
+    assert len(hooks) == 1 and hooks[0].agent == "a12"
+    flagged = _provider_error(403, {"message": "Input was flagged", "metadata": {"reasons": ["x"]}})
+    with caplog.at_level(_logging.INFO):
+        for error in (_provider_error(401), _provider_error(402), _provider_error(403), flagged,
+                      _provider_error(503)):
+            hooks[0].on_llm_error(error)
+    assert [r.getMessage() for r in caplog.records if r.getMessage().startswith("provider_error")] == [
+        f"provider_error provider=openrouter status={status} agent=a12 surface=llm"
+        for status in (401, 402, 403)
+    ]
+    assert "sk-or-TEST" not in caplog.text
+
+
+@pytest.mark.parametrize("status", [429, 500, 502, 503])
+def test_429_and_5xx_stay_one_messages_call_failure_with_the_status_logged(status, caplog):
+    llm = ScriptedLLM()
+    llm.error = _provider_error(status)
+    with caplog.at_level(_logging.WARNING, logger="agentos.inbox.summarise"):
+        with pytest.raises(ModelCallFailed, match=f"HTTP {status}"):
+            summarise.summarise(_message("m1"), llm=llm)
+    line = next(r.getMessage() for r in caplog.records if "model call failed" in r.getMessage())
+    assert f"status={status}" in line and f"status_class={status // 100}xx" in line
+    assert "outcome=call_failed" in line
+
+
+def test_a_timeout_has_no_status_and_is_a_call_failure():
+    llm = ScriptedLLM()
+    llm.error = TimeoutError("read timed out")
+    with pytest.raises(ModelCallFailed, match="TimeoutError"):
+        summarise.summarise(_message("m1"), llm=llm)
+
+
+def test_a_moderation_403_is_this_messages_needs_review_not_the_accounts_refusal(caplog):
+    """A flagged email must not pause every inbox (the probe would pass, the
+    same email would refuse again, and the breaker would never stay closed)
+    and must not page the platform."""
+    llm = ScriptedLLM()
+    llm.error = _provider_error(403, {
+        "code": 403, "message": "Input was flagged by moderation",
+        "metadata": {"reasons": ["harassment"], "flagged_input": "..."},
+    })
+    with caplog.at_level(_logging.INFO, logger="agentos.inbox.summarise"):
+        verdict = summarise.summarise(_message("m1"), llm=llm)
+    assert isinstance(verdict, Rejected) and verdict.reason == summarise.FLAGGED_REASON
+
+
+def test_a12_resolves_the_one_shared_key_as_every_agent_override_then_environment(
+    monkeypatch, caplog
+):
+    """Owner decision 2026-12-01: one shared OpenRouter key, no a12 key of its
+    own. Prod's key is the admin override (``app_config/global``), which
+    differs from the env one: a12 must reach it through the real ``get_llm``
+    and ``runtime_config`` — override first, then env — never the env itself."""
+    monkeypatch.delenv("INBOX_OFFLINE", raising=False)
+    override: dict = {"openrouter_api_key": "sk-or-OVERRIDE"}
+    monkeypatch.setattr(firestore_repo, "get_app_config", lambda: dict(override))
+    monkeypatch.setattr(settings, "openrouter_api_key", "sk-or-ENV", raising=False)
+
+    def key_used() -> str:
+        with caplog.at_level(_logging.DEBUG):
+            return summarise.build_llm().openai_api_key.get_secret_value()
+
+    assert key_used() == "sk-or-OVERRIDE", "the admin override wins, as for every agent"
+    override.clear()
+    assert key_used() == "sk-or-ENV", "no override: the environment"
+    assert not hasattr(settings, "inbox_openrouter_api_key"), "no a12 key seam"
+    for value in ("OVERRIDE", "sk-or-ENV"):
+        assert value not in caplog.text, "no key value is ever logged"
+
+
+# ---- the fire: no row, no attempt, the breaker --------------------------------
+
+def test_a_402_on_the_first_message_writes_no_row_charges_no_attempt_and_opens_the_breaker(
+    connected, mailbox, sheet, scripted, monkeypatch, caplog
+):
+    monkeypatch.setattr(settings, "openrouter_api_key", SHARED_KEY, raising=False)
+    scripted.error = _provider_error(402, {"message": "Insufficient credits", "code": 402})
+    mailbox.messages = {m: _message(m) for m in ("a", "b", "c")}
+    mailbox.history_added = ["a", "b", "c"]
+
+    with caplog.at_level(_logging.INFO):
+        report = pipeline.fire(UID, email=EMAIL, now=NOW)
+
+    assert report.ok is False and report.model_refused is True and report.skipped is None
+    assert "out of credits" in report.error and "Every inbox is paused" in report.error
+    assert scripted.invocations == 1 and mailbox.fetched == ["a"], "raised on the FIRST message"
+    assert sheet.inserted == [] and sheet.updated == {}, "no blank row"
+    assert connected.messages == {}, "no tracking document, so no attempt"
+    doc = connected.connections[UID]
+    assert doc["checkpoint"]["history_id"] == "800", "the checkpoint is held"
+    assert doc["last_poll"]["ok"] is False and doc["lease_until"] is None
+    assert connected.model_breaker == {
+        "open": True, "open_until": (NOW + MODEL_COOLOFF).isoformat(), "since": NOW.isoformat(),
+        "reason": report.error, "status": 402, "last_refusal_at": NOW.isoformat(),
+        "probe_at": None, "probe_result": None, "closed_at": None,
+    }
+    assert "a12 model breaker OPEN: status=402" in caplog.text
+    assert SHARED_KEY not in caplog.text and UID not in caplog.text
+
+
+def test_a_refusal_on_the_retry_pass_leaves_the_retried_row_exactly_as_it_was(
+    connected, mailbox, sheet, scripted
+):
+    mailbox.messages = {"odd": _message("odd")}
+    sheet.rows = {"odd": 7}
+    tracked = {"user_id": UID, "message_id": "odd", "status": "needs_review", "attempts": 2,
+               "retry_due": True, "sheet_row": 7}
+    connected.messages[f"{UID}__odd"] = dict(tracked)
+    scripted.error = _provider_error(401)
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.model_refused is True and sheet.updated == {}
+    assert connected.messages[f"{UID}__odd"] == tracked
+
+
+def test_a_provider_error_on_a_retry_is_not_an_attempt_and_a_later_answer_still_lands(
+    connected, mailbox, sheet, scripted
+):
+    mailbox.messages = {"odd": _message("odd")}
+    sheet.rows = {"odd": 7}
+    connected.messages[f"{UID}__odd"] = {
+        "user_id": UID, "message_id": "odd", "status": "needs_review", "attempts": 1,
+        "retry_due": True, "sheet_row": 7,
+    }
+    scripted.error = _provider_error(503)
+    # Before 12-01 three of these fires exhausted the row for good.
+    for minute in (0, 5, 10, 15, 20):
+        report = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=minute))
+        assert report.ok is True and report.model_refused is False
+        tracked = connected.messages[f"{UID}__odd"]
+        assert (tracked["attempts"], tracked["retry_due"]) == (1, True), minute
+    assert sheet.updated == {} and connected.model_breaker is None, "a 5xx opens no breaker"
+
+    scripted.error = None
+    report = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=25))
+    assert report.retried_rows == 1 and sheet.updated[7][CAT] == ASKS
+    tracked = connected.messages[f"{UID}__odd"]
+    assert (tracked["status"], tracked["attempts"], tracked["retry_due"]) == ("ok", 2, False)
+
+
+def test_a_row_blank_because_the_provider_failed_starts_at_zero_attempts(
+    connected, mailbox, sheet, scripted
+):
+    """Only a TRANSIENT failure is free. A reply the model got wrong, a 4xx
+    about the request, and an untyped failure are all charged."""
+    scripted.refuse["FLAKY"] = _provider_error(503)
+    scripted.refuse["BADREQ"] = _provider_error(400)
+    mailbox.messages = {
+        "a": _message("a", subject="FLAKY"), "b": _message("b", subject="GARBLE"),
+        "c": _message("c", subject="BADREQ"), "d": _message("d", subject="BOOM"),
+    }
+    mailbox.history_added = ["a", "b", "c", "d"]
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.ok is True and report.new_rows == 4
+    attempts = {m: connected.messages[f"{UID}__{m}"]["attempts"] for m in "abcd"}
+    assert attempts == {"a": 0, "b": 1, "c": 1, "d": 1}
+    assert all(connected.messages[f"{UID}__{m}"]["status"] == "needs_review" for m in "abcd")
+
+
+def test_the_retriage_does_not_give_up_on_a_row_the_provider_failed(connected, mailbox, sheet, scripted):
+    mailbox.messages = {"old1": _message("old1")}
+    sheet.rows = {"old1": 2}
+    sheet.blank_actions = ["old1"]
+    scripted.error = _provider_error(502)
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    retriage = connected.connections[UID]["retriage"]
+    assert retriage["state"] == "running" and "old1" not in retriage["skipped"]
+
+    scripted.error = None
+    report = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert report.retriaged_rows == 1 and connected.connections[UID]["retriage"]["state"] == "done"
+
+
+def test_while_the_model_breaker_is_open_a_fire_asks_nothing_and_never_probes(
+    connected, mailbox, sheet, scripted
+):
+    connected.open_inbox_model_breaker(
+        now=NOW, until=NOW + MODEL_COOLOFF, reason="refused", status=402,
+    )
+    mailbox.messages = {"a": _message("a")}
+    mailbox.history_added = ["a"]
+    events, leases = list(connected.events), list(connected.lease_attempts)
+    for moment in (NOW + timedelta(minutes=5), NOW + MODEL_COOLOFF + timedelta(minutes=1)):
+        report = pipeline.fire(UID, email=EMAIL, now=moment)
+        assert report.skipped == pipeline.SKIPPED_MODEL_BREAKER and report.ok is True
+        assert report.error is None and report.deferred is None
+    assert connected.events == events and connected.lease_attempts == leases
+    assert mailbox.events == [] and scripted.invocations == 0, "probing is the cron's, not a fire's"
+    assert connected.connections[UID]["checkpoint"]["history_id"] == "800"
+
+
+def test_the_gate_probes_once_per_cool_off_re_arms_on_refusal_and_closes_on_an_answer(
+    store, scripted, caplog
+):
+    assert pipeline.model_gate(NOW) == pipeline.ModelGate(open=False)
+    assert scripted.invocations == 0 and store.probe_claims == [], "closed: nothing but the read"
+
+    store.open_inbox_model_breaker(now=NOW, until=NOW + MODEL_COOLOFF, reason="r", status=402)
+    gate = pipeline.model_gate(NOW + timedelta(minutes=5))
+    assert gate.open and not gate.probed and scripted.invocations == 0, "cooling off: no call"
+    assert gate.view["status"] == 402 and gate.view["since"] == NOW.isoformat()
+
+    # The cool-off ends with the account still refused: one probe, re-armed,
+    # and the episode still dates from its first refusal.
+    scripted.error = _provider_error(402)
+    first_probe = NOW + MODEL_COOLOFF
+    gate = pipeline.model_gate(first_probe)
+    assert gate.open and gate.probed and scripted.invocations == 1
+    assert store.model_breaker["since"] == NOW.isoformat()
+    assert store.model_breaker["open_until"] == (first_probe + MODEL_COOLOFF).isoformat()
+    assert "out of credits" in store.model_breaker["reason"]
+    assert pipeline.model_gate(first_probe + timedelta(minutes=1)).open and scripted.invocations == 1
+
+    # Inconclusive (a 5xx): still shut for another cool-off, reason kept.
+    scripted.error = _provider_error(503)
+    second_probe = first_probe + MODEL_COOLOFF
+    gate = pipeline.model_gate(second_probe)
+    assert gate.open and scripted.invocations == 2
+    assert store.model_breaker["probe_result"].startswith("inconclusive")
+    assert "out of credits" in store.model_breaker["reason"]
+
+    # Topped up: the probe's answer closes it, for everyone, said once.
+    scripted.error = None
+    third_probe = second_probe + MODEL_COOLOFF
+    with caplog.at_level(_logging.WARNING, logger="agentos.inbox.pipeline"):
+        gate = pipeline.model_gate(third_probe)
+    assert gate == pipeline.ModelGate(open=False, probed=True) and scripted.invocations == 3
+    assert store.model_breaker["open"] is False and store.model_breaker["since"] is None
+    assert "model breaker CLOSED" in caplog.text
+    assert pipeline.model_gate(third_probe + timedelta(minutes=5)).open is False
+    assert scripted.invocations == 3
+
+
+def test_of_two_fires_that_find_the_probe_due_exactly_one_claims_it(store):
+    store.open_inbox_model_breaker(now=NOW, until=NOW + MODEL_COOLOFF, reason="r", status=402)
+    due = NOW + MODEL_COOLOFF
+    later = due + MODEL_COOLOFF
+    assert store.claim_inbox_model_probe(now=due, until=later) is True
+    assert store.claim_inbox_model_probe(now=due, until=later) is False
+    state = firestore_repo.inbox_model_breaker_state
+    assert state(store.model_breaker, due) == firestore_repo.MODEL_BREAKER_OPEN
+    assert state(None, due) == firestore_repo.MODEL_BREAKER_CLOSED
+    assert state({"open": True, "open_until": "garbage"}, due) == firestore_repo.MODEL_BREAKER_PROBE_DUE
+
+
+def test_the_panel_shows_the_global_model_breaker_and_when_mail_is_next_tried(connected, sheet):
+    connected.connections[UID]["last_poll"] = {
+        "at": NOW.isoformat(), "ok": False, "messages_read": 0, "error": "x"}
+    connected.open_inbox_model_breaker(
+        now=NOW, until=NOW + MODEL_COOLOFF, reason="OpenRouter refused the triage model call.",
+        status=402,
+    )
+    shown = pipeline.status_payload(UID, now=NOW + timedelta(minutes=1))
+    assert shown["model_breaker"] == {
+        "open": True, "open_until": (NOW + MODEL_COOLOFF).isoformat(),
+        "reason": "OpenRouter refused the triage model call.", "since": NOW.isoformat(),
+        "status": 402,
+    }
+    assert shown["next_poll_at"] == (NOW + MODEL_COOLOFF).isoformat()
+    assert pipeline.status_payload("anyone-else", now=NOW)["model_breaker"]["open"] is True, "global"
+    due = NOW + MODEL_COOLOFF
+    assert connected.claim_inbox_model_probe(now=due, until=due + MODEL_COOLOFF)
+    assert connected.close_inbox_model_breaker(now=due, probe_at=due, open_until=due + MODEL_COOLOFF)
+    assert pipeline.status_payload(UID, now=NOW + MODEL_COOLOFF)["model_breaker"] == {
+        "open": False, "open_until": None, "reason": None, "since": None, "status": None,
+    }
+
+
+def test_the_model_breaker_cool_off_is_env_configurable_and_bounded(monkeypatch):
+    monkeypatch.delenv("INBOX_MODEL_BREAKER_COOLOFF_SECONDS", raising=False)
+    assert pipeline._model_breaker_cooloff_seconds() == 900.0
+    for raw, expected in (("600", 600.0), ("5", 300.0), ("1e9", 86400.0), ("soon", 900.0)):
+        monkeypatch.setenv("INBOX_MODEL_BREAKER_COOLOFF_SECONDS", raw)
+        assert pipeline._model_breaker_cooloff_seconds() == expected, raw
+
+
+# ---- the work window ----------------------------------------------------------
+
+def test_a_share_smaller_than_the_reserves_is_deferred_not_a_silent_ok(connected, mailbox, sheet, scripted):
+    mailbox.messages = {"a": _message("a")}
+    mailbox.history_added = ["a"]
+    # The Worktree backfills of the connected doc have not run: 20s + 45s are
+    # kept back, so a 60s share has no work time in it at all.
+    report = pipeline.fire(UID, email=EMAIL, now=NOW, budget_seconds=60.0)
+    assert report.ok is False and report.error is None and report.skipped is None
+    assert "postponed" in report.deferred and "60s left" in report.deferred
+    assert connected.lease_attempts == [] and mailbox.events == [] and sheet.checks == 0
+    assert scripted.invocations == 0 and sheet.inserted == []
+    assert connected.connections[UID]["checkpoint"]["history_id"] == "800"
+    shown = pipeline.status_payload(UID, now=NOW)["deferred"]
+    assert shown["at"] == NOW.isoformat() and shown["count"] == 1 and "postponed" in shown["reason"]
+
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5), budget_seconds=60.0)
+    assert connected.connections[UID]["deferred"]["count"] == 2
+    report = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=10))
+    assert report.ok is True and report.new_rows == 1 and report.deferred is None
+    assert pipeline.status_payload(UID, now=NOW)["deferred"] == {"at": None, "reason": None, "count": 0}
+
+
+def test_a_share_eaten_by_the_sheet_check_is_deferred_after_it_with_the_lease_released(
+    connected, mailbox, sheet, monkeypatch
+):
+    clock = _Clock()
+    monkeypatch.setattr(pipeline.time, "monotonic", clock.monotonic)
+    connected.connections[UID]["sheet"]["checked_at"] = (NOW - timedelta(hours=2)).isoformat()
+    real_check = sheet.check
+
+    def slow_check(*args, **kwargs):
+        clock.t += 30.0
+        return real_check(*args, **kwargs)
+    monkeypatch.setattr(sheet_writer, "check", slow_check)
+    mailbox.messages = {"a": _message("a")}
+    mailbox.history_added = ["a"]
+    report = pipeline.fire(UID, email=EMAIL, now=NOW, budget_seconds=100.0)  # 100 - 30 - 65 < 15
+    assert report.ok is False and report.deferred and report.error is None
+    assert sheet.checks == 1 and mailbox.events == [] and sheet.inserted == []
+    assert connected.connections[UID]["lease_until"] is None
+    assert connected.connections[UID]["deferred"]["count"] == 1
+
+
+def test_the_worktree_reserve_is_held_only_when_its_pass_will_need_it(connected, mailbox, sheet, monkeypatch):
+    doc = connected.connections[UID]
+    assert pipeline._reserve_seconds(doc) == 65.0, "backfills running: the full Worktree reserve"
+    _done_backfills(doc)
+    assert pipeline._reserve_seconds(doc) == 32.0, "backfills done: only the tab's read and write"
+    doc["sheet"]["worktree"] = "claimed"
+    assert pipeline._reserve_seconds(doc) == 20.0, "a tab that is hers: nothing for the Worktree"
+    doc["sheet"]["worktree"] = "ours"
+
+    # End to end: 100s with the backfills done is 68s of fetching, not 35s.
+    clock = _Clock()
+    monkeypatch.setattr(pipeline.time, "monotonic", clock.monotonic)
+    real_fetch = mailbox.fetch
+
+    def slow_fetch(svc, message_id):
+        clock.t += 30.0
+        return real_fetch(svc, message_id)
+    monkeypatch.setattr(gmail_client, "fetch", slow_fetch)
+    mailbox.messages = {f"m{i}": _message(f"m{i}") for i in range(6)}
+    mailbox.history_added = [f"m{i}" for i in range(6)]
+    report = pipeline.fire(UID, email=EMAIL, now=NOW, budget_seconds=100.0)
+    assert report.ok is True and mailbox.fetched == ["m0", "m1", "m2"]
+
+
+def test_the_fire_deadline_reaches_the_gmail_reads_too(connected, mailbox, sheet, monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(pipeline.time, "monotonic", clock.monotonic)
+    real, seen = mailbox.history_since, []
+
+    def recording(svc, history_id):
+        seen.append(google_http.current_deadline())
+        return real(svc, history_id)
+    monkeypatch.setattr(gmail_client, "history_since", recording)
+    assert google_http.current_deadline() is None
+    report = pipeline.fire(UID, email=EMAIL, now=NOW, budget_seconds=100.0)
+    assert report.ok is True and seen == [1100.0]
+    assert google_http.current_deadline() is None, "cleared when the fire ends"
+    assert sheet_writer.within_deadline is google_http.within_deadline, "one scope for both"
+
+
+# --------------------------------------------------------------------------- #
+# Pinned 2026-12-01 (review of fd72f5d): the breaker must not loop. A tiny
+# probe passed while real calls were still refused (a low-balance 402 is about
+# the request's size), and one email a model will not take paused every inbox,
+# the probe passed, the same email was refused, and round again. And a close
+# raced a refusal that re-armed the breaker while the probe ran.
+# --------------------------------------------------------------------------- #
+
+def _closed_by_a_probe(store, at: datetime) -> None:
+    """The breaker as a probe that got an answer at ``at`` left it."""
+    store.open_inbox_model_breaker(now=at - MODEL_COOLOFF, until=at, reason="r", status=402)
+    assert store.claim_inbox_model_probe(now=at, until=at + MODEL_COOLOFF)
+    assert store.close_inbox_model_breaker(now=at, probe_at=at, open_until=at + MODEL_COOLOFF)
+
+
+def test_a12_sends_an_explicit_max_tokens_and_keeps_its_reasoning_effort(monkeypatch):
+    monkeypatch.delenv("INBOX_OFFLINE", raising=False)
+    monkeypatch.setattr(firestore_repo, "get_app_config", lambda: {"openrouter_api_key": "sk-or-TEST"})
+    llm = summarise.build_llm()
+    from langchain_core.messages import HumanMessage as _Human
+
+    payload = llm._get_request_payload([_Human(content="u")])
+    assert payload["max_completion_tokens"] == summarise.triage.MAX_TOKENS
+    assert payload["extra_body"]["max_tokens"] == summarise.triage.MAX_TOKENS
+    assert 100 < summarise.triage.MAX_TOKENS <= 1000, "sized to the reply, not the model's maximum"
+    from app.services import openrouter
+
+    kept = openrouter.fast_reasoning_body(payload["model"]) or {}
+    assert {key: payload["extra_body"][key] for key in kept} == kept, "the reasoning effort survives"
+
+
+def test_the_probe_is_as_large_as_any_real_call_and_goes_through_the_same_model(store, scripted):
+    from inbox_triage_agent import triage
+
+    store.open_inbox_model_breaker(now=NOW, until=NOW, reason="r", status=402)
+    gate = pipeline.model_gate(NOW + timedelta(seconds=1))
+    assert gate.open is False and scripted.invocations == 1
+    (sent,) = scripted.conversations
+    real_system, real_user = triage.build_prompt(
+        from_header="Rathore Legal <gm@rathorelegal.in>", to_header="her@firm.com",
+        date_header="Thu, 17 Sep 2026 10:05:00 +0530", subject="Paralegal search",
+        body=triage.clean_body("word " * 5000), nonce=triage.make_nonce(),
+    )
+    assert sent[0].content == real_system, "the real system prompt"
+    assert len(sent[1].content) >= len(real_user), "at least the largest real email"
+
+
+def test_a_refusal_within_a_cool_off_of_a_good_probe_is_that_messages_row_not_a_new_pause(
+    connected, mailbox, sheet, scripted, caplog
+):
+    _closed_by_a_probe(connected, NOW - timedelta(minutes=1))
+    scripted.refuse["POISON"] = _provider_error(403)  # a shape moderation detection does not know
+    mailbox.messages = {"p": _message("p", subject="POISON"), "b": _message("b")}
+    mailbox.history_added = ["p", "b"]
+    with caplog.at_level(_logging.WARNING):
+        report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.ok is True and report.model_refused is False and report.new_rows == 2
+    assert connected.model_breaker["open"] is False, "every other inbox keeps polling"
+    poison = connected.messages[f"{UID}__p"]
+    assert (poison["status"], poison["attempts"], poison["retry_due"]) == ("needs_review", 1, True)
+    assert poison["refused_status"] == 403
+    assert connected.messages[f"{UID}__b"]["status"] == "ok"
+    assert connected.connections[UID]["checkpoint"]["history_id"] == "900", "the fire continued"
+    decision = [r.getMessage() for r in caplog.records if "left closed" in r.getMessage()]
+    assert len(decision) == 1 and "refused status=403" in decision[0]
+
+
+def test_a_message_refused_alone_before_is_read_that_way_again_however_late(
+    connected, mailbox, sheet, scripted
+):
+    """Long after the window, the poison email's retries still cannot open the
+    breaker: it is exhausted at its three tries, and nobody else waits."""
+    _closed_by_a_probe(connected, NOW - timedelta(days=1))
+    scripted.refuse["POISON"] = _provider_error(403)
+    mailbox.messages = {"p": _message("p", subject="POISON")}
+    sheet.rows = {"p": 3}
+    connected.messages[f"{UID}__p"] = {
+        "user_id": UID, "message_id": "p", "status": "needs_review", "attempts": 1,
+        "retry_due": True, "sheet_row": 3, "refused_status": 403,
+    }
+    for later in (0, 5, 10):
+        report = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=later))
+        assert report.ok is True and report.model_refused is False
+    poison = connected.messages[f"{UID}__p"]
+    assert (poison["attempts"], poison["retry_due"]) == (4, False)
+    assert connected.model_breaker["open"] is False
+
+
+def test_outside_the_window_an_unknown_refusal_is_the_account_again(connected, mailbox, sheet, scripted):
+    _closed_by_a_probe(connected, NOW - MODEL_COOLOFF - timedelta(seconds=1))
+    scripted.refuse["POISON"] = _provider_error(402)
+    mailbox.messages = {"p": _message("p", subject="POISON")}
+    mailbox.history_added = ["p"]
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.model_refused is True and connected.model_breaker["open"] is True
+    assert connected.messages == {} and sheet.inserted == []
+
+
+def test_a_refusal_that_re_arms_the_breaker_while_the_probe_runs_is_not_overwritten_by_the_close(
+    store, scripted, caplog
+):
+    store.open_inbox_model_breaker(now=NOW, until=NOW + MODEL_COOLOFF, reason="r", status=402)
+    due = NOW + MODEL_COOLOFF
+    real_invoke = scripted.invoke
+
+    def probe_while_a_fire_is_refused(conversation):
+        # A fire that started before the breaker opened is refused now.
+        store.open_inbox_model_breaker(
+            now=due + timedelta(seconds=5), until=due + timedelta(seconds=5) + MODEL_COOLOFF,
+            reason="refused again", status=402,
+        )
+        return real_invoke(conversation)
+    scripted.invoke = probe_while_a_fire_is_refused
+
+    with caplog.at_level(_logging.WARNING, logger="agentos.inbox.pipeline"):
+        gate = pipeline.model_gate(due)
+    assert gate.open is True and gate.probed is True
+    assert store.model_breaker["open"] is True and store.model_breaker["reason"] == "refused again"
+    assert "breaker:close refused" in store.events and "breaker:close" not in store.events
+    assert "re-armed the breaker while it ran" in caplog.text
+
+    rule = firestore_repo.inbox_model_probe_still_ours
+    claimed = {"open": True, "probe_at": due.isoformat(), "open_until": (due + MODEL_COOLOFF).isoformat()}
+    assert rule(claimed, probe_at=due.isoformat(), open_until=(due + MODEL_COOLOFF).isoformat())
+    assert not rule({**claimed, "open": False}, probe_at=due.isoformat(),
+                    open_until=(due + MODEL_COOLOFF).isoformat())
+    assert not rule(None, probe_at=due.isoformat(), open_until=due.isoformat())
+
+
+
+# --------------------------------------------------------------------------- #
+# Pinned 2026-12-01 (tester): only transient failures are free. A 4xx that is
+# neither the account's nor moderation — an upstream content-policy 400, a
+# 413, a 422 — is an answer about that request: charged, so it exhausts at
+# its three tries, and not counted toward the fire-wide trip, so a run of
+# such rows cannot abandon every fire and keep new mail off the sheet.
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("status", [400, 404, 413, 422])
+def test_any_other_4xx_is_this_messages_charged_needs_review(status, caplog):
+    llm = ScriptedLLM()
+    llm.error = _provider_error(status)
+    with caplog.at_level(_logging.WARNING, logger="agentos.inbox.summarise"):
+        verdict = summarise.summarise(_message("m1"), llm=llm)
+    assert isinstance(verdict, Rejected) and f"HTTP {status}" in verdict.reason
+    assert llm.invocations == 1, "no re-ask of a request the provider rejected"
+    assert "outcome=request_refused" in caplog.text
+
+
+@pytest.mark.parametrize("error, transient", [
+    (TimeoutError("read timed out"), True),
+    (ConnectionResetError("reset"), True),
+    (_provider_error(408), True),
+    (_provider_error(429), True),
+    (_provider_error(500), True),
+    (RuntimeError("no idea"), False),
+])
+def test_only_timeouts_connection_errors_408_429_and_5xx_are_transient(error, transient):
+    llm = ScriptedLLM()
+    llm.error = error
+    with pytest.raises(ModelCallFailed) as caught:
+        summarise.summarise(_message("m1"), llm=llm)
+    assert caught.value.transient is transient
+
+
+def test_a_repeating_400_exhausts_at_three_tries_instead_of_being_asked_forever(
+    connected, mailbox, sheet, scripted
+):
+    scripted.refuse["POISON"] = _provider_error(400)
+    mailbox.messages = {"p": _message("p", subject="POISON")}
+    mailbox.history_added = ["p"]
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    mailbox.history_added = []
+    for later in range(1, 8):
+        pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5 * later))
+    poison = connected.messages[f"{UID}__p"]
+    assert (poison["attempts"], poison["retry_due"]) == (4, False)
+    assert scripted.invocations == 4, "asked once and three later tries, then never again"
+
+
+def test_three_rows_a_policy_keeps_rejecting_never_trip_the_fire_or_block_new_mail(
+    connected, mailbox, sheet, scripted
+):
+    scripted.refuse["POISON"] = _provider_error(400)
+    sheet.rows = {"p1": 2, "p2": 3, "p3": 4}
+    for i in (1, 2, 3):
+        mailbox.messages[f"p{i}"] = _message(f"p{i}", subject="POISON")
+        connected.messages[f"{UID}__p{i}"] = {
+            "user_id": UID, "message_id": f"p{i}", "status": "needs_review", "attempts": 0,
+            "retry_due": True, "sheet_row": i + 1,
+        }
+    mailbox.messages["a1"] = _message("a1")
+    mailbox.history_added = ["a1"]
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.ok is True and report.new_rows == 1, report.error
+    assert sheet.inserted[0][ID] == "a1"
+    assert all(connected.messages[f"{UID}__p{i}"]["attempts"] == 1 for i in (1, 2, 3))

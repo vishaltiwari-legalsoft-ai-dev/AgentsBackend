@@ -3,7 +3,10 @@ message parsed into the facts the row and the model need.
 
 Every client is built with ``timed_http`` so a stalled call has a deadline of
 its own, and every ``execute`` rides through ``execute_with_retry`` so
-Google's back-pressure is a delay rather than a failed fire. The body text
+Google's back-pressure is a delay rather than a failed fire — bounded, inside
+a fire, by the fire's own deadline (``google_http.within_deadline``, entered by
+``pipeline.fire``): a retry that could not finish before it is not started, so
+a Gmail blip cannot spend the next connection's share of the cron. The body text
 is decoded here and handed on; it is never logged and never stored — the
 model sees it once and the sheet gets a summary.
 """
@@ -16,7 +19,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from app.services.google_http import execute_with_retry, timed_http
+from app.services.google_http import current_deadline, execute_with_retry, timed_http
 
 from . import refuse_if_offline
 from .triage import TEAM_TIMEZONE, html_to_text
@@ -83,7 +86,10 @@ def _run(request, *, what: str, on_404: type[Exception] | None = None):
     from googleapiclient.errors import HttpError
 
     try:
-        return execute_with_retry(request, what=f"Gmail {what}", unavailable=GmailUnavailable)
+        return execute_with_retry(
+            request, what=f"Gmail {what}", unavailable=GmailUnavailable,
+            deadline=current_deadline(), attempt_seconds=GMAIL_TIMEOUT_SECONDS,
+        )
     except HttpError as exc:
         status = _status_of(exc)
         if status == 404 and on_404 is not None:

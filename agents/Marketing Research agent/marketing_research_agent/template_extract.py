@@ -892,7 +892,7 @@ def _post(body: dict, timeout: float) -> dict:
     """The one network seam (tests replace it)."""
     from app.services.openrouter import chat_completion
 
-    return chat_completion(body, timeout=timeout)
+    return chat_completion(body, timeout=timeout, agent="a6")
 
 
 def _body(messages: list[dict], *, model: str, max_tokens: int) -> dict:

@@ -1,6 +1,6 @@
-"""Cron Manager — the scheduled jobs, read-only.
+"""Cron Manager — the scheduled jobs, read-only — and the provider spend guard.
 
-One route: the curated registry (``app/services/cron_registry.py``) merged
+``GET /cron/jobs``: the curated registry (``app/services/cron_registry.py``) merged
 with live Cloud Scheduler state, so a Creator can see in one table what fires,
 when, why, and whether the last attempt worked — and, more importantly, see a
 registered job that no longer exists in the scheduler (``origin:
@@ -23,13 +23,16 @@ a design for doing it safely from here.
 
 from __future__ import annotations
 
+import hmac
 import logging
+import os
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from app.security import require_creator
-from app.services import cron_registry
+from app.services import cron_registry, provider_balance
+from app.services.run_tracking import silent
 
 logger = logging.getLogger("agentos.cron")
 
@@ -77,3 +80,32 @@ def list_cron_jobs(_creator: dict = Depends(require_creator)) -> dict:
         "scheduler_error": None,
         "jobs": jobs,
     }
+
+#: The env var holding this cron's own shared secret. Its own key, like every
+#: other cron here, so a leaked GEO or inbox key cannot drive it and rotating
+#: one never breaks the other.
+PROVIDER_BALANCE_CRON_KEY_ENV = "PROVIDER_BALANCE_CRON_KEY"
+
+
+@router.post("/cron/provider-balance")
+@silent(
+    "a platform health probe, not agent work: its record is the structured "
+    "provider_balance log line the alert policy reads, and a trail row per "
+    "probe would count as a usage session on the Home dashboard"
+)
+def provider_balance_check(request: Request) -> dict:
+    """Daily spend guard: OpenRouter usage, Gemini and Serper reachability.
+
+    Writes ONE ``provider_balance provider=… level=…`` log line per provider
+    (see ``app.services.provider_balance``) — alerts are log-based metrics on
+    those lines and on the callers' ``provider_error`` lines, never on this
+    status code. Always 200 once authenticated: the OpenRouter balance is not
+    visible with the one uncapped key (``level=unknown balance_visible=false``),
+    and that configured state must not page.
+    """
+    expected = os.environ.get(PROVIDER_BALANCE_CRON_KEY_ENV, "")
+    if not expected:
+        raise HTTPException(status_code=503, detail=f"{PROVIDER_BALANCE_CRON_KEY_ENV} not configured")
+    if not hmac.compare_digest(request.headers.get("x-cron-key", ""), expected):
+        raise HTTPException(status_code=403, detail="Bad cron key")
+    return provider_balance.check()

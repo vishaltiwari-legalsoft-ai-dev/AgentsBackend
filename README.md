@@ -14,8 +14,7 @@ app/
     openrouter.py      LLM (via OpenRouter) + image generation
     firestore_repo.py  Firestore data access
     storage.py         Cloud Storage upload + signed URLs
-    canva.py           Canva Connect OAuth + asset import
-  routers/             health, auth, brands, library, admin, canva,
+  routers/             health, auth, brands, library, admin,
                        graphics_designer, creative_agent, marketing_research,
                        seo_geo, blog_writer, reference_library
   ingest.py            Brand Kits ingestion (python -m app.ingest)
@@ -26,9 +25,12 @@ Dockerfile             Cloud Run image (Python 3.12)
 ## Run locally
 
 ```bash
-python -m venv .venv
+# CPython 3.12 — the Cloud Run image's interpreter. constraints.txt pins the
+# image's exact package set; a venv built without it is not the test gate.
+python3.12 -m venv .venv
 .venv\Scripts\activate
-pip install -r requirements.txt
+pip install --upgrade pip==26.2.2
+pip install -r requirements.txt -c constraints.txt
 copy .env.example .env        # fill values (see ../credentials.md)
 uvicorn app.main:app --reload --port 8080
 ```

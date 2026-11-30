@@ -1974,3 +1974,190 @@ def test_representative_order_handles_missing_and_unknown_intents():
     ]
     ordered = geo_poll.representative_order(prompts)
     assert sorted(p["id"] for p in ordered) == ["a", "b", "c"]
+
+
+# --------------------------------------------------------- sweep health ----
+# A sweep that ran is not a sweep that measured. From 2026-11-03 every native
+# Gemini call failed (402) behind a silent OpenRouter fallback, and from 11-24
+# both routes failed — while every run read as fine and the cron answered 200.
+
+
+def _answer(engine, *, error=None, fallback_error=None):
+    return {"engine": engine, "error": error, "fallback_error": fallback_error,
+            "prompt_id": "p", "run": 1}
+
+
+def test_engine_health_is_ok_when_every_engine_answers():
+    health = geo_poll.engine_health([_answer("perplexity"), _answer("gemini")])
+    assert health["status"] == geo_poll.RUN_OK and health["degraded"] == {}
+
+
+def test_an_engine_failing_most_of_its_calls_degrades_the_run_and_says_why():
+    answers = ([_answer("gemini", error="HTTP 402: Payment Required")] * 2
+               + [_answer("gemini")] + [_answer("perplexity")] * 3)
+    health = geo_poll.engine_health(answers)
+    assert health["status"] == geo_poll.RUN_DEGRADED
+    assert set(health["degraded"]) == {"gemini"}
+    assert health["degraded"]["gemini"].startswith("2 of 3 calls failed")
+    assert "HTTP 402: Payment Required" in health["degraded"]["gemini"]
+    assert health["engines"]["gemini"] == {"calls": 3, "errors": 2, "fallbacks": 0}
+
+
+def test_an_occasional_failure_is_not_degradation():
+    answers = [_answer("gemini", error="HTTP 503")] + [_answer("gemini")] * 3
+    assert geo_poll.engine_health(answers)["status"] == geo_poll.RUN_OK
+
+
+def test_answering_mostly_through_the_fallback_route_degrades_the_run():
+    """The 11-03 shape: every answer stored, every primary call dead."""
+    answers = [_answer("gemini", fallback_error="native: HTTP 402: Payment Required")] * 4
+    health = geo_poll.engine_health(answers)
+    assert health["status"] == geo_poll.RUN_DEGRADED
+    assert "fallback route" in health["degraded"]["gemini"]
+    assert health["engines"]["gemini"]["fallbacks"] == 4
+
+
+def test_a_sweep_that_measured_nothing_has_failed():
+    answers = [_answer("gemini", error="HTTP 402"), _answer("chatgpt", error="HTTP 402")]
+    assert geo_poll.engine_health(answers)["status"] == geo_poll.RUN_FAILED
+
+
+def test_a_sweep_stopped_on_a_dead_engine_is_degraded_even_with_few_records():
+    health = geo_poll.engine_health([_answer("aio")] * 6, engine_stopped=True)
+    assert health["status"] == geo_poll.RUN_DEGRADED
+
+
+def test_the_run_log_and_the_cron_result_carry_the_degradation(monkeypatch):
+    """Gemini fails every call, perplexity answers: the sweep completes nothing
+    for Gemini, stops on it, and both the run log and the result say so."""
+    seed_prompts(2)
+    _engines(monkeypatch, perplexity=True, gemini=True)
+
+    def scripted(engine, prompt):
+        if engine == "gemini":
+            return EngineAnswer(engine="gemini", error="openrouter: HTTP 402; native: HTTP 402")
+        return EngineAnswer(engine=engine, model="fake", text="Legal Soft answers.")
+
+    monkeypatch.setattr(geo_engines, "poll_engine", scripted)
+
+    result = geo_poll.poll_until_done(BRAND, runs=1, batch_size=2)
+
+    assert result["status"] == geo_poll.RUN_DEGRADED
+    assert "gemini" in result["degraded_engines"]
+    assert "HTTP 402" in result["degraded_engines"]["gemini"]
+    run = geo_runlog.recent_runs(BRAND["id"])[0]
+    assert run["status"] == geo_poll.RUN_DEGRADED
+    assert set(run["degraded_engines"]) == {"gemini"}
+
+
+def test_a_healthy_sweep_reports_ok_on_the_run_log_and_the_result(fake_engine):
+    seed_prompts(2)
+    result = geo_poll.poll_until_done(BRAND, runs=1, batch_size=10)
+    assert (result["status"], result["degraded_engines"]) == (geo_poll.RUN_OK, {})
+    run = geo_runlog.recent_runs(BRAND["id"])[0]
+    assert (run["status"], run["degraded_engines"], run["fallbacks"]) == (geo_poll.RUN_OK, {}, {})
+
+
+# ------------------------------------------- every sweep exit is logged ----
+# Found on staging 2026-11-30: a cron sweep that stopped on the daily cap or
+# the wall clock wrote no run-log entry, so its status / degraded_engines /
+# fallbacks never reached geo-runlog-<brand>. Every exit records exactly one.
+
+
+def test_a_cron_sweep_stopped_by_the_daily_cap_is_on_the_run_log(fake_engine):
+    seed_prompts(3)
+    geo_poll.ensure_config(BRAND)
+    geo_poll.save_config(BRAND["id"], {"daily_cap": 2})
+
+    result = geo_poll.poll_until_done(BRAND, runs=1, batch_size=10)
+
+    assert result["stop_code"] == geo_poll.STOP_DAILY_CAP and result["done"] == 2
+    runs = geo_runlog.recent_runs(BRAND["id"])
+    assert len(runs) == 1, f"cap-stopped cron sweep wrote {len(runs)} run-log entries"
+    assert runs[0]["status"] == geo_poll.RUN_OK and runs[0]["calls"] == 2
+    assert "daily engine-call cap" in runs[0]["stopped_because"]
+
+
+def test_a_degraded_cron_sweep_out_of_wall_clock_is_on_the_run_log(monkeypatch):
+    seed_prompts(3)
+
+    def half_dead(engine, prompt):
+        if engine == "gemini":
+            return EngineAnswer(engine=engine, model="g", error="HTTP 402: payment required")
+        return EngineAnswer(engine=engine, model="p", text="Legal Soft is fine")
+
+    monkeypatch.setattr(geo_engines, "available_engines",
+                        lambda: {"perplexity": True, "gemini": True, "chatgpt": False})
+    monkeypatch.setattr(geo_engines, "poll_engine", half_dead)
+    ticks = iter([0.0, 0.0] + [5.0] * 20)          # one step, then out of time
+
+    result = geo_poll.poll_until_done(
+        BRAND, runs=1, batch_size=2, budget_seconds=1.0, clock=lambda: next(ticks)
+    )
+
+    assert "budget exhausted" in result["stopped_because"]
+    assert result["status"] == geo_poll.RUN_DEGRADED
+    runs = geo_runlog.recent_runs(BRAND["id"])
+    assert len(runs) == 1, f"clock-stopped degraded sweep wrote {len(runs)} run-log entries"
+    assert runs[0]["status"] == geo_poll.RUN_DEGRADED and "gemini" in runs[0]["degraded_engines"]
+    assert runs[0]["trigger"] == "cron" and runs[0]["completed"] is False
+
+
+def test_a_sweep_that_finishes_or_dies_on_an_engine_still_logs_exactly_once(monkeypatch):
+    seed_prompts(2)
+    _engines(monkeypatch, perplexity=True, gemini=True)
+    monkeypatch.setattr(geo_engines, "poll_engine", lambda e, p: (
+        EngineAnswer(engine=e, error="HTTP 402") if e == "gemini"
+        else EngineAnswer(engine=e, model="p", text="Legal Soft answers.")))
+
+    geo_poll.poll_until_done(BRAND, runs=1, batch_size=2)       # stops on the dead engine
+
+    assert len(geo_runlog.recent_runs(BRAND["id"])) == 1
+
+
+def test_a_brand_with_no_prompts_is_not_configured_and_says_so_on_the_run_log(monkeypatch):
+    _engines(monkeypatch, perplexity=True)
+    with pytest.raises(geo_poll.NoPromptsConfigured):
+        geo_poll.poll_until_done(BRAND, runs=1, batch_size=2)
+    (run,) = geo_runlog.recent_runs(BRAND["id"])
+    assert run["status"] == geo_poll.RUN_NOT_CONFIGURED
+    assert "No enabled prompts" in run["stopped_because"] and run["calls"] == 0
+
+
+def test_no_prompts_is_still_a_value_error_for_the_console():
+    """The console route answers ValueError as 409; the subclass keeps that."""
+    assert issubclass(geo_poll.NoPromptsConfigured, ValueError)
+
+
+def test_a_sweep_the_cap_stops_before_any_work_writes_no_run_entry(fake_engine):
+    """No work, no entry: the day's budget was already spent before this fire."""
+    seed_prompts(3)
+    state.save(geo_poll.config_doc_id(BRAND["id"]), geo_poll.ensure_config(BRAND) | {
+        "daily_cap": 1, "counters": {geo_poll._today(): 1}})
+
+    result = geo_poll.poll_until_done(BRAND, runs=1, batch_size=10)
+
+    assert result["stop_code"] == geo_poll.STOP_DAILY_CAP and fake_engine == []
+    assert geo_runlog.recent_runs(BRAND["id"]) == []
+
+
+def test_a_sweep_refused_by_a_live_lease_writes_no_run_entry(monkeypatch):
+    seed_prompts(3)
+    _engines(monkeypatch, perplexity=True)
+    monkeypatch.setattr(geo_engines, "poll_engine", lambda e, p: EngineAnswer(engine=e, text="x"))
+    _plant_lease("vishal@legalsoft.com", "theirs")
+
+    geo_poll.poll_until_done(BRAND, runs=1, batch_size=5)
+
+    assert geo_runlog.recent_runs(BRAND["id"]) == []
+
+
+def test_a_spent_serp_budget_is_its_own_refusal(monkeypatch):
+    seed_prompts(2)
+    monkeypatch.setattr(geo_engines, "available_engines",
+                        lambda: {"perplexity": False, "aio": True, "ai_mode": False})
+    state.save(geo_poll.config_doc_id(BRAND["id"]), geo_poll.ensure_config(BRAND) | {
+        "aio_monthly_cap": 1, "counters_aio": {geo_poll._month(): 1}})
+    with pytest.raises(geo_poll.SerpBudgetSpent):
+        geo_poll.poll_step(BRAND, runs=1, batch_size=5)
+    assert issubclass(geo_poll.SerpBudgetSpent, ValueError)      # console still answers 409

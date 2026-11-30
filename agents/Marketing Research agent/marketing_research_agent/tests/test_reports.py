@@ -1469,16 +1469,23 @@ def test_a_comparison_needs_two_different_periods(monkeypatch, tmp_path):
 
 # --- the kill switch ----------------------------------------------------------
 
-def test_the_board_report_is_off_unless_a_deployment_turns_it_on(monkeypatch):
-    """Default OFF. The inverse of MR_MULTI_SHEET, which defaults on."""
-    monkeypatch.delenv("MR_BOARD_REPORT", raising=False)
-    assert reports.board_report_enabled() is False
-    for off in ("0", "false", "off", "", "no", "maybe"):
-        monkeypatch.setenv("MR_BOARD_REPORT", off)
-        assert reports.board_report_enabled() is False, off
-    for on in ("1", "true", "TRUE", "on"):
-        monkeypatch.setenv("MR_BOARD_REPORT", on)
-        assert reports.board_report_enabled() is True, on
+@pytest.mark.parametrize("var, enabled", [
+    ("MR_BOARD_REPORT", reports.board_report_enabled),
+    ("MR_VENDOR_REPORT", reports.vendor_report_enabled),
+])
+def test_the_report_switches_are_on_unless_a_deployment_turns_them_off(
+        monkeypatch, var, enabled):
+    """Default ON, like MR_MULTI_SHEET. Both reports are live and used to be on
+    only through the prod env, so an env reset (the 2026-08-31 kind) would have
+    switched them off silently; the env var is now only the kill switch."""
+    monkeypatch.delenv(var, raising=False)
+    assert enabled() is True
+    for off in ("0", "false", "off", "OFF", " 0 "):
+        monkeypatch.setenv(var, off)
+        assert enabled() is False, off
+    for on in ("1", "true", "TRUE", "on", ""):
+        monkeypatch.setenv(var, on)
+        assert enabled() is True, on
 
 
 # =============================================================================
