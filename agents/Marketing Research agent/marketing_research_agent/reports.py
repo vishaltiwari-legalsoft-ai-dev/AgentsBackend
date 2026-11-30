@@ -822,10 +822,10 @@ NARRATED_KINDS = tuple(k for k in KINDS if k not in WORKSPACE_KINDS)
 
 
 def vendor_report_enabled() -> bool:
-    """Kill switch for the vendor report, **default off** — the same contract
-    as :func:`board_report_enabled` (env read per call; off → the routes answer
-    404 after auth)."""
-    return os.environ.get("MR_VENDOR_REPORT", "0").strip().lower() in ("1", "true", "on")
+    """Kill switch for the vendor report, **default on** — the same contract
+    as :func:`board_report_enabled` (env read per call; ``0``/``false``/``off``
+    → the routes answer 404 after auth)."""
+    return os.environ.get("MR_VENDOR_REPORT", "1").strip().lower() not in ("0", "false", "off")
 
 #: Stated on every board report, because a reader who knows the template will
 #: look for its channel table and needs to know why it is not there.
@@ -865,17 +865,19 @@ _YEAR_RE = re.compile(r"^(\d{4})$")
 
 
 def board_report_enabled() -> bool:
-    """Kill switch, **default off** - the board report ships dark.
+    """Kill switch, **default on**.
 
     Mirrors ``sources_registry.multi_sheet_enabled()`` (env read on every call,
-    so a deployment flips it without a code change and a test can set it),
-    inverted: this one is opt-IN. Off, the route answers 404 with the same
-    detail an unknown path gives, so a deployment that has not enabled the
-    feature builds nothing and stores nothing. It is a kill switch rather than
-    concealment - the route stays registered and a malformed body still answers
-    422 where an unrouted path answers 404. See the handler's docstring.
+    so a deployment flips it without a code change and a test can set it):
+    ``MR_BOARD_REPORT=0`` (or ``false``/``off``) turns it off. It shipped dark
+    and was live only through the prod env, where an env reset would have
+    switched it off silently, so the code default now matches production. Off,
+    the route answers 404 with the same detail an unknown path gives and builds
+    and stores nothing. It is a kill switch rather than concealment - the route
+    stays registered and a malformed body still answers 422 where an unrouted
+    path answers 404. See the handler's docstring.
     """
-    return os.environ.get("MR_BOARD_REPORT", "0").strip().lower() in ("1", "true", "on")
+    return os.environ.get("MR_BOARD_REPORT", "1").strip().lower() not in ("0", "false", "off")
 
 
 #: Longest run of caller text ``_echo_period`` will put in a 422 body.

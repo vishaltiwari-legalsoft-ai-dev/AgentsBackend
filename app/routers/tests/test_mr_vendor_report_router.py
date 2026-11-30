@@ -89,11 +89,19 @@ def _build(body: dict | None = None) -> dict:
 
 # --- the switch, and who may call ----------------------------------------------------
 
-def test_the_vendor_routes_are_dark_by_default_but_the_periods_route_says_so(monkeypatch):
+def test_the_vendor_routes_are_on_by_default(monkeypatch):
+    """The switch defaults ON (the report is live); only ``=0`` turns it off."""
+    monkeypatch.delenv("MR_VENDOR_REPORT", raising=False)
+    assert _build()["id"]
+    assert client.get("/api/mr/vendor-report/periods").json()["enabled"] is True
+
+
+def test_the_vendor_routes_are_dark_when_switched_off_but_the_periods_route_says_so(
+        monkeypatch):
     run_id = None
     monkeypatch.setenv("MR_VENDOR_REPORT", "1")
     run_id = _build()["id"]
-    monkeypatch.delenv("MR_VENDOR_REPORT")
+    monkeypatch.setenv("MR_VENDOR_REPORT", "0")
 
     assert client.post("/api/mr/vendor-report", json={}).status_code == 404
     for suffix in ("html", "pdf"):
@@ -109,8 +117,7 @@ def test_an_anonymous_caller_gets_401_whether_the_feature_is_on_or_off(
         monkeypatch, unauthenticated):
     unauthenticated()
     for on in (False, True):
-        if on:
-            monkeypatch.setenv("MR_VENDOR_REPORT", "1")
+        monkeypatch.setenv("MR_VENDOR_REPORT", "1" if on else "0")
         assert client.post("/api/mr/vendor-report", json={}).status_code == 401
         assert client.get("/api/mr/vendor-report/periods").status_code == 401
         assert client.get("/api/mr/vendor-report/abc/html").status_code == 401
@@ -998,6 +1005,7 @@ def test_a_versions_layout_is_one_read_and_scoped_to_the_workspace(templates_on,
 
 def test_the_layout_route_is_dark_with_the_feature(monkeypatch):
     monkeypatch.setenv("MR_VENDOR_REPORT", "1")
+    monkeypatch.setenv("MR_REPORT_TEMPLATES", "0")
     assert client.get("/api/mr/report-templates/builtin/layout").status_code == 404
 
 

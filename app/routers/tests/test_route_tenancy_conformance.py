@@ -552,7 +552,7 @@ ROUTE_LEDGER: dict[tuple[str, str], tuple[str, str]] = {
     # gate. Versions live in ``mr_runs`` under the workspace key; a version id
     # from another workspace is a 404. Previews and the placeholder examples
     # read the same vendor sweep the report does. Kill switch
-    # ``MR_REPORT_TEMPLATES`` (and ``MR_VENDOR_REPORT``), default off.
+    # ``MR_REPORT_TEMPLATES`` (and ``MR_VENDOR_REPORT``), default on.
     ("GET", "/api/mr/report-templates"): (WORKSPACE_SHARED, INTERNAL_ONLY),
     ("POST", "/api/mr/report-templates"): (WORKSPACE_SHARED, INTERNAL_ONLY),
     ("POST", "/api/mr/report-templates/extract"): (WORKSPACE_SHARED, INTERNAL_ONLY),

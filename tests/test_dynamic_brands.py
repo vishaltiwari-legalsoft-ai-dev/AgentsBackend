@@ -30,10 +30,27 @@ def clean_registry():
 # --------------------------------------------------------------------------- #
 
 def test_golden_flag_off_registry_unchanged(monkeypatch):
-    monkeypatch.delenv("GD_DYNAMIC_BRANDS", raising=False)
+    monkeypatch.setenv("GD_DYNAMIC_BRANDS", "0")
     registry.register_dynamic_source(lambda: [{"id": "ghost"}])
     ids = {p["id"] for p in registry.list_packs()}
     assert ids == {"legalsoft", "medvirtual", "remote_attorneys"}  # exact current ids
+
+
+def test_dynamic_brands_are_on_unless_switched_off(monkeypatch):
+    """Default ON: self-serve brands are live and used to be on only through the
+    prod env, so an env reset would have dropped every member brand silently.
+    ``GD_DYNAMIC_BRANDS=0`` is the kill switch back to the static packs."""
+    from app.services.gd_spec_builder import build_self_serve_spec
+
+    spec = build_self_serve_spec("Acme Co", "acme-co", primary_colors=["#1746a2"])
+    registry.register_dynamic_source(lambda: [spec])
+    monkeypatch.delenv("GD_DYNAMIC_BRANDS", raising=False)
+    assert "acme-co" in {p["id"] for p in registry.list_packs()}
+    for off in ("0", "false", "off"):
+        monkeypatch.setenv("GD_DYNAMIC_BRANDS", off)
+        registry.refresh()
+        assert {p["id"] for p in registry.list_packs()} == {
+            "legalsoft", "medvirtual", "remote_attorneys"}, off
 
 
 def test_flag_on_adds_dynamic_brand(monkeypatch, valid_dyn_spec):
@@ -352,7 +369,7 @@ def test_firestore_repo_builtin_pack_ids_match_the_static_registry(monkeypatch):
     (self-serve create refuses these slugs)."""
     from app.services import firestore_repo
 
-    monkeypatch.delenv("GD_DYNAMIC_BRANDS", raising=False)
+    monkeypatch.setenv("GD_DYNAMIC_BRANDS", "0")
     assert set(firestore_repo.BUILTIN_GD_PACK_IDS) == {p["id"] for p in registry.list_packs()}
 
 
@@ -372,7 +389,7 @@ def version_source():
 
 
 def test_unknown_brand_raises_instead_of_falling_back_to_legalsoft(monkeypatch):
-    monkeypatch.delenv("GD_DYNAMIC_BRANDS", raising=False)
+    monkeypatch.setenv("GD_DYNAMIC_BRANDS", "0")
     with pytest.raises(registry.UnknownBrand):
         registry.get_pack("ghost")
     assert registry.get_pack(None).id == "legalsoft"  # legacy runs still resolve
@@ -423,7 +440,7 @@ def test_a_failing_version_source_keeps_the_loaded_packs(monkeypatch, version_so
 
 
 def test_version_source_is_never_consulted_while_dynamic_brands_are_off(monkeypatch, version_source):
-    monkeypatch.delenv("GD_DYNAMIC_BRANDS", raising=False)
+    monkeypatch.setenv("GD_DYNAMIC_BRANDS", "0")
     calls = []
     registry.register_version_source(lambda: calls.append(1) or 1)
     registry.list_packs()
