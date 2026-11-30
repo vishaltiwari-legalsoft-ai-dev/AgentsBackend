@@ -413,6 +413,12 @@ def list_snapshots(slug: str | None = None, month: str | None = None,
     return out
 
 
+#: Tab slugs that are tracker-shaped but never a vendor. ``template`` is the
+#: workbook's blank vendor layout (gid 504821989), captured daily until
+#: 2026-12-01 and riding along in every sweep.
+_TEMPLATE_SLUGS = frozenset({"template"})
+
+
 def capture_workbook(grids, *, year: int, today: date) -> list[dict]:
     """Capture every tracker-format tab; skip the rest; never abort the run.
 
@@ -424,6 +430,9 @@ def capture_workbook(grids, *, year: int, today: date) -> list[dict]:
     (``sheets_source.fetch_all_trackers``): a hidden tab is an archive or a
     Looker dump, never a live vendor, and the two paths must agree on what a
     vendor is or the snapshot totals drift from the dataset's.
+
+    The TEMPLATE tab is skipped too: it is the blank layout new vendor tabs
+    are copied from, tracker-shaped but never a vendor.
 
     Every doc this run writes is stamped with one ``sweep_id`` (and ``hidden``,
     always ``False`` given the skip — present so a reader can tell a stamped doc
@@ -437,6 +446,8 @@ def capture_workbook(grids, *, year: int, today: date) -> list[dict]:
         try:
             if getattr(g, "hidden", False):
                 results.append({"tab": g.title, "skipped": True, "reason": "hidden"})
+            elif slugify(g.title) in _TEMPLATE_SLUGS:
+                results.append({"tab": g.title, "skipped": True, "reason": "template"})
             else:
                 snap = capture_tab(g.rows, title=g.title, gid=g.gid, year=year, today=today)
                 if snap is None:

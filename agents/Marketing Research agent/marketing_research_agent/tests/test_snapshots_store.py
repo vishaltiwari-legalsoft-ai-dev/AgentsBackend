@@ -126,6 +126,25 @@ def test_capture_skips_hidden_tabs_like_the_dataset_path(monkeypatch, tmp_path):
     assert snap["hidden"] is False and snap["gid"] == 1
 
 
+def test_capture_skips_the_template_tab(monkeypatch, tmp_path):
+    """The workbook's TEMPLATE tab (gid 504821989) is the blank layout new vendor
+    tabs are copied from. It is tracker-shaped, so it was captured every day as
+    if it were a vendor and rode along in every sweep."""
+    monkeypatch.setenv("MR_OFFLINE", "1")
+    monkeypatch.setenv("MR_SNAPSHOTS_DIR", str(tmp_path))
+    grids = [
+        TabGrid(title="TEMPLATE", gid=504821989, hidden=False,
+                rows=_tracker("TEMPLATE"), n_rows=3, n_cols=3),
+        TabGrid(title="Meta 360 RA", gid=1, hidden=False,
+                rows=_tracker("Meta 360 RA"), n_rows=3, n_cols=3),
+    ]
+    results = snapshots.capture_workbook(grids, year=2026, today=date(2026, 2, 7))
+    assert results[0] == {"tab": "TEMPLATE", "skipped": True, "reason": "template"}
+    assert snapshots.get_snapshot("template", "2026-02-07") is None
+    assert snapshots.get_snapshot("meta-360-ra", "2026-02-07") is not None
+    assert [s["vendor_slug"] for s in snapshots.vendor_sweep("2026-02")["docs"]] == ["meta-360-ra"]
+
+
 def test_one_capture_run_stamps_one_sweep_id(monkeypatch, tmp_path):
     monkeypatch.setenv("MR_OFFLINE", "1")
     monkeypatch.setenv("MR_SNAPSHOTS_DIR", str(tmp_path))
