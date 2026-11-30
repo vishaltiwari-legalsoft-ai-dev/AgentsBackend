@@ -220,7 +220,6 @@ ROUTE_LEDGER: dict[tuple[str, str], tuple[str, str]] = {
     # --- public by design -------------------------------------------------- #
     ("GET", "/"): (PUBLIC_BY_DESIGN, EXTERNAL_OK),
     ("POST", "/api/auth/google"): (PUBLIC_BY_DESIGN, EXTERNAL_OK),
-    ("GET", "/api/canva/callback"): (PUBLIC_BY_DESIGN, INTERNAL_ONLY),
     ("GET", "/api/health"): (PUBLIC_BY_DESIGN, EXTERNAL_OK),
     # ``GET /api/seo-geo/oauth/callback`` was here until 2026-10-14. Google now
     # returns to the console's ``/oauth/google`` page, which posts the code to
@@ -429,11 +428,6 @@ ROUTE_LEDGER: dict[tuple[str, str], tuple[str, str]] = {
     # sat undetected because route discovery had gone vacuous under a newer
     # FastAPI (see ``app/route_inventory.py``); removed when the sweep saw the
     # service again. If the rollup ships, classify it here in the same commit.
-    # Canva: one module-level ``_active_token`` in ``routers/canva.py`` holds
-    # the most recent OAuth grant, so every caller imports into whichever
-    # account authorised last. The file says so itself.
-    ("GET", "/api/canva/authorize"): (WORKSPACE_SHARED, INTERNAL_ONLY),
-    ("POST", "/api/canva/import"): (WORKSPACE_SHARED, INTERNAL_ONLY),
     # Graphics Designer brands: ONE company-wide set by owner decision
     # (2026-09-25) — any signed-in member creates, edits and uploads; the doc
     # id is the brand slug and carries no user or workspace key on purpose.
@@ -762,7 +756,11 @@ ROUTE_LEDGER: dict[tuple[str, str], tuple[str, str]] = {
 #: gated in the handler by the card PUT's rule (comms lead or admin), but it is
 #: billed brand-level work reachable by every internal member who meets that
 #: rule, so it is counted rather than hidden under SHARED_CATALOG.
-WORKSPACE_SHARED_BASELINE = 93
+#: 93 → 91 on 2026-12-01: the dead Canva surface deleted — ``GET
+#: /api/canva/authorize`` and ``POST /api/canva/import`` (one module-global
+#: ``_active_token`` shared by every caller), with its public callback. No
+#: frontend called any of the three.
+WORKSPACE_SHARED_BASELINE = 91
 
 #: The GEO editor surface, BY NAME. Not a count — a count would let a future
 #: route join the role while another left it and say nothing, and the thing

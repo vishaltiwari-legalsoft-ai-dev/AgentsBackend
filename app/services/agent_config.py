@@ -287,12 +287,6 @@ TOOLS: list[dict[str, str | bool]] = [
         "description": "Overlay the exact brand logo onto generated creatives.",
         "default": True,
     },
-    {
-        "id": "canva_export",
-        "name": "Canva export",
-        "description": "Send finished creatives to Canva for editing.",
-        "default": True,
-    },
 ]
 
 IMAGE_MODEL_IDS = {str(m["id"]) for m in IMAGE_MODELS}

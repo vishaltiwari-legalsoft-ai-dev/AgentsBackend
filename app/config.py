@@ -269,11 +269,6 @@ class Settings(BaseSettings):
     # the name of a custom database (e.g. "lsbrandkit").
     firestore_database: str = "(default)"
 
-    # Canva Connect
-    canva_client_id: str = ""
-    canva_client_secret: str = ""
-    canva_redirect_uri: str = "http://localhost:8080/api/canva/callback"
-
     # Ingestion source (the ONLY brand-asset directory the app reads).
     brand_kits_dir: str = ""
 
