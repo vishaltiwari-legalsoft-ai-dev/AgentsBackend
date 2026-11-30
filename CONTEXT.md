@@ -10,14 +10,14 @@
 **AgentOS Backend** is a Python **FastAPI** API that powers an AI creative agent for
 **LS Design Productions** house of brands. It:
 
-- Runs a **LangGraph** workflow that analyzes brand kits or generates on-brand
-  marketing creatives (banners, flyers, brochures, social posts, ads, posters).
+- Hosts the AgentOS agents (`agents/<agent>/`: Graphics Designer, Marketing
+  Research, SEO/GEO, Blog Writer, Inbox Triage, PR Writer) behind one app.
 - Serves a **Next.js frontend** (hosted on Vercel) over CORS.
-- Deploys to **Google Cloud Run** via GitHub Actions CI/CD.
+- Deploys to **Google Cloud Run** from GCP Cloud Build triggers (see §9.2).
 
 The backend is the "brain" for brand-aware creative generation: it retrieves brand
 context from Firestore/GCS, synthesizes a master prompt from brand rules + user
-brief, generates dual image assets via OpenRouter, and optionally exports to Canva.
+brief, and generates image assets via OpenRouter.
 
 ---
 
@@ -26,16 +26,14 @@ brief, generates dual image assets via OpenRouter, and optionally exports to Can
 | Layer | Technology |
 |-------|------------|
 | Framework | FastAPI + Uvicorn |
-| Agent orchestration | LangGraph + LangChain |
 | LLM / image generation | OpenRouter (OpenAI-compatible API) |
 | Database | Google Cloud Firestore |
 | File storage | Google Cloud Storage (GCS) |
 | Auth | Google Identity Services (ID tokens) + app JWT (PyJWT, HS256) |
-| Design export | Canva Connect (OAuth 2.0 + PKCE) |
 | Config | pydantic-settings (`.env`) |
 | Container | Docker (Python 3.12-slim) → Cloud Run |
 
-**Key dependencies:** `langchain`, `langgraph`, `google-cloud-firestore`,
+**Key dependencies:** `langchain`, `google-cloud-firestore`,
 `google-cloud-storage`, `httpx`, `PyJWT`, `google-auth`, `pypdf`, `python-docx`,
 `svglib`, `pillow`.
 
@@ -48,21 +46,17 @@ Backend/
 ├── app/
 │   ├── main.py              # FastAPI entry, CORS, router mounting, error handler
 │   ├── config.py            # Typed settings from environment
-│   ├── models.py            # Pydantic request/response schemas
 │   ├── security.py          # Google ID-token verify + JWT issue/verify
 │   ├── ingest.py            # Brand Kits → GCS + Firestore ingestion CLI
 │   ├── services/
 │   │   ├── firestore_repo.py  # Firestore CRUD (brands, creatives, users, conversations)
 │   │   ├── storage.py         # GCS upload, signed URLs, gallery helpers
 │   │   ├── openrouter.py      # LLM + image generation + vision OCR
-│   │   ├── canva.py           # Canva OAuth + asset import
-│   │   ├── imaging.py         # Logo rasterization + compositing
-│   │   └── extract.py         # PDF/DOCX/image text extraction
+│   │   └── imaging.py         # Logo rasterization + compositing
 │   └── routers/             # HTTP route modules (see §5)
 ├── Dockerfile
 ├── requirements.txt
-├── .env.example
-└── .github/workflows/deploy-cloudrun.yml
+└── .env.example
 ```
 
 ---
@@ -102,42 +96,6 @@ Run: `python -m app.ingest`
 - Re-runs are idempotent (deletes prior ingested creatives, preserves AI-generated).
 - Never reads `LS DESIGN PRODUCTIONS/` folder.
 
-### 4.4 LangGraph Agent Workflow
-
-```
-fetch_assets → analyze_website → gather_requirements ─(missing)→ intake → END
-                                                      └(ready)──→ build_prompt
-                                                                   → generate
-                                                                   → persist → END
-```
-
-**Nodes:**
-
-1. **fetch_assets** — Resolve brand (by ID or name), load up to 200 creatives,
-   select/sign **all** brand logos + style references (Step 1).
-2. **analyze_website** — Resolve and crawl the brand's website, then compile a
-   structured **Brand Style Profile** (color palette, typography, visual style,
-   tone, target audience, personality). Cached per brand (Step 2).
-3. **gather_requirements** — Extract the user's **creative type** and **purpose**
-   from the conversation (Step 3).
-4. **intake** — If creative type / purpose is missing, ask the user and return
-   an `intake` result (the profile is already prepared).
-5. **build_prompt** — LLM synthesizes the image prompt from the Brand Style
-   Profile + requirements + kit context. Deterministic fallback if LLM fails (Step 4).
-6. **generate** — Dual-asset strategy (Step 5):
-   - **Variation A (with_logo):** Generate scene with reserved logo zone, then
-     **composite the real brand logo** (pixel-perfect, not AI-drawn).
-   - **Variation B (with_placeholder):** Same scene with blank placeholder for Canva.
-7. **persist** — Upload to GCS (or inline data URLs if unconfigured), assemble API result.
-
-### 4.5 Agent Response Types
-
-| `type` | Meaning |
-|--------|---------|
-| `assets` | Generated creatives + master prompt + brand profile + Canva info |
-| `intake` | Asks for creative type / purpose (brand profile already built) |
-| `message` | Plain text (e.g. no brand selected) |
-
 ---
 
 ## 5. API Endpoints
@@ -149,25 +107,18 @@ All routes are mounted under `/api` unless noted.
 | GET | `/` | – | Service info + docs link |
 | GET | `/api/health` | – | Liveness (`status`, `env`) |
 | POST | `/api/auth/google` | – | Google ID token → app JWT |
-| POST | `/api/agent` | Bearer | Run LangGraph agent (multipart: message, brand_id, files, logo) |
 | GET | `/api/brands` | Bearer | List all brands |
 | GET | `/api/brands/{id}` | Bearer | Brand detail + creatives |
 | GET | `/api/brands/{id}/kit` | Bearer | Compact kit (colors, fonts, tone, logo URL) |
 | GET | `/api/library` | Bearer | All brands + curated brand-kit gallery |
-| POST | `/api/upload-reference` | Bearer | Upload reference file (25 MB max) |
-| GET | `/api/references` | Bearer | User's reference uploads |
-| GET | `/api/conversations` | Bearer | User's conversation list |
-| GET | `/api/conversations/{id}` | Bearer | Full conversation (re-signs expired URLs) |
-| DELETE | `/api/conversations/{id}` | Bearer | Delete conversation |
 | GET | `/api/admin/users` | Admin | User directory |
 | GET | `/api/admin/analytics` | Admin | Creative-request analytics (monthly, by brand/category) |
-| GET | `/api/canva/authorize` | – | Redirect to Canva OAuth |
-| GET | `/api/canva/callback` | – | OAuth callback → redirect to frontend |
-| POST | `/api/canva/import` | – | Import image into connected Canva workspace |
 
-**Note:** README lists some endpoints as unauthenticated; current code requires
-`get_current_user` (Bearer JWT) for agent, brands, library, references, and
-conversations. Canva authorize/callback/import and health/auth remain open.
+**Note:** this table is a sample. Only `/`, `/api/health` and `/api/auth/google`
+are public, and the four `/api/*/cron/*` endpoints take the cron key header;
+every other route needs the Bearer JWT. The complete route list, with each
+route's tenancy class, is `ROUTE_LEDGER` in
+`app/routers/tests/test_route_tenancy_conformance.py`.
 
 ---
 
@@ -177,7 +128,7 @@ conversations. Canva authorize/callback/import and health/auth remain open.
 
 | Role | How assigned | Capabilities |
 |------|--------------|--------------|
-| **Authenticated user** | Google sign-in → JWT | Agent, brands, library, references, conversations |
+| **Authenticated user** | Google sign-in → JWT | Every route that is not admin-only |
 | **Super Admin** | Email in `ADMIN_EMAILS` env var | Above + `/api/admin/users`, `/api/admin/analytics` |
 
 Admin status is embedded in the JWT payload (`admin: true/false`) and enforced via
@@ -193,8 +144,6 @@ Admin status is embedded in the JWT payload (`admin: true/false`) and enforced v
 
 ### 6.3 Resource Ownership
 
-- **Conversations:** `user_id` must match on read/delete.
-- **References:** Scoped to `user_id` on upload and list.
 - **Brand kits / library:** Shared across all authenticated users (read-only).
 
 ---
@@ -213,44 +162,23 @@ Admin status is embedded in the JWT payload (`admin: true/false`) and enforced v
 
 - `HTTPBearer` scheme; missing/invalid token → 401.
 - Admin routes → 403 if `is_admin` is false.
-- Conversation access → 404 if not owner (no information leak).
 
-### 7.3 Input Limits & Validation
+### 7.3 Data Handling
 
-| Resource | Limit |
-|----------|-------|
-| Agent attachments | 15 MB per file; PDF, DOCX, images only |
-| Agent logo upload | 15 MB; PNG/JPG/SVG |
-| Reference uploads | 25 MB; PNG/JPEG/WebP/SVG/PDF/DOCX |
-| Extracted attachment text | 8,000 chars max |
-
-### 7.4 Data Handling
-
-- **Agent attachments** — Processed in memory only; never stored in Firestore/GCS.
-- **Uploaded logos** — Stored under `generated/` prefix only.
-- **Signed URLs** — 1-hour expiry; `rehydrate_result()` re-signs on conversation load.
+- **Signed URLs** — 1-hour expiry.
 - **CORS** — Configurable via `CORS_ORIGINS`; credentials allowed.
 - **Error handler** — Global 500 handler echoes CORS headers so frontend sees real errors.
 
-### 7.5 Secrets & Config
+### 7.4 Secrets & Config
 
 Required for full operation (each service raises on first use if missing):
 
 - `JWT_SECRET`, `GOOGLE_CLIENT_ID`
 - `OPENROUTER_API_KEY`
 - `GCP_PROJECT_ID`, `GCS_BUCKET_NAME` (optional for demo — falls back to data URLs)
-- `CANVA_CLIENT_ID`, `CANVA_CLIENT_SECRET` (optional — Canva features disabled)
 
 Local dev: `GOOGLE_APPLICATION_CREDENTIALS` points to service account JSON.
 Cloud Run: attached service account (no JSON file).
-
-### 7.6 Known Limitations (Single-Instance)
-
-- **Canva OAuth token** — Stored in module-level `_active_token` (one token per
-  server instance; not per-user or persisted).
-- **Canva PKCE state** — In-memory `_pkce_store` with 10-minute TTL.
-
-For multi-tenant production, these should move to a persisted per-user token store.
 
 ---
 
@@ -284,20 +212,12 @@ For multi-tenant production, these should move to a persisted per-user token sto
 - V4 signed URLs; Cloud Run uses IAM `signBlob` (needs `serviceAccountTokenCreator`).
 - `to_gallery()` filters browser-renderable images for UI thumbnails.
 
-### 8.4 Canva Connect
-
-- OAuth 2.0 with PKCE (S256).
-- Scopes: `asset:read asset:write design:content:read design:content:write`.
-- Flow: `/canva/authorize` → Canva → `/canva/callback` → redirect to
-  `APP_PUBLIC_URL?canva=connected`.
-- `/canva/import` uploads image bytes to user's Canva workspace.
-
-### 8.5 Google Identity (OAuth)
+### 8.4 Google Identity (OAuth)
 
 - Web Client ID shared with frontend (`NEXT_PUBLIC_GOOGLE_CLIENT_ID`).
 - Backend verifies ID tokens; no direct Google OAuth redirect on backend.
 
-### 8.6 Brand Website Analysis
+### 8.5 Brand Website Analysis
 
 - The agent resolves the brand's official website (from `brand_metadata` or web
   search) and crawls the homepage.
@@ -314,7 +234,7 @@ For multi-tenant production, these should move to a persisted per-user token sto
 ```bash
 python -m venv .venv
 .venv\Scripts\activate
-pip install -r requirements.txt
+pip install -r requirements.txt -c constraints.txt
 copy .env.example .env
 uvicorn app.main:app --reload --port 8080
 ```
@@ -325,10 +245,13 @@ API docs: `http://localhost:8080/docs`
 
 - **Image:** Python 3.12-slim + cairo dev libs (for SVG rasterization).
 - **Port:** `8080` (Cloud Run injects `$PORT`).
-- **Resources:** 2 GiB RAM, 2 CPU, 600s timeout (CI/CD config).
-- **Deploy:** `gcloud run deploy agentsbackend --source . --region us-central1 --allow-unauthenticated`
-  (the live service is `agentsbackend` — deploys are manual; there is no CI/CD.
-  Env vars are set once on the service and preserved across deploys.)
+- **Resources:** 2 GiB RAM, 2 CPU, 900 s request timeout (set on the service).
+- **Deploy:** a push to `main` builds and deploys production (`agentsbackend`)
+  via the Cloud Build trigger `rmgpgab-agentsbackend-…`; a push to `develop`
+  builds staging (`agentsbackend-staging`) via `agentsbackend-staging-develop`.
+  Neither trigger runs tests. Production traffic is pinned to a named
+  revision, so a new prod build serves nothing until traffic is moved to it;
+  staging follows its latest revision. Env vars live on each service.
 
 ### 9.3 Graceful Degradation
 
@@ -337,7 +260,6 @@ API docs: `http://localhost:8080/docs`
 | GCS | Generated images returned as inline `data:` URLs |
 | Firestore | Brand lookup skipped; agent may return "brand not found" |
 | OpenRouter | Agent nodes fall back to keyword/deterministic logic where possible |
-| Canva | `canva.configured: false` in agent response; import endpoints return 503/401 |
 
 ---
 
@@ -345,11 +267,6 @@ API docs: `http://localhost:8080/docs`
 
 - **CORS origins:** `CORS_ORIGINS` (comma-separated, e.g. Vercel URL + localhost:3000).
 - **Auth header:** `Authorization: Bearer <jwt>` on protected routes.
-- **Agent request:** `multipart/form-data` with `message`, optional `brand_id`,
-  `conversation_id`, `files[]`, `logo`.
-- **Agent response:** `{ conversation_id, type, ... }` where `type` is
-  `assets` | `intake` | `message`.
-- **Canva:** Frontend polls `?canva=connected` or `?canva=error` after OAuth redirect.
 
 ---
 
@@ -360,13 +277,10 @@ API docs: `http://localhost:8080/docs`
 | `app/main.py` | App factory, CORS, routers, global error handler |
 | `app/config.py` | All env-based settings |
 | `app/security.py` | Google verify, JWT, `get_current_user`, `require_admin` |
-| `app/models.py` | Pydantic API schemas |
 | `app/services/firestore_repo.py` | All Firestore operations |
 | `app/services/storage.py` | GCS upload/download/sign/gallery |
 | `app/services/openrouter.py` | LLM, image gen, vision OCR |
-| `app/services/canva.py` | Canva OAuth + import |
 | `app/services/imaging.py` | Logo PNG conversion + compositing |
-| `app/services/extract.py` | PDF/DOCX/image text extraction |
 | `app/ingest.py` | Brand Kits ingestion CLI |
 | `app/routers/*.py` | HTTP endpoints per domain |
 
