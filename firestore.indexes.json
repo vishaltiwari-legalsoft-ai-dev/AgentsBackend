@@ -8,10 +8,11 @@
     "restored database) came up subtly broken and nobody could tell which query",
     "needed what. This file is that record.",
     "",
-    "STATUS: the three 'required today' composites below (creative_events,",
-    "creatives, runs) WERE applied to the production database lsbrandkit on",
-    "2026-09-01 via the Firestore REST API and reached READY the same day. The",
-    "two mr_runs entries remain unapplied on purpose (not required yet).",
+    "STATUS (checked 2026-12-01): creative_events, creatives, runs,",
+    "brand_references and pr_runs are READY in BOTH databases - lsbrandkit",
+    "(production) and agentos-staging. The two mr_runs entries remain unapplied",
+    "on purpose (not required yet). The four fieldOverrides at the end (single-",
+    "field index exemptions) are live in lsbrandkit; staging has none yet.",
     "Applying a new index stays a deliberate, separate step:",
     "    firebase deploy --only firestore:indexes --project <project>",
     "or, per index, `gcloud firestore indexes composite create ...` against the",
@@ -47,7 +48,7 @@
       ]
     },
     {
-      "_why": "firestore_repo.list_runs_for_user - the console's Runs panel and every figure Home derives from it: where(user_id ==) + order_by(created_at DESC) + limit. REQUIRED TODAY. Without it Firestore refuses the query and the code falls back to an unordered read sorted in process, which is correct but caps at 3000 rows per caller and costs a wasted round-trip on the first read of each 10-minute window.",
+      "_why": "firestore_repo.list_runs_for_user - the console's Runs panel and every figure Home derives from it: where(user_id ==) + order_by(created_at DESC) + limit. REQUIRED; READY in both databases.",
       "collectionGroup": "runs",
       "queryScope": "COLLECTION",
       "fields": [
@@ -75,7 +76,7 @@
       ]
     },
     {
-      "_why": "firestore_repo.list_references (self-serve GD brand references, 2026-09-25) - where(brand_id ==) + where(deleted_at == null) + order_by(created_at DESC) + limit(200). REQUIRED before the upload UI ships; NOT yet built in any database. Until it is, the code falls back to where(brand_id ==) alone, filtered and sorted in process (correct, but it also reads soft-deleted docs).",
+      "_why": "firestore_repo.list_references (self-serve GD brand references, 2026-09-25) - where(brand_id ==) + where(deleted_at == null) + order_by(created_at DESC) + limit(200). REQUIRED; READY in both databases. Without it the code falls back to where(brand_id ==) alone, filtered and sorted in process (correct, but it also reads soft-deleted docs).",
       "collectionGroup": "brand_references",
       "queryScope": "COLLECTION",
       "fields": [
@@ -85,7 +86,7 @@
       ]
     },
     {
-      "_why": "firestore_repo.list_pr_runs (PR Writer a13, 2026-10-27) - where(participants array-contains <uid>) + order_by(updated_at DESC, __name__ DESC) + start_after + limit: the run list, participants-only. REQUIRED before the a13 router ships; NOT yet built in any database. Until it is, the code falls back to the array-contains filter alone (automatic index), sorted in process and capped at 1000 runs per caller. __name__ is implicit in the index (same direction as the last field).",
+      "_why": "firestore_repo.list_pr_runs (PR Writer a13, 2026-10-27) - where(participants array-contains <uid>) + order_by(updated_at DESC, __name__ DESC) + start_after + limit: the run list, participants-only. REQUIRED; READY in both databases. Without it the code falls back to the array-contains filter alone (automatic index), sorted in process and capped at 1000 runs per caller. __name__ is implicit in the index (same direction as the last field).",
       "collectionGroup": "pr_runs",
       "queryScope": "COLLECTION",
       "fields": [
@@ -94,5 +95,30 @@
       ]
     }
   ],
-  "fieldOverrides": []
+  "fieldOverrides": [
+    {
+      "_why": "Single-field indexes DISABLED (indexes: []), as applied to lsbrandkit. A whole tracker-tab block that is read with the snapshot and never filtered or ordered on; auto-indexing every nested leaf only cost write time and index storage on each capture.",
+      "collectionGroup": "mr_snapshots",
+      "fieldPath": "raw",
+      "indexes": []
+    },
+    {
+      "_why": "Single-field indexes DISABLED (indexes: []), as applied to lsbrandkit. A whole tracker-tab block that is read with the snapshot and never filtered or ordered on; auto-indexing every nested leaf only cost write time and index storage on each capture.",
+      "collectionGroup": "mr_snapshots",
+      "fieldPath": "prev_month_raw",
+      "indexes": []
+    },
+    {
+      "_why": "Single-field indexes DISABLED (indexes: []), as applied to lsbrandkit. A whole tracker-tab block that is read with the snapshot and never filtered or ordered on; auto-indexing every nested leaf only cost write time and index storage on each capture.",
+      "collectionGroup": "mr_snapshots",
+      "fieldPath": "canonical",
+      "indexes": []
+    },
+    {
+      "_why": "Single-field indexes DISABLED (indexes: []), as applied to lsbrandkit. The stored engine answers are read whole and never queried; auto-indexing their text only cost write time and index storage.",
+      "collectionGroup": "seo_geo",
+      "fieldPath": "answers",
+      "indexes": []
+    }
+  ]
 }
