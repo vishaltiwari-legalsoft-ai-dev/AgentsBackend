@@ -1,14 +1,17 @@
 """The download-report PDFs must read like the console panels they mirror —
 same sections, same figures (2026-07-27)."""
 
-import fitz
-
 from marketing_research_agent import pdf_export
 
 
 def _text(data: bytes) -> str:
+    # Imported here, not at module top: where PyMuPDF's native extension
+    # cannot load, a top-level import is a collection error that aborts the
+    # whole suite; here it fails only these tests, with the real cause.
+    import pymupdf
+
     assert data[:5] == b"%PDF-"
-    with fitz.open(stream=data, filetype="pdf") as doc:
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
         return "\n".join(page.get_text() for page in doc)
 
 
