@@ -87,7 +87,6 @@ def new_run(brand: dict, topic: str, notes: str = "", user_id: str = "") -> dict
 
 def save_run(run: dict) -> None:
     state.save(f"run-{run['id']}", run)
-    index = state.load("runs-index") or {"runs": []}
     entry = {
         "id": run["id"],
         "brand_id": run["brand_id"],
@@ -102,9 +101,15 @@ def save_run(run: dict) -> None:
         "created": run["created"],
         "status": run["status"],
     }
-    runs = [r for r in index["runs"] if r["id"] != run["id"]]
-    index["runs"] = _capped([entry] + runs)
-    state.save("runs-index", index)
+
+    # One transaction, not load-then-save: two runs saving at once used to both
+    # read the same index and the later write dropped the earlier one's entry.
+    def _with_entry(index: dict | None) -> dict:
+        index = index or {"runs": []}
+        runs = [r for r in index.get("runs", []) if r["id"] != run["id"]]
+        return {**index, "runs": _capped([entry] + runs)}
+
+    state.update("runs-index", _with_entry)
 
 
 def _capped(rows: list[dict]) -> list[dict]:

@@ -1,6 +1,8 @@
 """Deep-research loop: angle fan-out, evidence ledger, gap-driven rounds."""
 from __future__ import annotations
 
+import json
+
 import pytest
 from seo_geo_agent.sources import CredentialMissing
 
@@ -159,3 +161,87 @@ def test_the_run_index_trims_to_the_newest_per_owner(monkeypatch):
     assert sum(1 for r in rows if r["user_id"] == "u1") == 3  # oldest two dropped
     assert colleague["id"] in {r["id"] for r in rows}, "a busy user evicted another owner's run"
 
+
+
+class _OptimisticStore:
+    """Stand-in for Firestore's optimistic transactions, at the two seams
+    ``state`` uses: ``state._firestore_doc`` and ``firestore_repo._transact``.
+
+    Every commit bumps the store version; a transaction whose read is older
+    than the version at commit time is retried from the top, as Firestore
+    does. ``on_first_index_read`` fires once, right after the first read of
+    ``runs-index`` - the window where a second writer's save lands."""
+
+    def __init__(self):
+        self.docs: dict[str, dict] = {}
+        self.version = 0
+        self.on_first_index_read = None
+
+    def ref(self, doc_id):
+        store = self
+
+        class _Snap:
+            def __init__(self, data):
+                self.exists = data is not None
+                self._data = data
+
+            def to_dict(self):
+                return None if self._data is None else json.loads(json.dumps(self._data))
+
+        class _Ref:
+            def get(self, transaction=None):
+                if transaction is not None:
+                    transaction.read_at = store.version
+                snap = _Snap(store.docs.get(doc_id))
+                hook, store.on_first_index_read = (
+                    (store.on_first_index_read, None) if doc_id == "runs-index"
+                    else (None, store.on_first_index_read))
+                if hook:
+                    hook()
+                return snap
+
+            def set(self, payload):
+                store.docs[doc_id] = payload
+                store.version += 1
+
+        _Ref.doc_id = doc_id
+        return _Ref()
+
+    def transact(self, fn):
+        class _Txn:
+            read_at = None
+            writes: list
+
+        for _ in range(5):
+            txn = _Txn()
+            txn.writes = []
+            txn.set = lambda ref, payload, _t=txn: _t.writes.append((ref.doc_id, payload))
+            result = fn(txn)
+            if txn.read_at is None or txn.read_at == self.version:
+                for doc_id, payload in txn.writes:
+                    self.docs[doc_id] = payload
+                self.version += 1
+                return result
+        raise RuntimeError("transaction contention: gave up")
+
+
+def test_two_runs_saved_at_once_both_land_in_the_index(monkeypatch):
+    """The run index is ONE document every save rewrites. As a plain load then
+    save, a second save landing between the two was overwritten by the first:
+    its run vanished from the only list ``list_runs`` reads. The update now
+    commits as one transaction, so the late writer retries on the new index."""
+    from app.services import firestore_repo
+
+    store = _OptimisticStore()
+    monkeypatch.setattr(state, "use_cloud", lambda: True)
+    monkeypatch.setattr(state, "_firestore_doc", store.ref)
+    monkeypatch.setattr(firestore_repo, "_transact", store.transact)
+
+    first = research.new_run(BRAND, "first topic", user_id="u1")
+    racer = {**first, "id": "bw-racer-000001", "topic": "racer topic", "user_id": "u2"}
+    store.on_first_index_read = lambda: research.save_run(racer)
+    second = {**first, "id": "bw-second-000002", "topic": "second topic"}
+    research.save_run(second)
+
+    ids = {r["id"] for r in research.list_runs()}
+    assert ids == {first["id"], racer["id"], second["id"]}, "a concurrent save was lost"
