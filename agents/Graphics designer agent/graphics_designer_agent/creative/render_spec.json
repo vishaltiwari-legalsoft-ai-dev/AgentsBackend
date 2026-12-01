@@ -24,18 +24,23 @@
   },
 
   "image_sources": {
-    "_about": "What a photo slot can be for, and which pipeline stages produce it. Stage 1 is the brand foundation; stage 2 is a scene on that foundation. One base is established per document, so its image calls are the distinct stages its slots need.",
+    "_about": "What a photo slot can be for, and which pipeline stages produce it. Stage 1 is the brand foundation; stage 2 is a subject composited ON that foundation (the pipeline's contract: the result always contains the foundation). One base is established per document, so its image calls are the distinct stages its slots need. A source with no stages ('brand_ramp') is not an image at all: the renderer paints a vertical ramp of the kit's own colours in the slot.",
     "photo": {"stages": [1, 2]},
-    "brand_background": {"stages": [1]}
+    "brand_background": {"stages": [1]},
+    "brand_ramp": {"stages": []}
   },
 
   "photo_slots": {
-    "_about": "Per template: null means the template has NO image slot and no image is ever requested for such a page. 'id' is the key an image is stored and passed back under; 'source' is a key of image_sources; 'placement' is one of the pipeline's nine subject cells (or null); 'focus' is the point of the image kept in view when it is cropped to the slot, as [x, y] in 0..1.",
-    "cover": {"id": "cover", "kind": "hero", "source": "photo", "placement": "bottom-center",
+    "_about": "Per template: null means the template has NO image slot and no image is ever requested for such a page. 'id' is the key an image is stored and passed back under; 'source' is a key of image_sources; 'placement' is one of the pipeline's nine subject cells, null for its automatic placement, or 'none' for no placement sentence at all (the slot's 'framing' text then says how the subject should sit; it is appended to the plan's scene — a prompt, owned with the prompts); 'focus' is the point of the image kept in view when it is cropped to the slot, as [x, y] in 0..1; 'max_zoom' is how far the image may be enlarged beyond filling the slot so that its subject, rather than the foundation around it, fills the slot.",
+    "cover": {"id": "cover", "kind": "hero", "source": "photo", "placement": "none",
+              "framing": "Framing: the subject is large and fills the frame. It spans the full width and reaches from the bottom edge up into the top third. Leave no large empty area of background; only a narrow strip along the top edge stays open.",
+              "max_zoom": 1.5,
               "focus": [0.5, 1.0], "top_share": 0.46, "fade_edge": "top", "fade_share": 0.2},
-    "cta_contact": {"id": "closing", "kind": "band", "source": "brand_background", "placement": null,
+    "cta_contact": {"id": "closing", "kind": "band", "source": "brand_ramp", "placement": null,
                     "focus": [0.5, 0.35], "height_share": 0.36, "fade_edge": "bottom", "fade_share": 0.32},
-    "flyer": {"id": "flyer", "kind": "card", "source": "photo", "placement": "middle-center",
+    "flyer": {"id": "flyer", "kind": "card", "source": "photo", "placement": "none",
+              "framing": "Framing: the subject is large and fills the frame from edge to edge. Leave no large empty area of background.",
+              "max_zoom": 1.3,
               "focus": [0.5, 0.36], "focus_beside": [0.5, 0.4],
               "min_share": 0.17, "preferred_share": 0.26, "max_share": 0.34, "max_share_alone": 0.42,
               "beside_min_aspect": 1.5, "beside_card_width_share": 0.54},
@@ -74,12 +79,25 @@
   },
 
   "thresholds": {
-    "_about": "Cut-offs. 'min_contrast' is WCAG AA for body text and holds for every text/background pair. A logo or a button whose contrast against what is under it falls below its 'visible' value is given a plate / inverted. A page tint is eased toward white until its luminance is at least 'page_tint_luminance'; a kit 'light' colour darker than 'light_stop_luminance' is lightened first.",
+    "_about": "Cut-offs. 'min_contrast' is WCAG AA for body text and holds for every text/background pair. A logo or a button whose contrast against what is under it falls below its 'visible' value is given a plate / inverted. A page tint is eased toward white until its luminance is at least 'page_tint_luminance'; a kit 'light' colour darker than 'light_stop_luminance' is lightened first. Where a stage-2 image differs from its stage-1 foundation by more than 'subject_difference' levels is its subject; a subject smaller than 'subject_min_share' of the frame is noise and one larger than 'subject_full_share' means the image is all picture (nothing to crop to). A subject at least 'subject_full_width_share' of its slot's width is a scene from edge to edge: the slot's fade then starts at the scene, with no foundation before it; a narrower subject stands in front of the foundation, which is its backdrop, and the fade is laid over that backdrop just before the subject.",
     "min_contrast": 4.5,
     "logo_visible_contrast": 1.6,
     "button_visible_contrast": 1.6,
     "page_tint_luminance": 0.83,
-    "light_stop_luminance": 0.4
+    "light_stop_luminance": 0.4,
+    "subject_difference": 28,
+    "subject_min_share": 0.02,
+    "subject_full_share": 0.92,
+    "subject_full_width_share": 0.9
+  },
+
+  "logo": {
+    "_about": "Choosing and cleaning the brand mark. A variant at least 'wordmark_min_aspect' times as wide as it is tall is taken to carry the brand's name (a wordmark or full logo) and is preferred wherever the space for the logo is itself that wide; an icon-only variant is used only in a space that is not. At most 'max_variants' of a kit's variants are considered. A logo bitmap with no transparency whose border is one flat colour (at least 'flat_background_border_share' of the border within 'flat_background_tolerance' levels of it) of luminance 'flat_background_luminance' or more is a mark saved on a white box: that background is made transparent.",
+    "wordmark_min_aspect": 1.8,
+    "max_variants": 40,
+    "flat_background_luminance": 0.85,
+    "flat_background_tolerance": 14,
+    "flat_background_border_share": 0.97
   },
 
   "style": {

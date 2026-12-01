@@ -942,7 +942,8 @@ _PROMPT_KEYS = ("extract", "extract_variant_line", "brochure", "brochure_templat
                 "rules", "token_example", "copy_assist", "copy_exact", "facts_token_line",
                 "facts_testimonial_line", "none", "repair")
 _REPAIR_KEYS = ("not_json", "invented", "unsupported", "unsupported_heading",
-                "missing_verbatim", "exact_only", "unknown_token")
+                "missing_verbatim", "exact_only", "unknown_token", "duplicate",
+                "duplicate_heading", "step_not_user", "step_order", "unused_material")
 _MESSAGE_KEYS = ("rationale_exact", "rationale_manual", "rationale_template", "rationale_llm",
                  "rationale_grounded", "rationale_ungrounded", "decision_strategy",
                  "not_enough_material", "manual_need")
@@ -1024,6 +1025,10 @@ def validate_spec(spec: Any) -> list[str]:
             errs.append(f"grounding.{k} must be a whole number of at least {lo}")
     if not _str_list_ok(g.get("ignore_words")):
         errs.append("grounding.ignore_words must be a list of words")
+    dup = g.get("duplicate_similarity")
+    if not (_is_num(dup) and GROUNDING_THRESHOLD_FLOOR <= dup <= 1):
+        errs.append(f"grounding.duplicate_similarity must be a number from "
+                    f"{GROUNDING_THRESHOLD_FLOOR} to 1")
 
     st = section("structural")
     for k in ("headings", "cta_labels"):
@@ -1037,6 +1042,18 @@ def validate_spec(spec: Any) -> list[str]:
     kinds = section("material_kinds")
     if not kinds or not all(isinstance(v, str) for v in kinds.values()):
         errs.append("material_kinds must map each kind to a description")
+    bm = section("brand_material")
+    for k, fields in bm.items():
+        if k.startswith("_"):
+            continue
+        if k not in kinds or not (isinstance(fields, list) and all(isinstance(x, str) for x in fields)):
+            errs.append(f"brand_material.{k} must map a material kind to a list of field names")
+    cov = spec.get("coverage_kinds")
+    if not (isinstance(cov, list) and all(k in kinds for k in cov)):
+        errs.append("coverage_kinds must list material kinds")
+    rc = section("required_copy")
+    if not (isinstance(rc.get("description"), str) and rc["description"].strip()):
+        errs.append("required_copy.description must be text")
     for p in section("promotable_facts", list):
         if p not in _FACT_PATHS:
             errs.append(f"promotable_facts: '{p}' is not a facts path")
@@ -1355,7 +1372,10 @@ class _Grounding:
                  brand_name: str, exact: bool, spec: dict) -> None:
         self.inputs = _norm(inputs).lower()
         self.by_id = {m["id"]: m["text"] for m in material}
+        self.kind = {m["id"]: m["kind"] for m in material}
+        self.order = {m["id"]: i for i, m in enumerate(material)}
         self.material = material
+        self.used: set[str] = set()
         self.brand = brand_name or ""
         self.exact = exact
         self.g = spec["grounding"]
@@ -1365,6 +1385,21 @@ class _Grounding:
 
     def first(self, kinds: tuple[str, ...]) -> str:
         return next((m["text"] for m in self.material if m["kind"] in kinds), "")
+
+    def note(self, sources: Any) -> None:
+        """Record the material ids a KEPT line cites (for the coverage check)."""
+        for s in sources if isinstance(sources, list) else []:
+            if isinstance(s, str) and s in self.by_id:
+                self.used.add(s)
+
+    def unused(self, body: dict, kinds: set[str]) -> list[dict]:
+        """The user's own material of ``kinds`` that no kept line restates —
+        neither cited by id nor present word for word."""
+        strings = [_norm(x).lower() for x in _copy_strings(body)]
+        return [m for m in self.material
+                if m.get("origin", "user") == "user" and m["kind"] in kinds
+                and m["id"] not in self.used
+                and not any(_norm(m["text"]).lower() in x for x in strings)]
 
     def supported(self, text: str, sources: Any) -> bool:
         if self.exact or not (text or "").strip():
@@ -1391,6 +1426,38 @@ class _Grounding:
         headings, or it is grounded like any content line."""
         plain = _norm(_TOKEN.sub(" ", text or "")).lower().strip(" .,:;!-?")
         return plain in self.neutral or self.supported(text, sources)
+
+    def step_position(self, sources: Any) -> Optional[int]:
+        """Earliest position of a cited STEP material item (the user's own
+        process), or ``None`` when the step cites none."""
+        ids = [s for s in sources if isinstance(s, str)] if isinstance(sources, list) else []
+        pos = [self.order[s] for s in ids if self.kind.get(s) == "steps"]
+        return min(pos) if pos else None
+
+
+class _Seen:
+    """Detects a line (or heading) that repeats one already in the document:
+    the same text, or — for lines with two or more content words — content
+    words overlapping at least the spec's ``duplicate_similarity`` (Jaccard)."""
+
+    def __init__(self, gspec: dict) -> None:
+        self.g = gspec
+        self.texts: set[str] = set()
+        self.word_sets: list[set[str]] = []
+
+    def repeat(self, text: Any, *, heading: bool = False) -> bool:
+        if not isinstance(text, str) or not text.strip():
+            return False
+        words = set(_content_words(text, self.g))
+        key = " ".join(sorted(words)) if heading else _norm(text).lower()
+        hit = key in self.texts
+        if not hit and not heading and len(words) >= 2:
+            limit = self.g["duplicate_similarity"]
+            hit = any(len(words & w) / len(words | w) >= limit for w in self.word_sets)
+        self.texts.add(key)
+        if words and not heading:
+            self.word_sets.append(words)
+        return hit
 
 
 def _inputs_text(brief: str, facts: dict, answers: Optional[dict], brand_name: str,
@@ -1433,9 +1500,11 @@ def _extract_prompt(creative_type: str, inputs: str, brand_name: str, spec: dict
                              for k in spec["material_kinds"]},
         "facts": {f: {"text": "...", "source": "..."} for f in spec["promotable_facts"]},
         "requirements": [{"key": "...", "met": True, "sources": ["<exact words>"]}],
+        "must_include": [{"text": "<exact words from the inputs>", "source": "<same>"}],
     }
     return _render(
         p["extract"], creative_type=creative_type, brand_name=brand_name, inputs=inputs,
+        required=spec["required_copy"]["description"],
         kinds="\n".join(f"- {k}: {d}" for k, d in spec["material_kinds"].items()),
         facts=", ".join(spec["promotable_facts"]),
         variant_line=(_render(p["extract_variant_line"],
@@ -1461,15 +1530,21 @@ def _verbatim(text: str, inputs_norm: str) -> bool:
 
 
 def extract_material(creative_type: str, *, inputs: str, brand_name: str, facts: dict,
-                     texts: dict, spec: dict, variant: Optional[str]) -> dict:
-    """``{"material", "facts_patch", "variant", "judged"}`` — see the section note."""
+                     texts: dict, spec: dict, variant: Optional[str],
+                     brand_facts: Optional[dict] = None) -> dict:
+    """``{"material", "facts_patch", "variant", "judged", "required"}`` — see the
+    section note. Material items carry ``origin``: ``"user"`` (the brief, answers)
+    or ``"brand"`` (the brand's own stored facts — known, not invented).
+    ``required``: text the user said must appear (and compliance lines, the
+    stated core message), each verbatim from the inputs."""
     g = spec["grounding"]
     inputs_norm = _norm(inputs).lower()
     material: list[dict] = []
 
-    def add(kind: str, text: str) -> None:
+    def add(kind: str, text: str, origin: str = "user") -> None:
         if _norm(text).lower() not in {_norm(m["text"]).lower() for m in material}:
-            material.append({"id": f"M{len(material) + 1}", "kind": kind, "text": text})
+            material.append({"id": f"M{len(material) + 1}", "kind": kind, "text": text,
+                             "origin": origin})
 
     for key, rule in spec["answer_keys"].items():        # answers are the user's words
         if rule.get("material") and texts.get(key):
@@ -1496,6 +1571,16 @@ def extract_material(creative_type: str, *, inputs: str, brand_name: str, facts:
             it = _item(obj)
             if it and _snippet_ok(it[1], inputs_norm, g) and overlap(it[0], it[1], g) >= g["threshold"]:
                 add(kind, it[0])
+    for kind, values in (brand_facts or {}).items():     # the brand's own facts, marked
+        if kind in spec["material_kinds"]:
+            for text in values:
+                add(kind, text, origin="brand")
+
+    required = []
+    for obj in data.get("must_include") or []:
+        it = _item(obj)
+        if it and len(_norm(it[0])) >= g["min_snippet_length"] and _verbatim(it[0], inputs_norm):
+            required.append(it[0])
 
     patch: dict[str, Any] = {}
     stated = data.get("facts") if isinstance(data.get("facts"), dict) else {}
@@ -1517,7 +1602,8 @@ def extract_material(creative_type: str, *, inputs: str, brand_name: str, facts:
             if srcs:
                 judged[r["key"]] = srcs
     guessed = data.get("variant") if data.get("variant") in FLYER_VARIANTS else None
-    return {"material": material, "facts_patch": patch, "variant": guessed, "judged": judged}
+    return {"material": material, "facts_patch": patch, "variant": guessed, "judged": judged,
+            "required": _dedup(required)}
 
 
 # --------------------------------------------------------------------------- #
@@ -1629,43 +1715,58 @@ def _slot(value: Any) -> tuple[Any, list]:
     return value, []
 
 
-def _ground_brochure(data: dict, g: _Grounding, *, drop: bool
-                     ) -> tuple[dict, list[str], list[str]]:
+def _ground_brochure(data: dict, g: _Grounding, *, drop: bool) -> tuple[dict, dict]:
     """Flatten ``{"text","sources"}`` slots to strings and check every slot.
-    Returns ``(data, unsupported content lines, unsupported headings)``. With
-    ``drop``: an unsupported line is removed (a card or step whose title is
-    unsupported goes entirely; an emptied content page goes too), the cover
-    title falls back to the user's message, and an unsupported heading is
-    replaced by the spec's neutral fallback for its template."""
+    Returns ``(data, issues)`` — ``issues`` lists, by kind: ``unsupported``
+    content lines, unsupported ``headings``, ``duplicates`` (a line that repeats
+    one earlier in the document), ``duplicate_headings``, ``steps`` that are not
+    the user's own process, and ``step_order`` (pages whose steps are not in the
+    user's order). With ``drop``: unsupported / repeated / invented-step lines
+    are removed (a card or step whose title goes takes its bullets; an emptied
+    page goes too), the cover title falls back to the user's message, an
+    unsupported heading becomes the spec's neutral fallback, and steps are put
+    back in the user's order."""
     d = json.loads(json.dumps(data))
-    bad: list[str] = []
-    bad_heads: list[str] = []
+    issues: dict[str, list[str]] = {k: [] for k in (
+        "unsupported", "headings", "duplicates", "duplicate_headings", "steps", "step_order")}
+    seen, seen_heads = _Seen(g.g), _Seen(g.g)
+    g.used = set()
 
-    def check(text: Any, sources: list) -> bool:
-        if not isinstance(text, str) or g.supported(text, sources):
+    def keep(text: Any, sources: list) -> bool:
+        """True when the line may stay (records why not)."""
+        if not isinstance(text, str):
             return True
-        bad.append(text)
-        return False
+        if not g.supported(text, sources):
+            issues["unsupported"].append(text)
+            return False
+        if seen.repeat(text):
+            issues["duplicates"].append(text)
+            return False
+        g.note(sources)
+        return True
 
     cover = d.get("cover")
     if isinstance(cover, dict):
         for key in ("title", "subtitle"):
             text, src = _slot(cover.get(key))
             cover[key] = text
-            if not check(text, src) and drop:
+            if not keep(text, src) and drop:
                 cover[key] = g.first(("message",)) if key == "title" else ""
     pages = d.get("pages")
     if not isinstance(pages, list):
-        return d, bad, bad_heads
+        return d, issues
     for pg in pages:
         if not isinstance(pg, dict):
             continue
         head, hsrc = _slot(pg.get("heading"))
         pg["heading"] = head
-        if isinstance(head, str) and head.strip() and not g.heading_ok(head, hsrc):
-            bad_heads.append(head)
-            if drop:
-                pg["heading"] = g.fallbacks.get(pg.get("template"), g.fallbacks["card_grid"])
+        if isinstance(head, str) and head.strip():
+            if not g.heading_ok(head, hsrc):
+                issues["headings"].append(head)
+                if drop:
+                    pg["heading"] = g.fallbacks.get(pg.get("template"), g.fallbacks["card_grid"])
+            elif seen_heads.repeat(head, heading=True):
+                issues["duplicate_headings"].append(head)
         if isinstance(pg.get("cards"), list):
             cards = []
             for c in pg["cards"]:
@@ -1674,66 +1775,83 @@ def _ground_brochure(data: dict, g: _Grounding, *, drop: bool
                     continue
                 title, src = _slot(c.get("title"))
                 c["title"] = title
-                if not check(title, src) and drop:
+                if not keep(title, src) and drop:
                     continue
                 if isinstance(c.get("bullets"), list):
                     kept = []
                     for b in c["bullets"]:
                         text, bsrc = _slot(b)
-                        if check(text, bsrc) or not drop:
+                        if keep(text, bsrc) or not drop:
                             kept.append(text)
                     c["bullets"] = kept
                 cards.append(c)
             pg["cards"] = cards
         if isinstance(pg.get("steps"), list):
-            steps = []
+            steps: list[tuple[Optional[int], Any]] = []
             for st in pg["steps"]:
                 if not isinstance(st, dict):
-                    steps.append(st)
+                    steps.append((None, st))
                     continue
                 title, src = _slot(st.get("title"))
                 desc, dsrc = _slot(st.get("desc"))
                 st["title"], st["desc"] = title, desc
-                if not check(title, src) and drop:
+                if not keep(title, src) and drop:
                     continue
-                if not check(desc, dsrc) and drop:
+                pos = None if g.exact else g.step_position(src)
+                if pos is None and not g.exact:
+                    issues["steps"].append(title if isinstance(title, str) else "")
+                    if drop:
+                        continue
+                if not keep(desc, dsrc) and drop:
                     st["desc"] = ""
-                steps.append(st)
-            pg["steps"] = steps
+                steps.append((pos, st))
+            ordered = [p for p, _ in steps if p is not None]
+            if ordered != sorted(ordered):
+                issues["step_order"].append(pg.get("heading") or "")
+                if drop:   # restore the user's order (stable; uncited steps last)
+                    steps.sort(key=lambda t: (t[0] is None, t[0] if t[0] is not None else 0))
+            pg["steps"] = [s for _, s in steps]
         if "body" in pg:
             text, src = _slot(pg.get("body"))
             pg["body"] = text
-            if not check(text, src) and drop:
+            if not keep(text, src) and drop:
                 pg["body"] = ""
     if drop:
         d["pages"] = [pg for pg in pages if not (
             isinstance(pg, dict) and ((pg.get("template") == "card_grid" and not pg.get("cards"))
                                       or (pg.get("template") == "steps" and not pg.get("steps"))))]
-    return d, bad, bad_heads
+    return d, issues
 
 
-def _ground_flyer(data: dict, g: _Grounding, *, drop: bool
-                  ) -> tuple[dict, list[str], list[str]]:
+def _ground_flyer(data: dict, g: _Grounding, *, drop: bool) -> tuple[dict, dict]:
     d = json.loads(json.dumps(data))
-    bad: list[str] = []
-    bad_heads: list[str] = []
+    issues: dict[str, list[str]] = {k: [] for k in (
+        "unsupported", "headings", "duplicates", "duplicate_headings", "steps", "step_order")}
+    seen = _Seen(g.g)
+    g.used = set()
 
-    def check(text: Any, sources: list) -> bool:
-        if not isinstance(text, str) or g.supported(text, sources):
+    def keep(text: Any, sources: list) -> bool:
+        if not isinstance(text, str):
             return True
-        bad.append(text)
-        return False
+        if not g.supported(text, sources):
+            issues["unsupported"].append(text)
+            return False
+        if seen.repeat(text):
+            issues["duplicates"].append(text)
+            return False
+        g.note(sources)
+        return True
 
     for key in ("headline", "subhead"):
         text, src = _slot(d.get(key))
         d[key] = text
-        if not check(text, src) and drop:
+        if not keep(text, src) and drop:
             d[key] = g.first(("message", "offer")) if key == "headline" else ""
     if isinstance(d.get("bullets"), list):
         kept = []
         for b in d["bullets"]:
             text, src = _slot(b)
-            if check(text, src) or not drop:
+            if keep(text, src) or not drop:
                 kept.append(text)
         d["bullets"] = kept
     if isinstance(d.get("details"), list):
@@ -1743,7 +1861,7 @@ def _ground_flyer(data: dict, g: _Grounding, *, drop: bool
                 text, src = _slot(det.get("value"))
                 det["value"] = text
                 det["label"] = _slot(det.get("label"))[0]
-                if not check(text, src) and drop:
+                if not keep(text, src) and drop:
                     continue
             kept.append(det)
         d["details"] = kept
@@ -1751,10 +1869,10 @@ def _ground_flyer(data: dict, g: _Grounding, *, drop: bool
         label, lsrc = _slot(d["cta"].get("label"))
         d["cta"]["label"] = label
         if isinstance(label, str) and label.strip() and not g.heading_ok(label, lsrc):
-            bad_heads.append(label)
+            issues["headings"].append(label)
             if drop:
                 d["cta"]["label"] = g.fallbacks["cta_label"]
-    return d, bad, bad_heads
+    return d, issues
 
 
 # --------------------------------------------------------------------------- #
@@ -1789,7 +1907,8 @@ def _facts_block(spec: dict, tokens: dict[str, str], facts: dict) -> str:
 
 
 def _material_block(spec: dict, material: list[dict]) -> str:
-    return "\n".join(f"- {m['id']} ({m['kind']}): {json.dumps(m['text'], ensure_ascii=False)}"
+    return "\n".join(f"- {m['id']} ({m['kind']}, {m.get('origin', 'user')}): "
+                     f"{json.dumps(m['text'], ensure_ascii=False)}"
                      for m in material) or spec["prompts"]["none"]
 
 
@@ -1860,22 +1979,65 @@ def _drop_empty_bullets(body: dict) -> None:
         body["bullets"] = [b for b in body["bullets"] if b]
 
 
+def _place_required(body: dict, creative_type: str, items: list[str]) -> list[str]:
+    """Put each required line the model would not place onto the page, byte for
+    byte: a brochure's closing body, a flyer's subhead. Returns what was placed."""
+    if creative_type == "brochure":
+        closing = next((p for p in body.get("pages", []) if p.get("template") == "cta_contact"),
+                       None)
+        if closing is None:
+            return []
+        for text in items:
+            closing["body"] = _append(closing.get("body", ""), text, " ")
+    else:
+        for text in items:
+            body["subhead"] = _append(body.get("subhead", ""), text, " ")
+    return list(items)
+
+
+def _case_headings(body: dict) -> None:
+    """A heading never prints all lower-case (a CTA label or answer typed that
+    way, placed into a heading slot): its first letter is capitalised."""
+    def fix(node: dict, key: str) -> None:
+        text = node.get(key)
+        if isinstance(text, str) and text and text == text.lower() and text[0].isalpha():
+            node[key] = text[0].upper() + text[1:]
+    if "cover" in body:
+        fix(body["cover"], "title")
+        for p in body.get("pages", []):
+            fix(p, "heading")
+    else:
+        fix(body, "headline")
+        if isinstance(body.get("cta"), dict):
+            fix(body["cta"], "label")
+
+
+def _missing_ci(body: dict, items: list[str]) -> list[str]:
+    """Items not on the page, ignoring letter case (a heading may capitalise)."""
+    strings = [_norm(s).lower() for s in _copy_strings(body)]
+    return [r for r in items if not any(_norm(r).lower() in s for s in strings)]
+
+
 def _checked_plan(creative_type: str, *, n: int, prompt: str, facts: dict, brand_website: str,
-                  copy_reqs: list[str], sources: str, grounding_ctx: _Grounding, spec: dict,
+                  copy_reqs: list[str], required: list[str], sources: str,
+                  grounding_ctx: _Grounding, spec: dict,
                   flyer_kind: Optional[str] = None) -> dict:
     """Call → ground every slot → validate → place facts by code → check (no
-    invention, user's words, exact-only). One repair round. Then: structure /
-    invented facts / a hard fact missing → loud ``PlanError``; content lines
-    still unsupported → DROPPED, headings still unsupported → the spec's neutral
-    fallback (both listed in ``dropped_copy``, never kept); user copy the model
-    would not place → ``unplaced_copy``; exact-only slots not from the user's
-    words → blanked."""
+    invention, no repeated line, the user's steps in the user's order, required
+    lines, the user's words, exact-only). One repair round. Then:
+    structure / invented facts / a hard fact missing → loud ``PlanError``;
+    unsupported, repeated or invented-step lines → DROPPED (listed in
+    ``dropped_copy``, never kept); unsupported headings → the spec's neutral
+    fallback; steps → back in the user's order; a REQUIRED line the model still
+    left out → placed by code (``placed_by_code``), never dropped; other user
+    copy → ``unplaced_copy``; exact-only slots not from the user's words → blanked."""
     max_tokens = _max_tokens(creative_type, n, spec)
     tokens = fact_tokens(facts)
     contact = _stamped_contact(facts, brand_website)
     hard = _hard_facts(creative_type, facts, contact)
     exact = facts.get("copy_mode") == "exact_only"
-    allowed = copy_reqs + hard
+    wanted = _dedup(required + copy_reqs)
+    allowed = wanted + hard
     dropped: list[str] = []
     n_pages = n
     raw = _invoke(creative_type, prompt, max_tokens, spec=spec)
@@ -1885,8 +2047,8 @@ def _checked_plan(creative_type: str, *, n: int, prompt: str, facts: dict, brand
         missing: list[str] = []
         invented: list[str] = []
         violations: list[str] = []
-        unsupported: list[str] = []
-        bad_heads: list[str] = []
+        unused: list[dict] = []
+        issues: dict[str, list[str]] = {}
         body: dict = {}
         if data is None:
             structural = [spec["prompts"]["repair_errors"]["not_json"]]
@@ -1894,33 +2056,58 @@ def _checked_plan(creative_type: str, *, n: int, prompt: str, facts: dict, brand
             structural = []
             if creative_type == "brochure":
                 pages_in = data.get("pages")
+                trimmed: list[str] = []
                 if isinstance(pages_in, list) and len(pages_in) != n:
-                    structural.append(f"pages must have exactly {n} entries (has {len(pages_in)})")
-                data, unsupported, bad_heads = _ground_brochure(data, grounding_ctx, drop=final)
+                    if not final:
+                        structural.append(
+                            f"pages must have exactly {n} entries (has {len(pages_in)})")
+                    elif len(pages_in) > n:
+                        # Still too many after the repair: keep the first content
+                        # pages and the closing page — never pad, never fail for it.
+                        closing = [p for p in pages_in
+                                   if isinstance(p, dict) and p.get("template") == "cta_contact"]
+                        content = [p for p in pages_in if p not in closing]
+                        if closing:
+                            data["pages"] = content[:n - 1] + closing[-1:]
+                            trimmed = [str(_slot(p.get("heading"))[0] or "")
+                                       for p in content[n - 1:] if isinstance(p, dict)]
+                data, issues = _ground_brochure(data, grounding_ctx, drop=final)
+                issues["trimmed"] = trimmed
                 n_pages = len(data.get("pages") or []) if final else n
                 body, more = validate_brochure(data, n=n_pages, facts=facts,
                                                brand_website=brand_website)
                 structural += [e for e in more if not e.startswith("pages must have exactly")]
             else:
-                data, unsupported, bad_heads = _ground_flyer(data, grounding_ctx, drop=final)
+                data, issues = _ground_flyer(data, grounding_ctx, drop=final)
                 body, structural = validate_flyer(data, facts=facts, brand_website=brand_website,
                                                   flyer_kind=flyer_kind)
             body = _substitute_tokens(body, tokens, structural, spec)
             if creative_type == "brochure" and not structural:
                 _place_brochure_facts(body, facts)
             _fix_highlights(body)
-            missing = missing_verbatim(body, copy_reqs)
+            missing = missing_verbatim(body, wanted)
             invented = invented_facts(body, sources)
+            unused = grounding_ctx.unused(body, set(spec["coverage_kinds"]))
             if exact:
                 violations = _exact_violations(body, allowed, hard)
         errors = (structural
                   + [_repair_error(spec, "invented", x) for x in invented]
-                  + [_repair_error(spec, "unsupported", u) for u in unsupported]
-                  + [_repair_error(spec, "unsupported_heading", h) for h in bad_heads]
+                  + [_repair_error(spec, "unsupported", u) for u in issues.get("unsupported", [])]
+                  + [_repair_error(spec, "unsupported_heading", h) for h in issues.get("headings", [])]
+                  + [_repair_error(spec, "duplicate", x) for x in issues.get("duplicates", [])]
+                  + [_repair_error(spec, "duplicate_heading", x)
+                     for x in issues.get("duplicate_headings", [])]
+                  + [_repair_error(spec, "step_not_user", x) for x in issues.get("steps", [])]
+                  + [_repair_error(spec, "step_order", x) for x in issues.get("step_order", [])]
                   + [_repair_error(spec, "missing_verbatim", m) for m in missing]
                   + [_repair_error(spec, "exact_only", v) for v in violations])
+        if errors:   # a repair is happening anyway: also ask for the user's unused points
+            errors += [_repair_error(spec, "unused_material", f"{m['id']}: {m['text']}")
+                       for m in unused]
         if final:
-            dropped = unsupported + bad_heads
+            dropped = (issues.get("unsupported", []) + issues.get("headings", [])
+                       + issues.get("duplicates", []) + issues.get("steps", [])
+                       + [h for h in issues.get("trimmed", []) if h])
         if not errors or (final and not (structural or invented)):
             break
         logger.info("planner %s attempt %d rejected: %s", creative_type, attempt, errors[:10])
@@ -1935,10 +2122,15 @@ def _checked_plan(creative_type: str, *, n: int, prompt: str, facts: dict, brand
     if exact:
         body = _blank_violations(body, allowed, hard)
         _drop_empty_bullets(body)
-    if missing_verbatim(body, hard):  # code places these; a gap is a bug, never shipped
-        raise _fail(creative_type, "unplaced_fact")
-    body["unplaced_copy"] = missing_verbatim(body, copy_reqs)
+    placed = _place_required(body, creative_type, missing_verbatim(body, required))
+    _case_headings(body)
+    if _missing_ci(body, hard) or missing_verbatim(body, required):
+        raise _fail(creative_type, "unplaced_fact")   # code places these; a gap is a bug
+    # The user's own points the plan still leaves out are handed back, never lost.
+    body["unplaced_copy"] = _dedup(missing_verbatim(body, copy_reqs)
+                                   + [m["text"] for m in unused])
     body["dropped_copy"] = dropped
+    body["placed_by_code"] = placed
     body["_pages"] = n_pages
     return body
 
@@ -2071,10 +2263,13 @@ _TEMPLATE_BUILDERS = {
 
 def _document_plan(creative_type: str, brief: str, *, brand_name: str, grounding: str,
                    count: Optional[int], facts: dict, answers: Optional[dict], website: str,
-                   kind: Optional[str], proceed_with_gaps: bool, question_round: int) -> dict:
+                   kind: Optional[str], proceed_with_gaps: bool, question_round: int,
+                   brand_facts: Optional[dict], required_copy: list[str]) -> dict:
     """Brochure / flyer with the model: extract + judge against the spec → ask if
     short → plan with grounded copy. Returns a plan body (with private
-    ``_facts``) or a ``needs_input`` / ``not_enough_material`` outcome."""
+    ``_facts``) or a ``needs_input`` / ``not_enough_material`` outcome. Every
+    outcome carries ``required_copy`` — the lines that must appear — so the run
+    can store them once and pass them to every later plan."""
     spec = load_spec()
     patch, texts = split_answers(answers, spec)
     facts = clean_facts(apply_facts_patch(facts, patch))
@@ -2088,26 +2283,30 @@ def _document_plan(creative_type: str, brief: str, *, brand_name: str, grounding
         kind = _flyer_kind_from(spec, _role_answer(spec, texts, "flyer_kind"))
 
     inputs = _inputs_text(brief, facts, answers, brand_name, website)
+    brand = _clean_brand_facts(brand_facts, spec)
     found = extract_material(creative_type, inputs=inputs, brand_name=brand_name, facts=facts,
-                             texts=texts, spec=spec, variant=kind)
+                             texts=texts, spec=spec, variant=kind, brand_facts=brand)
     material = found["material"]
     facts = clean_facts(apply_facts_patch(facts, found["facts_patch"]))
+    required = _dedup(list(required_copy) + found["required"] + copy_requirements(brief, {}))
     variant = (kind or found["variant"]) if creative_type == "flyer" else None
     verdict = assess(creative_type, spec=spec, material=material, facts=facts,
                      brand_website=website, judged=found["judged"], requested=requested,
                      variant=variant)
+    known = {"required_copy": required,
+             "known_from_brand": [m["text"] for m in material if m["origin"] == "brand"]}
     # After the spec's round cap the planner stops asking and plans with what
     # exists — gaps are left out, never filled.
     rounds_done = question_round >= int(spec["limits"]["max_question_rounds"])
     asks = verdict["missing"] + ([verdict["page_question"]] if verdict["page_question"] else [])
     if asks and not (proceed_with_gaps or rounds_done):
         out = _needs_input(creative_type, asks, material, verdict["count"], variant, spec)
-        out["round"] = question_round + 1
+        out.update(round=question_round + 1, **known)
         return out
     if verdict["fatal"]:
         req = verdict["fatal"][0]
         out = _needs_input(creative_type, [req], material, verdict["count"], variant, spec)
-        out.update(status="not_enough_material", round=question_round,
+        out.update(status="not_enough_material", round=question_round, **known,
                    reason=_render(spec["messages"]["not_enough_material"],
                                   creative_type=creative_type,
                                   label=req.get("label", req["key"]).lower()))
@@ -2115,18 +2314,20 @@ def _document_plan(creative_type: str, brief: str, *, brand_name: str, grounding
     n = min(verdict["count"], verdict.get("supported_count", verdict["count"]))  # never pad
     left_out = _gap_needs(asks)
 
-    copy_reqs = copy_requirements(brief, facts)
+    copy_reqs = copy_requirements("", facts)            # final-copy parts (soft)
     keys = sorted(need_keys(spec))
     kw = dict(brief=brief, brand_name=brand_name, grounding=grounding, facts=facts,
-              tokens=fact_tokens(facts), answers=answers, copy_reqs=copy_reqs,
+              tokens=fact_tokens(facts), answers=answers, copy_reqs=_dedup(required + copy_reqs),
               material=material, keys=keys)
     prompt = (_brochure_prompt(spec=spec, n=n, **kw) if creative_type == "brochure"
               else _flyer_prompt(spec=spec, flyer_kind=variant, **kw))
-    g = _Grounding(inputs, material, copy_reqs, brand_name,
+    brand_text = "\n".join(t for values in brand.values() for t in values)
+    g = _Grounding(inputs + "\n" + brand_text, material, copy_reqs, brand_name,
                    exact=facts.get("copy_mode") == "exact_only", spec=spec)
     body = _checked_plan(creative_type, n=n, prompt=prompt, facts=facts,
-                         brand_website=website, copy_reqs=copy_reqs,
-                         sources=_sources(brief, facts, answers, brand_name, website),
+                         brand_website=website, copy_reqs=copy_reqs, required=required,
+                         sources=_sources(brief, facts, answers, brand_name, website)
+                         + "\n" + brand_text,
                          grounding_ctx=g, spec=spec, flyer_kind=variant)
     if body.pop("_pages", n) < n:
         pcq = spec["page_count_question"]
@@ -2134,9 +2335,78 @@ def _document_plan(creative_type: str, brief: str, *, brand_name: str, grounding
         left_out = left_out + ([gap] if gap not in left_out else [])
     body["left_out"] = left_out
     body["needs"] = [x for x in body.get("needs", []) if x["key"] not in {g_["key"] for g_ in left_out}]
-    body["round"] = question_round
+    body.update(round=question_round, **known)
     body["_facts"] = facts
     return body
+
+
+def _clean_brand_facts(brand_facts: Optional[dict], spec: dict) -> dict[str, list[str]]:
+    """``{material kind: [text]}`` from the caller's brand facts (non-empty text,
+    known kinds only)."""
+    out: dict[str, list[str]] = {}
+    for kind, values in (brand_facts or {}).items():
+        if kind not in spec["material_kinds"]:
+            continue
+        values = [values] if isinstance(values, str) else values
+        texts = [v.strip() for v in values or [] if isinstance(v, str) and v.strip()]
+        if texts:
+            out[kind] = _dedup(texts)
+    return out
+
+
+def brand_facts_from_pack(pack: Any, spec: Optional[dict] = None) -> dict[str, list[str]]:
+    """The brand's own known facts as material, read from a ``BrandPack`` (or a
+    brand-kit dict) through the spec's ``brand_material`` map (material kind →
+    the pack/kit fields that hold it). Text the brand team stored — never
+    invented — so the planner asks only for what this brand is genuinely missing."""
+    spec = spec or load_spec()
+    out: dict[str, list[str]] = {}
+    for kind, fields in spec["brand_material"].items():
+        if kind.startswith("_"):
+            continue
+        for name in fields:
+            value = pack.get(name) if isinstance(pack, dict) else getattr(pack, name, None)
+            values = value if isinstance(value, (list, tuple)) else [value]
+            for v in values:
+                if isinstance(v, str) and v.strip():
+                    out.setdefault(kind, []).append(v.strip())
+    return _clean_brand_facts(out, spec)
+
+
+def apply_facts(plan: dict, facts: Optional[dict], brand_website: Optional[str] = None) -> dict:
+    """Patch newly supplied facts (contact, event, price line, CTA, testimonial)
+    into an EXISTING plan without a model call and without touching any other
+    copy — what answering contact / CTA questions should do. Required lines and
+    the user's earlier words stay exactly as they were."""
+    p = json.loads(json.dumps(plan))
+    f = clean_facts(facts)
+    contact = _stamped_contact(f, _s(brand_website))
+    if p.get("type") == "brochure" or "pages" in p:
+        t = f.get("testimonial")
+        for pg in p.get("pages", []):
+            if pg.get("template") == "cta_contact":
+                pg["contact"] = dict(contact)
+            elif pg.get("template") == "testimonial" and t:
+                pg.update(quote=t["quote"], author=t["author"], role=t.get("role", ""))
+        _place_brochure_facts(p, f)
+    else:
+        spec = load_spec()
+        labels = spec["event_detail_labels"]
+        aliases = {a.lower() for a in spec["event_detail_aliases"]} | {
+            v.lower() for v in labels.values()}
+        event = f.get("event") or {}
+        details = [d for d in p.get("details", []) if str(d.get("label", "")).lower() not in aliases]
+        p["details"] = [{"label": labels[k], "value": v} for k, v in event.items()] + details
+        p["price_line"] = f.get("price_line", p.get("price_line", ""))
+        fcta = f.get("cta") or {}
+        p["cta"] = {"label": fcta.get("label") or (p.get("cta") or {}).get("label", ""),
+                    "url": fcta.get("url", (p.get("cta") or {}).get("url", ""))}
+        p["contact"] = contact
+    _case_headings(p)
+    p["needs"] = [x for x in p.get("needs", []) if not _supplied(x["key"], f, contact)
+                  and not (contact and x["key"].startswith("contact."))]   # as _contact_needs
+    p["left_out"] = [x for x in p.get("left_out", []) if not _supplied(x["key"], f, contact)]
+    return p
 
 
 def plan(
@@ -2153,6 +2423,9 @@ def plan(
     flyer_kind: Optional[str] = None,
     proceed_with_gaps: bool = False,
     question_round: int = 0,
+    brand_facts: Optional[dict] = None,
+    required_copy: Optional[list[str]] = None,
+    keep_copy: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Build a reviewable plan for one creative (contract: ``types.BrochurePlan``
     / ``types.FlyerPlan`` / ``types.NeedsInput``).
@@ -2172,6 +2445,10 @@ def plan(
        (``dropped_copy``), never kept.
 
     ``flyer_kind`` (one of ``types.FLYER_VARIANTS``) is the kind the user chose.
+    ``brand_facts`` (``{material kind: [text]}``, see :func:`brand_facts_from_pack`)
+    is what the brand already knows — used as material marked ``origin: "brand"``.
+    ``required_copy`` (stored from an earlier outcome) and ``keep_copy`` (words
+    the user already approved on the pages) must appear verbatim on every plan.
     Any model failure raises :class:`PlanError`. ``use_llm=False``: brochure /
     flyer get an empty ``source: "manual"`` skeleton; carousel / presentation /
     blog keep their legacy template (``source: "template"``).
@@ -2188,7 +2465,9 @@ def plan(
         body = _document_plan(creative_type, brief, brand_name=brand_name, grounding=grounding,
                               count=count, facts=f, answers=answers, website=website,
                               kind=kind, proceed_with_gaps=proceed_with_gaps,
-                              question_round=question_round)
+                              question_round=question_round, brand_facts=brand_facts,
+                              required_copy=_dedup(list(required_copy or [])
+                                                   + list(keep_copy or [])))
         if body.get("status") in ("needs_input", "not_enough_material"):
             return body
         f = body.pop("_facts")
@@ -2203,6 +2482,9 @@ def plan(
             else _manual_flyer(f, website, kind)
         body.setdefault("left_out", [])
         body.setdefault("dropped_copy", [])
+        carried = _dedup(list(required_copy or []) + list(keep_copy or []))
+        body["placed_by_code"] = _place_required(body, creative_type, carried)
+        body["required_copy"] = carried
         source = "manual"
     else:
         n = _clamp_count(creative_type, count)

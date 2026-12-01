@@ -966,6 +966,47 @@ def _planned_brochure(model, *, facts=None, page_count=3, brief=FULL_BRIEF, plan
 
 # --- 1. A thin brief gets questions and nothing else ------------------------- #
 
+@pytest.mark.parametrize("brand", ["legalsoft", "medvirtual", "remote_attorneys"])
+def test_a_one_line_brief_gets_questions_for_every_built_in_brand(brand, model, images):
+    """The studio's placeholder lines on a built-in pack (a stock headline and
+    the same "Book a Free Consultation" for every brand) are not brand facts:
+    a one-line brief still gets questions for the message and the next step,
+    and no placeholder line appears anywhere in the reply."""
+    from graphics_designer_agent import registry
+
+    pack = registry.get_pack(brand)
+    scripted = model(_ext())
+    run = _create(brief=THIN_ONE_LINE, brand_id=brand)
+    asked = _plan(run["id"])
+    assert asked.status_code == 200, asked.text
+    body = asked.json()
+    assert body["state"] == "AWAITING_ANSWERS" and body["plan"] is None
+    keys = {q["key"] for q in body["questions"]["questions"]}
+    assert {"message", "cta.label"} <= keys, keys
+    assert body["questions"]["known_from_brand"] == []
+    for placeholder in (pack.default_cta, pack.default_headline, pack.default_subtext_1):
+        assert placeholder not in asked.text, placeholder
+    assert scripted.overrun == 0 and images.calls == 0
+
+
+def test_a_new_brief_resets_the_must_appear_lines_a_facts_change_keeps_them(owned_run_id):
+    """``required_copy`` is re-extracted from a NEW brief on the next plan, so
+    a new brief clears it; changing only the supplied facts keeps it."""
+    from graphics_designer_agent.creative import runs as cruns
+
+    line = "Not legal advice. Results vary."
+    run = cruns.get_run(owned_run_id)
+    run["required_copy"] = [line]
+    cruns.save_run(run)
+    url = f"/api/creative/runs/{owned_run_id}/intent"
+    kept = client.post(url, json={"facts": {"contact": {"phone": "555 0100"}}})
+    assert kept.status_code == 200 and kept.json()["required_copy"] == [line]
+    same = client.post(url, json={"brief": run["brief"], "facts": {}})
+    assert same.json()["required_copy"] == [line]               # the same brief is not new
+    renewed = client.post(url, json={"brief": "A new brief entirely.", "facts": {}})
+    assert renewed.status_code == 200 and renewed.json()["required_copy"] == []
+
+
 def test_journey_a_one_line_brief_gets_questions_no_copy_and_no_image_call(model, images):
     """UX check 13 at the API: "A brochure about our services", no details, a
     brand kit with no service list → questions (≤ 5) and nothing written. The
@@ -1012,9 +1053,11 @@ def test_journey_answers_then_only_the_open_questions_then_the_round_cap(model, 
     from graphics_designer_agent.creative import planner
 
     invented_bullet = _cite("Free toner for life", "M2")
+    # Two points support two content pages (a card page and the closing page):
+    # the reply is that size, so only the invented bullet is dropped.
     reply = _brochure_reply([
-        _card_page(("Same-day repairs", "M2", [invented_bullet]), heading="Our services"),
-        _card_page(("Service contracts", "M3"), heading="At a glance"),
+        _card_page(("Same-day repairs", "M2", [invented_bullet]), ("Service contracts", "M3"),
+                   heading="Our services"),
         _closing()], title=("Northwind repairs office printers", "M1"))
     scripted = model(_ext(), _ext(), _ext(), reply, reply)
     run = _create(brief="Make a brochure for Northwind.")
@@ -1740,10 +1783,10 @@ def test_contract_every_reply_the_screens_read_is_captured_and_has_their_shape(
     keep("types", client.get("/api/creative/types"))
     # A thin brief: questions, then the open ones, then a plan at the cap —
     # with a line the model invented, dropped (``dropped_copy``).
+    # Two points support two content pages (a card page and the closing page).
     reply = _brochure_reply([
         _card_page(("Same-day repairs", "M2", [_cite("Free toner for life", "M2")]),
-                   heading="Our services"),
-        _card_page(("Service contracts", "M3"), heading="At a glance"),
+                   ("Service contracts", "M3"), heading="Our services"),
         _closing()], title=("Northwind repairs office printers", "M1"))
     model(_ext(), _ext(), _ext(), reply, reply)
     thin = keep("create", client.post("/api/creative/runs", json={

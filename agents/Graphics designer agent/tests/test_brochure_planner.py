@@ -70,9 +70,11 @@ class _HTTPError(Exception):
 # --------------------------------------------------------------------------- #
 
 BRAND = "Northwind"
+EXTRA = ["on-site setup", "printer leasing", "ink recycling", "remote diagnostics",
+         "parts replacement", "staff training"]
 BRIEF = ("Brochure for Northwind, a printer repair company for small offices. Services: "
-         "same-day repairs; service contracts; toner delivery. Call to action: "
-         "'Book a free assessment'.")
+         "same-day repairs; service contracts; toner delivery; " + "; ".join(EXTRA) + ". "
+         "Call to action: 'Book a free assessment'.")
 
 
 def _it(text, source=None):
@@ -95,7 +97,7 @@ def _ext(message=None, points=(), steps=(), facts=None, reqs=(), variant=None, *
 # Material ids follow extraction order: message M1, points M2.. (no answers given).
 FULL = _ext(message=("Northwind repairs printers for small offices",
                      "a printer repair company for small offices"),
-            points=["same-day repairs", "service contracts", "toner delivery"],
+            points=["same-day repairs", "service contracts", "toner delivery"] + EXTRA,
             facts={"cta.label": "Book a free assessment"})
 
 
@@ -105,7 +107,7 @@ def _s(text, *sources):
 
 def _cards(*titles, bullets=None):
     titles = titles or ("same-day repairs",)
-    return {"template": "card_grid", "heading": "What we offer", "highlight": "", "bg": "workshop",
+    return {"template": "card_grid", "heading": titles[0], "highlight": "", "bg": "workshop",
             "cards": [{"title": _s(t, f"M{i + 2}"), "initials": "",
                        "bullets": bullets if bullets is not None else []}
                       for i, t in enumerate(titles)]}
@@ -548,14 +550,15 @@ def test_copy_the_model_will_not_place_comes_back_as_unplaced(llm):
     page = _brochure([_cards("same-day repairs", bullets=["We fix it the same day."]), _cta()])
     llm(FULL, page, page)
     p = _plan(facts=facts)
-    assert p["unplaced_copy"] == ["No fix, no fee."]
+    assert p["unplaced_copy"][0] == "No fix, no fee."
 
 
 def test_exact_only_places_the_users_words_and_is_manual(llm):
-    facts = {"copy_mode": "exact_only", "final_copy": "same-day repairs\n\nBook a free assessment"}
+    facts = {"copy_mode": "exact_only",
+             "final_copy": "Printers that just work\n\nsame-day repairs\n\nBook a free assessment"}
     page = _cards("same-day repairs") | {"heading": "same-day repairs"}
     closing = _cta(body=_s("Book a free assessment"), heading="Book a free assessment")
-    get = llm(FULL, _brochure([page, closing], title=_s("same-day repairs")))
+    get = llm(FULL, _brochure([page, closing], title=_s("Printers that just work")))
     p = _plan(facts=facts)
     assert p["source"] == "manual" and "EXACT-ONLY MODE" in get().prompts[1]
 
@@ -832,3 +835,125 @@ def test_a_line_with_no_content_words_is_not_supported_and_is_dropped(llm):
     p = _plan()
     assert junk not in _copy(p) and junk in p["dropped_copy"]
     assert p["pages"][0]["cards"][0]["bullets"] == ["toner delivery"]
+
+
+# --------------------------------------------------------------------------- #
+# Hard requirements survive every plan; no padding; brand knowledge
+# --------------------------------------------------------------------------- #
+
+LINE = "our technicians are certified by the manufacturer only for laser printers"
+REQ_BRIEF = BRIEF + " Important: " + LINE + ", and this line must appear."
+
+
+def _with_required(ext, *items):
+    return dict(ext, must_include=[_it(x) for x in items])
+
+
+def test_a_required_line_the_model_leaves_out_is_placed_by_code_never_dropped(llm):
+    page = _brochure([_cards("same-day repairs"), _cta()])
+    get = llm(_with_required(FULL, LINE), page, page)
+    p = _plan(brief=REQ_BRIEF)
+    assert LINE in p["pages"][-1]["body"] and p["placed_by_code"] == [LINE]
+    assert LINE in p["required_copy"]
+    assert "character for character" in get().prompts[2]
+
+
+def test_a_replan_after_answers_keeps_the_required_line(llm):
+    first = llm(_with_required(FULL, LINE), _brochure([_cards("same-day repairs"), _cta()]),
+                _brochure([_cards("same-day repairs"), _cta()]))
+    stored = _plan(brief=REQ_BRIEF)["required_copy"]
+    # round 2: the extraction no longer reports it — the stored list still binds
+    page = _brochure([_cards("same-day repairs"), _cta()])
+    llm(FULL, page, page)
+    p = _plan(brief=REQ_BRIEF, required_copy=stored,
+              answers={"contact.phone": "(555) 010-2030"}, question_round=1)
+    assert LINE in json.dumps(p["pages"]) and p["pages"][-1]["contact"]["phone"] == "(555) 010-2030"
+    assert first is not None
+
+
+def test_answering_contact_questions_patches_the_plan_without_rewriting_copy(llm):
+    llm(FULL, _brochure([_cards("same-day repairs", "service contracts"), _cta()]))
+    before = _plan()
+    after = planner.apply_facts(before, {"contact": {"phone": "(555) 010-2030"},
+                                         "cta": {"label": "Book a free assessment"}})
+    assert after["pages"][-1]["contact"] == {"phone": "(555) 010-2030"}
+    assert after["pages"][0] == before["pages"][0] and after["cover"] == before["cover"]
+    assert not any(n["key"].startswith("contact.") for n in after["needs"])
+
+
+def test_no_line_appears_twice_in_a_document(llm):
+    repeated = _brochure([_cards("same-day repairs", bullets=[_s("service contracts", "M3")]),
+                          _cards("service contracts"), _cta()])
+    get = llm(FULL, repeated, repeated)
+    p = _plan(count=3)
+    lines = [x.lower() for pg in p["pages"] for c in pg.get("cards", [])
+             for x in [c["title"], *c["bullets"]]]
+    assert len(lines) == len(set(lines))
+    assert "service contracts" in p["dropped_copy"]
+    assert "repeats a line or idea" in get().prompts[2]
+
+
+def test_steps_only_restate_the_users_process_in_the_users_order(llm):
+    brief = BRIEF + " How it works: send us your printer list; we visit and assess; you get a fixed quote."
+    ext = dict(FULL, steps=[_it("send us your printer list"), _it("we visit and assess"),
+                            _it("you get a fixed quote")])
+    # material ids: M1 message, M2..M10 points, M11..M13 steps
+    steps = {"template": "steps", "heading": "How it works", "highlight": "", "bg": "desk",
+             "steps": [{"title": _s("you get a fixed quote", "M13"), "desc": _s("")},
+                       {"title": _s("send us your printer list", "M11"), "desc": _s("")},
+                       {"title": _s("Book a free assessment first", "M2"), "desc": _s("")}]}
+    page = _brochure([steps, _cta()])
+    llm(ext, page, page)
+    p = _plan(brief=brief)
+    assert [s["title"] for s in p["pages"][0]["steps"]] == ["send us your printer list",
+                                                             "you get a fixed quote"]
+    assert "Book a free assessment first" in p["dropped_copy"]
+
+
+def test_page_count_comes_from_the_material_not_the_default(llm):
+    five = _ext(message=("Northwind repairs printers for small offices",
+                         "a printer repair company for small offices"),
+                points=["same-day repairs", "service contracts", "toner delivery",
+                        "on-site setup", "printer leasing"],
+                facts={"cta.label": "Book a free assessment"})
+    get = llm(five, _brochure([_cards("same-day repairs", "service contracts", "toner delivery",
+                                      "on-site setup", "printer leasing"), _cta()]))
+    p = _plan(count=None)
+    assert len(p["pages"]) == 2 and "exactly 2 content pages" in get().prompts[1]
+
+
+def test_brand_known_facts_are_not_asked_again(llm):
+    brand = {"message": ["Printer care for small offices"], "cta": ["Book a free assessment"]}
+    llm(_ext())
+    out = _plan(brief="Make a brochure for Northwind.", brand_facts=brand)
+    assert _keys(out["questions"]) == ["points"]
+    assert out["known_from_brand"] == ["Printer care for small offices", "Book a free assessment"]
+    assert "Printer care for small offices" in out["understood"]
+
+
+def test_brand_facts_are_read_from_a_pack_through_the_spec():
+    from graphics_designer_agent import registry
+    pack = registry.get_pack("medvirtual")
+    facts = planner.brand_facts_from_pack(pack)
+    # The studio's placeholder lines on a pack are not brand facts (spec map).
+    assert pack.default_cta not in json.dumps(facts) and pack.default_headline not in json.dumps(facts)
+    assert planner.brand_facts_from_pack({"services": ["Billing", " "], "tagline": "T"}) == {
+        "message": ["T"], "points": ["Billing"]}
+
+
+def test_a_heading_from_a_lowercase_cta_answer_is_capitalised(llm):
+    brief = BRIEF.replace(" Call to action: 'Book a free assessment'.", "")
+    ext = dict(FULL, facts={})
+    llm(ext, _brochure([_cards("same-day repairs"), _cta(body=_s(""), heading="Get in touch")]))
+    p = _plan(brief=brief, answers={"cta.label": "book a free assessment"}, question_round=1)
+    assert p["pages"][-1]["heading"] == "Book a free assessment"
+
+
+def test_the_users_points_the_plan_leaves_out_are_handed_back_not_lost(llm):
+    page = _brochure([_cards("same-day repairs", "service contracts"), _cta(body=_s(""))])
+    bad = _brochure([_cards("same-day repairs", bullets=[_s("Free coffee", "M2")]),
+                     _cta(body=_s(""))])
+    get = llm(FULL, bad, page)
+    p = _plan()
+    assert set(EXTRA + ["toner delivery"]) <= set(p["unplaced_copy"])
+    assert "is not on any page" in get().prompts[2]

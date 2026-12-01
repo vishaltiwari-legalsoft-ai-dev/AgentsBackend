@@ -90,7 +90,7 @@ trail = ActivityTrail(agent_id=CREATIVE_AGENT_ID, agent_name=CREATIVE_AGENT_NAME
 
 #: Run fields that are server bookkeeping (storage refs of photos/previews, the
 #: rows they are served from, the user's typed words) — never sent as they are.
-_INTERNAL_KEYS = frozenset({"photos", "photo_sources", "previews", "page_rows",
+_INTERNAL_KEYS = frozenset({"photos", "photo_sources", "previews", "page_rows", "brand_kit_facts",
                             "pending_pages", "user_words", "photo_slots"})
 _GS_URI = re.compile(r"gs://[^\s\"'<>]*")
 
@@ -258,24 +258,30 @@ def _engines() -> dict:
     return engines
 
 
-def _brand_kit_website(brand_id: Optional[str]) -> str:
-    """The brand kit's website (``brand_metadata.enrichment.website``), which the
-    planner stamps into the contact details. Best-effort: a missing kit or an
-    unreadable store gives "" (the planner then lists the website as needed —
-    it is never invented)."""
+def _brand_kit(brand_id: Optional[str]) -> dict:
+    """The brand kit's ``brand_metadata`` for ``brand_id`` (the doc keyed by
+    the pack id, else the doc the pack points at — the same read the brand
+    picker makes). Best-effort: a missing kit or an unreadable store gives
+    ``{}`` — the planner then asks for what it needs; nothing is invented."""
     try:
         pack = registry.get_pack(brand_id)
     except registry.UnknownBrand:
-        return ""
+        return {}
     try:
         doc = firestore_repo.get_brand(pack.id)
         fid = getattr(pack, "firestore_brand_id", None)
         if doc is None and fid and fid != pack.id:
             doc = firestore_repo.get_brand(fid)
     except Exception:  # noqa: BLE001 - optional data; the reason goes to the log
-        logger.warning("creative: brand kit website unreadable for %s", brand_id, exc_info=True)
-        return ""
-    website = (((doc or {}).get("brand_metadata") or {}).get("enrichment") or {}).get("website")
+        logger.warning("creative: brand kit unreadable for %s", brand_id, exc_info=True)
+        return {}
+    meta = (doc or {}).get("brand_metadata")
+    return meta if isinstance(meta, dict) else {}
+
+
+def _kit_website(kit: dict) -> str:
+    """The kit's website (``enrichment.website``), stamped into the contact."""
+    website = (kit.get("enrichment") or {}).get("website")
     return website.strip()[:_cap("gd_fact_link_max_chars")] if isinstance(website, str) else ""
 
 
@@ -599,6 +605,7 @@ def create(body: CreateBody, user: dict = Depends(get_current_user),
     _check_document_inputs(body.creative_type, paper_size=body.paper_size,
                            page_count=body.page_count)
     document = body.creative_type in ctypes.DOCUMENT_TYPES
+    kit = _brand_kit(body.brand_id) if document else {}
     try:
         run = cruns.create_run(
             str(user["id"]), body.creative_type,
@@ -607,12 +614,16 @@ def create(body: CreateBody, user: dict = Depends(get_current_user),
             facts=body.facts.to_facts() if document and body.facts else None,
             paper_size=body.paper_size if document else None,
             page_count=body.page_count if document else None,
-            brand_website=_brand_kit_website(body.brand_id) if document else None,
+            brand_website=_kit_website(kit) if document else None,
         )
     except registry.UnknownBrand as exc:
         raise HTTPException(404, "brand_not_found") from exc
-    if document and body.facts is not None and body.facts.omits_website():
-        pipeline.note_website_choice(run, omit=True)
+    if document:
+        # What the brand kit already knows (its services, audience, tagline…),
+        # kept as planner material — the agent asks only for what is missing.
+        run["brand_kit_facts"] = cplanner.brand_facts_from_pack(kit)
+        if body.facts is not None and body.facts.omits_website():
+            pipeline.note_website_choice(run, omit=True)
         cruns.save_run(run)
     act.note(f"{body.creative_type} — “{body.brief[:160]}”" if body.brief else body.creative_type,
              brand_id=run.get("brand_id"), run_id=run.get("id"))
@@ -654,8 +665,12 @@ def intent(run_id: str, body: IntentBody, user: dict = Depends(get_current_user)
         )
         if "facts" in sent:
             pipeline.note_website_choice(run, omit=bool(body.facts and body.facts.omits_website()))
-        # A new brief starts the planner's questions afresh.
+        # A new brief starts the planner's questions afresh, and its "must
+        # appear" lines are re-extracted from the new brief on the next plan.
+        # A facts-only change keeps them.
         run["questions"], run["question_round"] = None, 0
+        if body.brief is not None and body.brief != run.get("brief"):
+            run["required_copy"] = []
     return _to_client(pipeline.gather_intent(run, brief=body.brief, answers=body.answers))
 
 

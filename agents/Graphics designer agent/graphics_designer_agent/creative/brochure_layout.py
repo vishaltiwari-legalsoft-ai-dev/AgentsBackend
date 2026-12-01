@@ -95,6 +95,7 @@ TYPE: dict[str, tuple[str, float, float, float, float]] = {
 
 _FIT: dict = br.SPEC["fit"]
 _CUT: dict = br.SPEC["thresholds"]
+_LOGO: dict = br.SPEC["logo"]
 
 #: How dark a card's drop shadow gets at its darkest (share of the shadow colour).
 _SHADOW_OPACITY: float = float(br.SPEC["style"]["shadow_opacity"])
@@ -557,6 +558,8 @@ class PhotoSlot:
     over: bool = False             # painted over the page's shapes (it sits in a frame)
     focus: tuple[float, float] = (0.5, 0.5)   # the point kept in view when cropped to the slot
     placement: Optional[str] = None           # where a subject should sit in the frame
+    framing: str = ""                         # how the subject should fill the frame (asked of the image)
+    max_zoom: float = 1.0                     # how far the image may be enlarged to fill the slot with its subject
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -687,7 +690,13 @@ class _Ctx:
 
     def __init__(self, spec: br.PageSpec, theme: Theme, font_loader: br.FontLoader,
                  logo: Optional[Image.Image]) -> None:
-        self.spec, self.theme, self.logo = spec, theme, logo
+        self.spec, self.theme = spec, theme
+        #: Every variant of the brand mark the kit offers, the kit's own choice
+        #: first. ``logo`` is that first one (``None``: the brand has no logo).
+        self.logos: list[Image.Image] = [im for im in (
+            logo if isinstance(logo, (list, tuple)) else [logo]) if im is not None]
+        self.logo: Optional[Image.Image] = self.logos[0] if self.logos else None
+        self._tones: dict[int, RGB] = {}
         self.W, self.H = spec.size
         #: Layout was drawn for a US-Letter-wide page; other widths scale with it.
         self.unit = spec.width_pt / 612.0
@@ -782,13 +791,45 @@ class _Ctx:
         solid, text = br.readable_on(fill, prefer=WHITE, alternate=self.theme.ink)
         return solid, solid, text
 
-    def place_logo(self, lay: PageLayout, box: Box, under: Sequence[RGB]) -> None:
+    def _tone(self, logo: Image.Image) -> RGB:
+        tone = self._tones.get(id(logo))
+        if tone is None:
+            tone = self._tones[id(logo)] = br.logo_tone(logo)
+        return tone
+
+    def logo_for(self, max_w: int, max_h: int, under: Sequence[RGB]) -> Image.Image:
+        """The variant of the brand mark for a space ``max_w`` x ``max_h`` on
+        ``under``: one that can be seen there; where the space is wide enough
+        for it, one that carries the brand's NAME (a wordmark or full logo —
+        an icon alone never stands for the brand when the kit has more); a
+        clean mark rather than one saved on its own coloured tile; and, of
+        those, the one that fills the space best. The kit's own first choice
+        wins a tie."""
+        assert self.logos
+        visible_from = _CUT["logo_visible_contrast"]
+        named_from = _LOGO["wordmark_min_aspect"]
+        wants_name = max_w / float(max(1, max_h)) >= named_from
+
+        def rank(item: tuple[int, Image.Image]) -> tuple:
+            index, logo = item
+            own_tile = logo.split()[3].getextrema()[0] >= 250
+            visible = own_tile or br.worst_contrast(self._tone(logo), under) >= visible_from
+            named = wants_name and logo.width / float(max(1, logo.height)) >= named_from
+            w, h = br.fit_size(logo.size, max_w, max_h)
+            # (A mark on its own coloured tile is a badge: a clean mark is preferred.)
+            return (visible, named, not own_tile, w * h, -index)
+
+        return max(enumerate(self.logos), key=rank)[1]
+
+    def place_logo(self, lay: PageLayout, box: Box, under: Sequence[RGB],
+                   logo: Optional[Image.Image] = None) -> None:
         """The logo at ``box``. A logo that would vanish against what is under
         it (a white mark on a light page) gets a brand-coloured plate."""
-        assert self.logo is not None
-        tone = br.logo_tone(self.logo)
+        logo = logo if logo is not None else self.logo
+        assert logo is not None
+        tone = self._tone(logo)
         # A logo saved on its own solid tile already brings its background.
-        own_tile = self.logo.split()[3].getextrema()[0] >= 250
+        own_tile = logo.split()[3].getextrema()[0] >= 250
         visible = _CUT["logo_visible_contrast"]
         if not own_tile and br.worst_contrast(tone, under) < visible:
             pad = max(2, (box[3] - box[1]) // 3)
@@ -796,7 +837,7 @@ class _Ctx:
                 else self.theme.ink
             lay.ops.append(Op("panel", (box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad),
                               {"fill": fill, "radius": pad}, self.safe))
-        lay.ops.append(Op("logo", box, {"image": self.logo}, self.safe))
+        lay.ops.append(Op("logo", box, {"image": logo}, self.safe))
         lay.logo_box = box
 
 
@@ -1452,9 +1493,10 @@ def _inner_layout(ctx: _Ctx, page: dict, *, continued: bool = False) -> PageLayo
     mx = ctx.inner_body[0]
     rule_x = mx
     if ctx.logo is not None:
-        lw, lh = br.fit_size(ctx.logo.size, ctx.pt(96), ctx.foot_h)
+        mark = ctx.logo_for(ctx.pt(96), ctx.foot_h, (ctx.theme.page_tint,))
+        lw, lh = br.fit_size(mark.size, ctx.pt(96), ctx.foot_h)
         ly = ctx.foot_y + (ctx.foot_h - lh) // 2
-        ctx.place_logo(lay, (mx, ly, mx + lw, ly + lh), (ctx.theme.page_tint,))
+        ctx.place_logo(lay, (mx, ly, mx + lw, ly + lh), (ctx.theme.page_tint,), mark)
         rule_x = mx + lw + ctx.pt(12)
     ry = ctx.foot_y + ctx.foot_h // 2
     lay.ops.append(Op("panel", (rule_x, ry, ctx.W - mx, ry + max(1, ctx.pt(0.75))),
@@ -1683,7 +1725,8 @@ def _photo_slot(template: str, box: Box, fallback, *, fade_px: int = 0,
     return PhotoSlot(id=spec["id"], kind=spec["kind"], box=box, source=spec["source"],
                      fallback=tuple(fallback), fade_edge=spec.get("fade_edge") or "",
                      fade_px=fade_px, focus=(float(fx), float(fy)),
-                     placement=spec.get("placement"), **more)
+                     placement=spec.get("placement"), framing=str(spec.get("framing") or ""),
+                     max_zoom=float(spec.get("max_zoom") or 1.0), **more)
 
 
 def _contact_uri(key: str, value: str) -> Optional[str]:
@@ -1728,9 +1771,10 @@ def _t_cover(page: dict, ctx: _Ctx) -> list[PageLayout]:
     width = ctx.W - 2 * mx
     logo_top, logo_h = ctx.pt(38), ctx.pt(46)     # reserved with or without a logo
     if ctx.logo is not None:
-        lw, lh = br.fit_size(ctx.logo.size, ctx.pt(190), logo_h)
+        mark = ctx.logo_for(ctx.pt(190), logo_h, (WHITE, soft))
+        lw, lh = br.fit_size(mark.size, ctx.pt(190), logo_h)
         lx, ly = (ctx.W - lw) // 2, logo_top + (logo_h - lh) // 2
-        ctx.place_logo(lay, (lx, ly, lx + lw, ly + lh), (WHITE, soft))
+        ctx.place_logo(lay, (lx, ly, lx + lw, ly + lh), (WHITE, soft), mark)
     zone_top = logo_top + logo_h + ctx.pt(18)
     zone_bottom = slot_top - ctx.pt(2)            # type stays clear of the photo's fade
     avail = zone_bottom - zone_top
@@ -1789,9 +1833,10 @@ def _t_cta_contact(page: dict, ctx: _Ctx) -> list[PageLayout]:
     width = ctx.W - 2 * mx
     logo_top, logo_h = band_h + ctx.pt(8), ctx.pt(38)   # reserved with or without a logo
     if ctx.logo is not None:
-        lw, lh = br.fit_size(ctx.logo.size, ctx.pt(170), logo_h)
+        mark = ctx.logo_for(ctx.pt(170), logo_h, ctx.on_page)
+        lw, lh = br.fit_size(mark.size, ctx.pt(170), logo_h)
         lx, ly = (ctx.W - lw) // 2, logo_top + (logo_h - lh) // 2
-        ctx.place_logo(lay, (lx, ly, lx + lw, ly + lh), ctx.on_page)
+        ctx.place_logo(lay, (lx, ly, lx + lw, ly + lh), ctx.on_page, mark)
     zone_top = logo_top + logo_h + ctx.pt(16)
     avail = ctx.H - ctx.pt(44) - zone_top
 
@@ -2280,9 +2325,10 @@ def _t_flyer(page: dict, ctx: _Ctx) -> list[PageLayout]:
         background = ctx.inner_bg
     lay = _new_layout(ctx, page, background)
     if ctx.logo is not None:
-        lw, lh = br.fit_size(ctx.logo.size, ctx.pt(180), logo_h)
+        mark = ctx.logo_for(ctx.pt(180), logo_h, (WHITE, th.page_tint))
+        lw, lh = br.fit_size(mark.size, ctx.pt(180), logo_h)
         lx, ly = (ctx.W - lw) // 2, logo_top + (logo_h - lh) // 2
-        ctx.place_logo(lay, (lx, ly, lx + lw, ly + lh), (WHITE, th.page_tint))
+        ctx.place_logo(lay, (lx, ly, lx + lw, ly + lh), (WHITE, th.page_tint), mark)
 
     def put(group: _Group, x: int, y: int) -> None:
         group.translate(x, y)
@@ -2419,14 +2465,18 @@ def layout_brochure(pages: Sequence[dict], *, spec: br.PageSpec, palette: Option
 
     ``font_loader(size_px, role)`` returns the brand's font for a role
     ("heading" | "strong" | "body"). ``logo`` is the brand logo (bytes or an
-    image) or ``None``; it is drawn where the layout reserves room for it and
-    never changes where anything else goes.
+    image), a list of its variants (the kit's own choice first — each place a
+    logo goes then gets the variant that suits it, see ``_Ctx.logo_for``) or
+    ``None``; it is drawn where the layout reserves room for it and never
+    changes where anything else goes.
 
     Returns one :class:`PageLayout` per rendered page — more than ``pages``
     when content continued onto further pages. Raises
     :class:`BrochurePlanError` (a page with nothing to show, too many pages) or
     :class:`BrochureFitError` (copy that cannot fit at the minimum size)."""
-    ctx = _Ctx(spec, Theme.from_palette(palette), font_loader, br.load_logo(logo))
+    variants = logo if isinstance(logo, (list, tuple)) else [logo]
+    ctx = _Ctx(spec, Theme.from_palette(palette), font_loader,
+               [im for im in (br.load_logo(item) for item in variants) if im is not None])
     layouts: list[PageLayout] = []
     for page in pages:
         layouts.extend(_TEMPLATES[page["template"]](page, ctx))
@@ -2511,11 +2561,15 @@ def fit_report(pages: Sequence[dict], *, spec: br.PageSpec, palette: Optional[di
 # --------------------------------------------------------------------------- #
 
 def render_layout(layout: PageLayout, *, photo: object = None,
+                  subject: Optional[Sequence[float]] = None,
                   draw_text: bool = True) -> Image.Image:
     """Paint one page. ``photo`` (bytes or an image) fills the page's photo
     slot when it has one; without it — or if it cannot be decoded — the slot
-    shows the brand ramp. ``draw_text=False`` paints everything except the
-    type (what is *under* the text — used to audit contrast)."""
+    shows the brand ramp. ``subject`` says where the picture is inside a
+    pipeline image (``brochure_render.subject_extent``): the slot is then
+    filled with the subject, and no foundation is left as a wash between it
+    and the page. ``draw_text=False`` paints everything except the type (what
+    is *under* the text — used to audit contrast)."""
     canvas = br.gradient_image(layout.spec.size, layout.background)
     slot = layout.photo
 
@@ -2523,7 +2577,8 @@ def render_layout(layout: PageLayout, *, photo: object = None,
         img = br.decode_image(photo)
         if img is not None:
             br.paste_photo(canvas, slot.box, img, fade_edge=slot.fade_edge, fade_px=slot.fade_px,
-                           radius=slot.radius, focus=slot.focus)
+                           radius=slot.radius, focus=slot.focus, subject=subject,
+                           max_zoom=slot.max_zoom)
         else:
             br.fill_gradient(canvas, slot.box, slot.fallback, radius=slot.radius)
 

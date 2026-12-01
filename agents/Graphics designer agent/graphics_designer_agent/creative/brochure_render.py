@@ -17,12 +17,13 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional, Sequence
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageStat
 
 RGB = tuple[int, int, int]
 Box = tuple[int, int, int, int]
@@ -67,7 +68,7 @@ def spec_table(section: dict) -> dict:
 #: The sections ``render_spec.json`` must have.
 _SPEC_SECTIONS = ("output", "page_sizes", "default_page_size", "documents", "image_sources",
                   "photo_slots", "flyer", "fit", "thresholds", "style", "neutral_palette",
-                  "type_scale")
+                  "type_scale", "logo")
 _FONT_ROLES = ("heading", "strong", "body")
 
 
@@ -150,7 +151,7 @@ def validate_spec(spec: object, where: str = "render_spec.json") -> dict:
         fail("image_sources", "names no source")
     for name, source in sources.items():
         stages = source.get("stages") if isinstance(source, dict) else None
-        if not isinstance(stages, list) or not stages or stages != list(range(1, len(stages) + 1)):
+        if not isinstance(stages, list) or stages != list(range(1, len(stages) + 1)):
             fail(f"image_sources.{name}.stages", f"must run 1, 2, ... with no gap (it is {stages!r}): "
                                                  "a later stage is built on the earlier ones")
 
@@ -202,6 +203,10 @@ def validate_spec(spec: object, where: str = "render_spec.json") -> dict:
             point(slot["focus_beside"], f"{path}.focus_beside")
         if slot.get("placement") is not None and not isinstance(slot["placement"], str):
             fail(f"{path}.placement", "must be a placement name or null")
+        if "framing" in slot and not isinstance(slot["framing"], str):
+            fail(f"{path}.framing", "must be text")
+        if "max_zoom" in slot:
+            number(slot, path, "max_zoom", lo=1.0, hi=4.0)
         for key in slot:
             if key.endswith("_share"):
                 number(slot, path, key, lo=0.01, hi=1.0)
@@ -247,6 +252,17 @@ def validate_spec(spec: object, where: str = "render_spec.json") -> dict:
     number(cuts, "thresholds", "button_visible_contrast", lo=1.0, hi=21.0)
     number(cuts, "thresholds", "page_tint_luminance", lo=0.0, hi=1.0)
     number(cuts, "thresholds", "light_stop_luminance", lo=0.0, hi=1.0)
+    number(cuts, "thresholds", "subject_difference", lo=1, hi=255)
+    number(cuts, "thresholds", "subject_min_share", lo=0.0, hi=1.0)
+    number(cuts, "thresholds", "subject_full_share", lo=0.0, hi=1.0)
+    number(cuts, "thresholds", "subject_full_width_share", lo=0.0, hi=1.0)
+
+    logo = section(spec, "", "logo")
+    number(logo, "logo", "wordmark_min_aspect", lo=1.0)
+    number(logo, "logo", "max_variants", lo=1, whole=True)
+    number(logo, "logo", "flat_background_luminance", lo=0.0, hi=1.0)
+    number(logo, "logo", "flat_background_tolerance", lo=0, hi=255)
+    number(logo, "logo", "flat_background_border_share", lo=0.5, hi=1.0)
 
     style = section(spec, "", "style")
     number(style, "style", "shadow_opacity", lo=0.0, hi=1.0)
@@ -588,31 +604,122 @@ def cover_crop(im: Image.Image, size: tuple[int, int],
     return im.crop((x0, y0, x0 + w, y0 + h))
 
 
+def subject_extent(foundation: object, image: object) -> Optional[tuple[float, float, float, float]]:
+    """Where the SUBJECT of a pipeline image is, as ``(x0, y0, x1, y1)`` in
+    0..1 of the frame: the part of the stage-2 ``image`` that differs from the
+    stage-1 ``foundation`` it was composited on. The pipeline's stage 2 always
+    keeps the foundation around its subject, so this is what tells a slot which
+    part of the image is picture and which is only the brand background.
+
+    ``None`` when it cannot be told: an image that is not the foundation's
+    shape, no difference to speak of, or a difference over nearly the whole
+    frame (the image is all picture — there is nothing to crop to)."""
+    base, top = decode_image(foundation), decode_image(image)
+    if base is None or top is None:
+        return None
+    if abs((base.width / base.height) / (top.width / top.height) - 1.0) > 0.03:
+        return None
+    cut = SPEC["thresholds"]
+    w = 256
+    h = max(8, round(w * top.height / top.width))
+
+    def small(im: Image.Image) -> Image.Image:
+        return im.resize((w, h), Image.BILINEAR).filter(ImageFilter.GaussianBlur(1.5))
+
+    r, g, b = ImageChops.difference(small(base), small(top)).split()
+    level = int(cut["subject_difference"])
+    mask = ImageChops.lighter(ImageChops.lighter(r, g), b).point(lambda v: 255 if v > level else 0)
+    mask = mask.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(5))     # drop specks
+    box = mask.getbbox()
+    if not box:
+        return None
+    if mask.histogram()[255] / float(w * h) < cut["subject_min_share"]:
+        return None
+    x0, y0, x1, y1 = box
+    if (x1 - x0) * (y1 - y0) / float(w * h) >= cut["subject_full_share"]:
+        return None
+    return (x0 / w, y0 / h, x1 / w, y1 / h)
+
+
+def crop_to_subject(im: Image.Image, size: tuple[int, int],
+                    subject: Sequence[float], max_zoom: float = 1.0, headroom: int = 0,
+                    ) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    """Scale-to-fill ``size``, then enlarge — by at most ``max_zoom`` — until
+    the subject (``(x0, y0, x1, y1)`` in 0..1 of ``im``) fills the slot's
+    height less ``headroom`` pixels (the room a faded edge needs, so the fade
+    need not fall on the subject), and crop around the subject (a subject that
+    stands on the image's bottom edge stays on the slot's bottom edge). Returns
+    the crop and the subject's box inside it, in pixels."""
+    w, h = max(1, int(size[0])), max(1, int(size[1]))
+    sx0, sy0, sx1, sy1 = (max(0.0, min(1.0, float(v))) for v in subject)
+    fill = max(w / im.width, h / im.height)
+    sub_h = max(1.0, (sy1 - sy0) * im.height * fill)
+    zoom = min(max(1.0, float(max_zoom)), max(1.0, max(1, h - max(0, int(headroom))) / sub_h))
+    scale = fill * zoom
+    big = im.resize((max(w, round(im.width * scale)), max(h, round(im.height * scale))), Image.LANCZOS)
+    left = int(round((sx0 + sx1) / 2.0 * big.width - w / 2.0))
+    if sy1 >= 0.97:
+        top = int(round(sy1 * big.height - h))
+    else:
+        top = int(round((sy0 + sy1) / 2.0 * big.height - h / 2.0))
+    left = max(0, min(big.width - w, left))
+    top = max(0, min(big.height - h, top))
+    placed = (int(sx0 * big.width) - left, int(sy0 * big.height) - top,
+              int(math.ceil(sx1 * big.width)) - left, int(math.ceil(sy1 * big.height)) - top)
+    return big.crop((left, top, left + w, top + h)), placed
+
+
 def paste_photo(canvas: Image.Image, box: Box, photo: Image.Image, *,
                 fade_edge: Optional[str] = None, fade_px: int = 0, radius: int = 0,
-                focus: tuple[float, float] = (0.5, 0.5)) -> None:
-    """Paint ``photo`` into ``box`` (cover-cropped around ``focus``).
+                focus: tuple[float, float] = (0.5, 0.5),
+                subject: Optional[Sequence[float]] = None, max_zoom: float = 1.0) -> None:
+    """Paint ``photo`` into ``box``.
+
+    Without ``subject`` it is cover-cropped around ``focus``. With ``subject``
+    (where the picture is inside a pipeline image — see :func:`subject_extent`)
+    it is cropped so the SUBJECT fills the slot (:func:`crop_to_subject`), not
+    the brand foundation around it.
+
     ``fade_edge`` ("top" or "bottom") dissolves that edge into whatever is
-    already on the canvas over ``fade_px`` pixels, so the photo has no hard
-    seam against the page; ``radius`` rounds the corners instead (a photo set
-    as a card)."""
+    already on the canvas over ``fade_px`` pixels, so the image has no hard
+    seam against the page — and that is the ONLY place it fades. With a
+    ``subject`` nothing of the image is painted before the fade, and where the
+    fade sits depends on what the subject is. A scene from edge to edge of the
+    slot: the fade BEGINS where the scene begins (its own first rows come in
+    softly) — foundation left between the faded edge and the scene would read
+    as a wash of colour on the page. A subject narrower than the slot stands
+    in front of the foundation, which is its backdrop on both sides anyway:
+    the fade is laid over that backdrop and ENDS where the subject begins, so
+    the subject itself is never faded. ``radius`` rounds the corners instead
+    (an image set as a card)."""
     x0, y0, x1, y1 = (int(v) for v in box)
     w, h = x1 - x0, y1 - y0
     if w <= 0 or h <= 0:
         return
-    img = cover_crop(photo, (w, h), focus)
+    placed = None
     fade_px = max(0, min(int(fade_px), h))
+    if subject is not None:
+        img, placed = crop_to_subject(photo, (w, h), subject, max_zoom,
+                                      headroom=fade_px if fade_edge in ("top", "bottom") else 0)
+    else:
+        img = cover_crop(photo, (w, h), focus)
     if fade_edge not in ("top", "bottom") or fade_px == 0:
         if radius > 0:
             canvas.paste(img, (x0, y0), _rounded_mask(w, h, radius))
         else:
             canvas.paste(img, (x0, y0))
         return
+    # Rows from the faded edge inward: transparent up to ``start``, then the ramp.
+    start = 0
+    if placed is not None:
+        edge = placed[1] if fade_edge == "top" else h - placed[3]
+        scene = (min(w, placed[2]) - max(0, placed[0])) >= SPEC["thresholds"]["subject_full_width_share"] * w
+        start = max(0, min(h - fade_px, edge if scene else edge - fade_px))
     column = Image.new("L", (1, h), 255)
     px = column.load()
-    for i in range(fade_px):
+    for i in range(start + fade_px):
         # Smoothstep: no visible start or end to the ramp.
-        t = i / max(1, fade_px - 1)
+        t = max(0.0, (i - start) / max(1, fade_px - 1))
         a = int(round(255 * (t * t * (3 - 2 * t))))
         px[0, i if fade_edge == "top" else h - 1 - i] = a
     canvas.paste(img, (x0, y0), column.resize((w, h), Image.NEAREST))
@@ -753,15 +860,66 @@ def draw_icon(canvas: Image.Image, kind: str, box: Box, color: RGB) -> None:
 # Logo
 # --------------------------------------------------------------------------- #
 
+def key_flat_background(logo: Image.Image) -> Image.Image:
+    """A logo bitmap saved on a flat near-white box → the same mark with that
+    box made transparent, so it does not sit on a white rectangle when the
+    page behind it is not white. Only the background CONNECTED to the border
+    goes (white inside the mark stays), and only when the bitmap has no
+    transparency of its own and its border really is one flat light colour
+    (the spec's ``logo.flat_background_*``); anything else comes back as is."""
+    im = logo.convert("RGBA")
+    if im.split()[3].getextrema()[0] < 250:
+        return im
+    cfg = SPEC["logo"]
+    tol = int(cfg["flat_background_tolerance"])
+    rgb = im.convert("RGB")
+    w, h = rgb.size
+    border = []
+    for edge in ((0, 0, w, 1), (0, h - 1, w, h), (0, 0, 1, h), (w - 1, 0, w, h)):
+        raw = rgb.crop(edge).tobytes()
+        border.extend(tuple(raw[i:i + 3]) for i in range(0, len(raw), 3))
+    bg = tuple(sorted(px[i] for px in border)[len(border) // 2] for i in range(3))
+    flat = sum(1 for px in border if max(abs(px[i] - bg[i]) for i in range(3)) <= tol)
+    if flat / float(len(border)) < cfg["flat_background_border_share"] \
+            or relative_luminance(bg) < cfg["flat_background_luminance"]:
+        return im
+    # The connected background, found on a small copy (a flood fill at full size is slow).
+    k = min(1.0, 512.0 / max(w, h))
+    small = rgb.resize((max(2, round(w * k)), max(2, round(h * k))), Image.BILINEAR)
+    marker = (255, 0, 255) if max(abs(bg[i] - (255, 0, 255)[i]) for i in range(3)) > 60 else (0, 255, 0)
+    sw, sh = small.size
+    seeds = {(x, y) for x in range(0, sw, max(1, sw // 12)) for y in (0, sh - 1)} \
+        | {(x, y) for y in range(0, sh, max(1, sh // 12)) for x in (0, sw - 1)}
+    for seed in sorted(seeds):
+        px = small.getpixel(seed)
+        if px != marker and max(abs(px[i] - bg[i]) for i in range(3)) <= tol:
+            ImageDraw.floodfill(small, seed, marker, thresh=tol * 3)
+    mr, mg, mb = ImageChops.difference(small, Image.new("RGB", small.size, marker)).split()
+    region = ImageChops.lighter(ImageChops.lighter(mr, mg), mb).point(lambda v: 255 if v == 0 else 0)
+    region = region.filter(ImageFilter.MaxFilter(3)).resize((w, h), Image.BILINEAR)
+    # Inside that region a pixel is as opaque as it is far from the background colour,
+    # so the mark's anti-aliased edge stays soft; everywhere else it is untouched.
+    r, g, b = ImageChops.difference(rgb, Image.new("RGB", (w, h), bg)).split()
+    away = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    soft = max(1, tol * 3)
+    keyed = away.point(lambda v: 0 if v <= tol else min(255, (v - tol) * 255 // soft))
+    alpha = Image.composite(keyed, Image.new("L", (w, h), 255), region.point(lambda v: 255 if v > 127 else 0))
+    out = im.copy()
+    out.putalpha(alpha)
+    return out
+
+
 def load_logo(data: object) -> Optional[Image.Image]:
     """Logo bytes → RGBA image trimmed to its visible pixels (a wordmark saved
-    on a big transparent square would otherwise render tiny). ``None`` when
-    there is no logo or it cannot be decoded."""
+    on a big transparent square would otherwise render tiny), with a flat
+    near-white box behind the mark made transparent
+    (:func:`key_flat_background`). ``None`` when there is no logo or it cannot
+    be decoded."""
     if data is None:
         return None
     try:
         im = data if isinstance(data, Image.Image) else Image.open(io.BytesIO(data))
-        im = im.convert("RGBA")
+        im = key_flat_background(im.convert("RGBA"))
     except Exception:  # noqa: BLE001 - an unreadable logo is "no logo"
         return None
     bbox = im.split()[3].getbbox()

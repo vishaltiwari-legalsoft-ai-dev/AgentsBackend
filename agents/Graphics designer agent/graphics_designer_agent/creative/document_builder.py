@@ -635,14 +635,17 @@ def _one_clause(text: Any) -> str:
     return re.sub(r"\s*[.;]+\s*", ", ", str(text or "").strip()).strip(" ,")
 
 
-def _photo_subject(scene: Any, style_note: str = "") -> Optional[str]:
-    """The Stage-2 subject for a document's photo: the plan's own scene plus the
-    guard clauses (and the house-style note, when there is one). ``None`` when
+def _photo_subject(scene: Any, style_note: str = "", framing: str = "") -> Optional[str]:
+    """The Stage-2 subject for a document's photo: the plan's own scene, how it
+    should fill the frame (the slot's ``framing`` text from the spec), the
+    guard clauses, and the house-style note when there is one. ``None`` when
     the plan names no scene — the backbone then uses the brand's own subject."""
     scene = _one_clause(scene)
     if not scene:
         return None
     parts = [scene, "hero-grade, high production value", _BG_GUARD]
+    if framing:
+        parts.append(_one_clause(framing))
     if style_note:
         parts.append(f"house style: {_one_clause(style_note)}")
     return ", ".join(parts)
@@ -720,7 +723,8 @@ def _run_scene(pipeline: Any, run: Optional[dict], want: dict) -> dict:
     scene = want["scene"]
     style_note = _study_brand_brochures(want["brand_id"]) if str(scene or "").strip() else ""
     pipeline.establish_base(want["brand_id"], want["shape"], user_id=want["user_id"],
-                            foundation=run, subject=_photo_subject(scene, style_note),
+                            foundation=run,
+                            subject=_photo_subject(scene, style_note, want["framing"]),
                             subject_placement=want["placement"])
     return run
 
@@ -808,7 +812,14 @@ def _document_images(layouts: list, pack: Any, *, owner: Any = None,
         records[sid] = {**(dict(source) if isinstance(source, dict) and source.get("kind")
                            else {"kind": "supplied", "reason": _SUPPLIED_REASON}),
                         "reused": True}
-    missing = [sid for sid in slots if sid not in images]
+    # A slot whose source takes no pipeline stage is not an image at all: the
+    # renderer paints it from the kit's own colours. Nothing to supply, generate,
+    # store or pass back — it has no record, and its page reports no photo slot.
+    drawn = [sid for sid in slots if not _source_stages(slots[sid][0].source)]
+    for sid in drawn:
+        images.pop(sid, None)
+        records.pop(sid, None)
+    missing = [sid for sid in slots if sid not in images and sid not in drawn]
     if not missing:
         return images, records, 0
 
@@ -831,7 +842,8 @@ def _document_images(layouts: list, pack: Any, *, owner: Any = None,
     lead_slot, lead_page = slots[max(missing, key=lambda sid: len(stages[sid]))]
     want = {"brand_id": getattr(pack, "id", None), "user_id": user_id,
             "shape": "%d:%d" % lead_slot.shape,     # generated at the nearest ratio the backbone accepts
-            "scene": lead_page.get("bg"), "placement": lead_slot.placement}
+            "scene": lead_page.get("bg"), "placement": lead_slot.placement,
+            "framing": lead_slot.framing}
     run: Optional[dict] = None
     calls = 0
     failed_at: Optional[int] = None         # the first stage that did not produce an image
@@ -863,6 +875,14 @@ def _document_images(layouts: list, pack: Any, *, owner: Any = None,
         if data:
             images[sid] = data
             records[sid] = _image_record(run, shown, slots[sid][0].source)
+            if shown > 1:
+                # A later stage is composited ON the foundation and still contains it. Where
+                # the picture is inside the image is recorded, so the slot is filled with the
+                # subject — and a rebuild from the stored image treats it the same way.
+                extent = brochure_render.subject_extent(
+                    getattr(pipeline, _STAGE_STEPS[1][1])(run), data)
+                if extent:
+                    records[sid]["subject_box"] = [round(v, 4) for v in extent]
         else:
             records[sid] = {"kind": "stand_in", "reason": reason}
     return images, records, calls
@@ -965,6 +985,29 @@ def _brochure_logo(pack: Any) -> Optional[bytes]:
     except Exception:  # noqa: BLE001
         logger.warning("brochure: bundled brand logo unreadable", exc_info=True)
     return None
+
+
+def _brochure_logo_variants(pack: Any) -> list[bytes]:
+    """The other variants of the brand mark the kit ships (wordmark, stacked,
+    icon, light and dark versions) — the files of ``pack.logo_dir``, in name
+    order, at most the spec's ``logo.max_variants``. The layout picks, per
+    place, the one that suits it; the kit's own chosen logo
+    (:func:`_brochure_logo`) stays first in line. ``[]`` when the kit has none."""
+    folder = getattr(pack, "logo_dir", None)
+    out: list[bytes] = []
+    try:
+        if folder is None or not folder.is_dir():
+            return out
+        chosen = getattr(pack, "logo_path", None)
+        for path in sorted(folder.iterdir()):
+            if len(out) >= int(brochure_render.SPEC["logo"]["max_variants"]):
+                break
+            if path.suffix.lower() in (".png", ".webp", ".jpg", ".jpeg") and path != chosen \
+                    and path.is_file():
+                out.append(path.read_bytes())
+    except Exception:  # noqa: BLE001 - variants are a nicety; the chosen logo still stands
+        logger.warning("brochure: brand logo variants unreadable", exc_info=True)
+    return out
 
 
 # --- brochure + flyer build -------------------------------------------------- #
@@ -1194,7 +1237,11 @@ def _design_document(kind: str, plan: dict[str, Any], pack: Any, spent: dict, *,
     pages = _DOCUMENTS[kind]["compose"](plan)
     spec = _document_page_spec(kind, plan, page_size)
     font_loader, font_state = _brochure_font_loader(pack)
-    logo = _brochure_logo(pack) if logo_png is _AUTO else logo_png
+    if logo_png is _AUTO:
+        chosen = _brochure_logo(pack)
+        logo: Any = [chosen, *_brochure_logo_variants(pack)] if chosen else None
+    else:
+        logo = logo_png
     palette = _brand_palette(pack)
     layouts = brochure_layout.layout_brochure(
         pages, spec=spec, palette=palette, font_loader=font_loader, logo=logo)
@@ -1214,14 +1261,15 @@ def _design_document(kind: str, plan: dict[str, Any], pack: Any, spent: dict, *,
     for i, layout in enumerate(layouts):
         slot = layout.photo
         photo = decoded.get(slot.id) if slot is not None else None
-        image = brochure_layout.render_layout(layout, photo=photo)
+        record = dict(records[slot.id]) if slot is not None and slot.id in records else None
+        image = brochure_layout.render_layout(
+            layout, photo=photo, subject=(record or {}).get("subject_box"))
         assembled.append((brochure_render.to_jpeg(image, quality=_PDF_JPEG_QUALITY), layout))
         preview: Artifact = (
             f"page-{i + 1:02d}.jpg",
             brochure_render.to_jpeg(image, quality=_PREVIEW_JPEG_QUALITY, max_w=_PREVIEW_MAX_W),
             "image/jpeg")
         previews.append(preview)
-        record = dict(records[slot.id]) if slot is not None else None
         flags: list[dict] = []
         if layout.text_shrunk:
             flags.append(_flag("text_shrunk"))
@@ -1229,13 +1277,12 @@ def _design_document(kind: str, plan: dict[str, Any], pack: Any, spent: dict, *,
             flags.append(_flag("no_logo"))
         if palette["neutral"]:
             flags.append(_flag("no_brand_gradient"))
-        if record is not None and (photo is None or record.get("stand_in")
-                                   or record["kind"] == "stand_in"):
+        if record is not None and (record.get("stand_in") or record["kind"] == "stand_in"):
             flags.append(_flag("stand_in_image", record.get("reason")))
         page_records.append({
             "index": i + 1, "plan_index": layout.plan_index, "template": layout.template,
             "title": layout.title, "continued": layout.continued,
-            "photo_slot": slot.id if slot is not None else None, "image": record,
+            "photo_slot": slot.id if record is not None else None, "image": record,
             "flags": flags, "preview": preview})
         if on_page:
             try:
@@ -1294,8 +1341,9 @@ def artifact_pages(art: Artifact) -> list[dict]:
     ``plan_index`` (0 = the cover, or the flyer; 1..n = the plan's ``pages`` in
     order — a continuation page carries the index of the page it continues),
     ``template``, ``title``, ``continued``, ``photo_slot`` (the id of the
-    page's image slot — ``"cover"`` | ``"closing"`` | ``"flyer"`` — or
-    ``None``), ``image`` (where that image came from: ``{"kind": "photo" |
+    page's IMAGE slot — ``"cover"`` | ``"flyer"`` … — or ``None``: a page with
+    no slot, or one whose band the renderer draws from the kit's colours, has
+    no image to store or pass back), ``image`` (where that image came from: ``{"kind": "photo" |
     "brand_background", "gd_run_id", "stage", "attempt", "model", "provider"}``,
     or ``{"kind": "stand_in", "reason"}``; ``None`` without a slot), ``flags``
     (``[{"code", "message"}]`` with codes ``text_shrunk`` | ``no_logo`` |
