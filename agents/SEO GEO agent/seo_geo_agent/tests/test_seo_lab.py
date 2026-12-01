@@ -1112,7 +1112,12 @@ def test_a_missing_topic_the_blog_plan_carries_points_at_its_place():
 # an authenticated route. ``gsc_connect`` (conftest) configures the client,
 # turns on only this module's online switch and swaps in an in-memory store.
 
-TOKENS = {"refresh_token": "r1", "access_token": "a1", "scope": gsc_oauth.SCOPE}
+#: A plaintext that no stored field can contain by chance: "/" and "~" are
+#: outside the base64url alphabet of a Fernet token, and no other grant field
+#: carries this string. (A 2-char "r1" turned up inside random ciphertext in
+#: ~2% of runs, failing the "never stored in plaintext" check spuriously.)
+REFRESH_TOKEN = "1//refresh-token~plaintext~must-never-be-stored"
+TOKENS = {"refresh_token": REFRESH_TOKEN, "access_token": "a1", "scope": gsc_oauth.SCOPE}
 OWNED = [{"siteUrl": "sc-domain:x.com", "permissionLevel": "siteOwner"}]
 
 
@@ -1145,8 +1150,13 @@ def test_a_tampered_state_is_refused(gsc_connect):
     import json
 
     token = gsc_oauth.make_state("berry", "user-a")
+    # one hex digit of the signature changed to a DIFFERENT hex digit: the
+    # signature covers a random nonce, so overwriting with a fixed value is a
+    # no-op whenever the signature already ends in it (1 run in 256 for "00")
+    tampered = token[:-1] + ("1" if token[-1] == "0" else "0")
+    assert tampered != token
     with _refused(gsc_oauth.STATE_INVALID):
-        gsc_oauth.read_state(token[:-2] + "00", user_id="user-a")
+        gsc_oauth.read_state(tampered, user_id="user-a")
     # a different brand in the body, old signature kept
     body, sig = token.removeprefix("gsc.").split(".")
     claims = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
@@ -1286,6 +1296,7 @@ def _verified(brand_id="b", user_id="user-a"):
 
 def test_complete_stores_the_token_sealed_with_who_connected_it(gsc_connect, monkeypatch):
     import json
+    import string
 
     monkeypatch.setattr(gsc_oauth, "_exchange", lambda code: dict(TOKENS))
     monkeypatch.setattr(gsc_oauth, "_sites", lambda tok: OWNED)
@@ -1298,8 +1309,10 @@ def test_complete_stores_the_token_sealed_with_who_connected_it(gsc_connect, mon
     assert set(view) == {"property", "connected_by", "connected_at"}  # never a token
 
     doc = gsc_connect.store["b"]
-    assert "refresh_token" not in doc and "r1" not in json.dumps(doc)
-    assert gsc_connect.fernet.decrypt(doc["refresh_token_enc"].encode()).decode() == "r1"
+    # the plaintext check is exact only while the plaintext cannot be base64url
+    assert not set(REFRESH_TOKEN) <= set(string.ascii_letters + string.digits + "-_=")
+    assert "refresh_token" not in doc and REFRESH_TOKEN not in json.dumps(doc)
+    assert gsc_connect.fernet.decrypt(doc["refresh_token_enc"].encode()).decode() == REFRESH_TOKEN
     assert doc["connected_by_user_id"] == "user-a"
 
     assert gsc_oauth.connection("b") == view
