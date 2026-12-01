@@ -1369,7 +1369,8 @@ def test_disconnect_revokes_at_google_then_clears_and_says_whether_google_confir
 
 
 def test_disconnect_with_an_unopenable_or_missing_token_still_clears_and_says_false(connected, monkeypatch):
-    monkeypatch.setattr(gmail_oauth, "open_", lambda sealed: (_ for _ in ()).throw(RevokedGrant("rotated")))
+    monkeypatch.setattr(gmail_oauth, "open_", lambda sealed: (_ for _ in ()).throw(
+        gmail_oauth.SealedTokenUnreadable("rotated")))
     monkeypatch.setattr(gmail_oauth, "revoke", lambda token: pytest.fail("nothing to revoke"))
     assert pipeline.disconnect(UID).google_revoked is False
     assert pipeline.disconnect(UID).google_revoked is False  # now there is no token at all
@@ -4757,3 +4758,43 @@ def test_the_stores_build_is_merged_in_so_writes_during_the_read_survive(monkeyp
         {"user_id": UID, "message_id": "s", "kind": "sent", "thread_id": "t1",
          "received_at": "2026-09-18T09:30:00+05:30"},
     ]
+
+
+
+# --------------------------------------------------------------------------- #
+# Pinned 2026-12-01: only a genuine revoke costs the connection. A token this
+# server's key cannot open, Workspace reauth, or Google unreachable is a
+# failed poll that keeps the sealed token and stays connected; a revoke is
+# logged with Google's code.
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("raised", [
+    gmail_oauth.SealedTokenUnreadable("The stored Gmail connection cannot be opened. Nothing was disconnected."),
+    gmail_oauth.TokenRefreshFailed("Google wants this account to sign in again — connect again."),
+    gmail_oauth.TokenRefreshFailed("Google could not be reached for an access token."),
+])
+def test_a_failure_that_is_not_a_revoke_keeps_the_connection_and_its_token(
+    raised, connected, mailbox, sheet, monkeypatch
+):
+    monkeypatch.setattr(pipeline, "_credentials", lambda doc: (_ for _ in ()).throw(raised))
+    mailbox.history_added = ["m1"]
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    doc = connected.connections[UID]
+    assert report.ok is False and report.error == str(raised)
+    assert doc["gmail"]["connected"] is True and doc["gmail"]["revoked_at"] is None
+    assert doc["refresh_token_enc"] == "sealed", "the sealed token is kept"
+    assert doc["last_poll"]["ok"] is False and doc["last_poll"]["error"] == str(raised)
+    assert pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5)).skipped is None, "still polled"
+
+
+def test_a_genuine_revoke_is_logged_with_googles_code(connected, mailbox, sheet, monkeypatch, caplog):
+    def revoked(doc):
+        raise RevokedGrant("Google no longer honours this Gmail connection — connect again.",
+                           google_error="invalid_grant/Token has been expired or revoked.")
+    monkeypatch.setattr(pipeline, "_credentials", revoked)
+    with caplog.at_level(_logging.WARNING, logger="agentos.inbox.pipeline"):
+        report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.ok is False and connected.connections[UID]["gmail"]["connected"] is False
+    line = next(r.getMessage() for r in caplog.records if "marked revoked" in r.getMessage())
+    assert "google_error=invalid_grant/Token has been expired or revoked." in line
+    assert pipeline.user_label(UID) in line and UID not in caplog.text

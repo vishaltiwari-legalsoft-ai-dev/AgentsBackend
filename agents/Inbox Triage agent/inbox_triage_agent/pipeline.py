@@ -86,7 +86,9 @@ from app.services import firestore_repo
 
 from . import gmail_client, gmail_oauth, sheet_writer, summarise, user_label, worktree
 from .gmail_client import GmailUnavailable, HistoryExpired, MessageGone
-from .gmail_oauth import ExchangeFailed, RevokedGrant, TokenKeyMissing, TokenRefreshFailed
+from .gmail_oauth import (
+    ExchangeFailed, RevokedGrant, SealedTokenUnreadable, TokenKeyMissing, TokenRefreshFailed,
+)
 from .sheet_layout import RowFacts, agent_values, parse_sheet_ref, sheet_url
 from .sheet_writer import (
     CHECK_MR_SOURCE, CHECK_OK, ORDER_BLOCKED, ORDER_FILTERED, ORDER_RETRY_SECONDS,
@@ -682,7 +684,7 @@ def _revoke_stored_grant(doc: dict) -> bool:
         return False
     try:
         plain = gmail_oauth.open_(str(sealed))
-    except (RevokedGrant, TokenKeyMissing):
+    except (RevokedGrant, TokenKeyMissing, SealedTokenUnreadable):
         return False
     return gmail_oauth.revoke(plain)
 
@@ -1171,6 +1173,10 @@ def fire(
         _record_deferred(user_id, doc, report.deferred, now)
         logger.warning("a12 fire for user %s deferred after the sheet check", user_label(user_id))
     except RevokedGrant as exc:
+        logger.warning(
+            "a12 fire for user %s: the Gmail connection is marked revoked (google_error=%s)",
+            user_label(user_id), getattr(exc, "google_error", "") or "none",
+        )
         _mark_revoked(user_id, doc, str(exc), now)
         report.ok, report.error = False, str(exc)
     except (GmailUnavailable, SheetsUnavailable, ModelUnavailable, TokenRefreshFailed, HttpError) as exc:
