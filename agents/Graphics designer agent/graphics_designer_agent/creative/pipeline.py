@@ -69,6 +69,31 @@ def note_website_choice(run: dict, *, omit: Optional[bool] = None,
         run["website_omitted"] = bool(omit)
 
 
+def _brand_facts(run: dict) -> dict[str, list[str]]:
+    """What the brand already knows, as planner material: the brand pack's
+    stored fields merged with the brand kit's (``run["brand_kit_facts"]``,
+    read when the run was created) — both through
+    ``planner.brand_facts_from_pack``, whose spec map (``brand_material``)
+    names only fields that hold real brand information, never the studio's
+    placeholder copy."""
+    from . import planner as pl
+
+    facts = pl.brand_facts_from_pack(_pack(run))
+    for kind, items in (run.get("brand_kit_facts") or {}).items():
+        merged = facts.setdefault(kind, [])
+        merged += [x for x in items if isinstance(x, str) and x.strip() and x not in merged]
+    return {k: v for k, v in facts.items() if v}
+
+
+def _document_inputs(run: dict) -> dict:
+    """The planner inputs only a brochure / flyer takes: the brand's known
+    facts and the lines that must appear (from earlier outcomes)."""
+    if run.get("creative_type") not in DOCUMENT_TYPES:
+        return {}
+    return {"brand_facts": _brand_facts(run) or None,
+            "required_copy": list(run.get("required_copy") or []) or None}
+
+
 def _owner(run: dict) -> dict:
     """Who the image-pipeline runs behind a build belong to: the run's owner
     (``run["user_id"]`` — the caller, once the router's ownership check passed)
@@ -287,6 +312,9 @@ def make_plan(run: dict, *, count: Optional[int] = None, use_llm: bool = True,
         raise
 
 
+#: Answer keys that fill a supplied testimonial (``facts.testimonial``).
+_TESTIMONIAL_PATHS = frozenset({"testimonial.quote", "testimonial.author", "testimonial.role"})
+
 #: The run's state while the planner waits for the user's answers.
 AWAITING_ANSWERS = "AWAITING_ANSWERS"
 _ASKING = ("needs_input", "not_enough_material")
@@ -312,7 +340,12 @@ def _make_plan(run: dict, *, count: Optional[int], use_llm: bool,
         flyer_kind=flyer_kind,
         proceed_with_gaps=proceed_with_gaps,
         question_round=int(run.get("question_round") or 0),
+        **_document_inputs(run),
     )
+    if run["creative_type"] in DOCUMENT_TYPES and isinstance(p.get("required_copy"), list):
+        # Every outcome (plan or questions) says which lines must appear; kept
+        # on the run and passed back on every later call, so no re-plan loses one.
+        run["required_copy"] = [x for x in p["required_copy"] if isinstance(x, str)]
     # Nothing has been made from THIS plan (or question round): a failure (or,
     # for a brochure / flyer, a finished piece) left by an earlier attempt is
     # not its state. The last PDF stays downloadable in ``artifacts``.
@@ -382,15 +415,22 @@ def answer_questions(run: dict, answers: dict, *, proceed_with_gaps: bool = Fals
     plan = run.get("plan") if isinstance(run.get("plan"), dict) else {}
     asking += list(plan.get("left_out") or []) + list(plan.get("needs") or [])
     allowed = pl.need_keys(spec) | {str(q.get("key")) for q in asking if isinstance(q, dict)}
+    if "testimonial" in allowed:
+        allowed |= _TESTIMONIAL_PATHS
     unknown = sorted(set(answers or {}) - allowed)
     if unknown:
         raise Refusal(f"{unknown[0]!r} does not answer any of the agent's questions.")
     patch, texts = pl.split_answers(answers, spec)
     facts = pl.apply_facts_patch(run.get("facts"), patch)
+    testimonial = {k.split(".", 1)[1]: v.strip() for k, v in (answers or {}).items()
+                   if k in _TESTIMONIAL_PATHS and isinstance(v, str) and v.strip()}
+    if testimonial:
+        facts["testimonial"] = {**(facts.get("testimonial") or {}), **testimonial}
+    fact_paths = pl._FACT_PATHS | _TESTIMONIAL_PATHS
     rest: dict[str, str] = {}
     for key, value in (answers or {}).items():
         text = "\n".join(value) if isinstance(value, list) else str(value or "")
-        if not text.strip() or key in texts or key in pl._FACT_PATHS:
+        if not text.strip() or key in texts or key in fact_paths:
             continue
         if key == "final_copy":
             facts["final_copy"] = list(facts.get("final_copy") or []) + [text]
@@ -399,6 +439,16 @@ def answer_questions(run: dict, answers: dict, *, proceed_with_gaps: bool = Fals
     run["facts"] = pl.clean_facts(facts)
     run["intent"] = {**(run.get("intent") or {}), **texts, **rest}
     given = sum(1 for v in (answers or {}).values() if str(v).strip())
+    if plan_is_ready(run.get("plan")) and set(answers or {}) <= fact_paths:
+        # Only facts (contact, event, price, CTA, testimonial) on an existing
+        # plan: placed into it by code — no model call, no copy rewritten.
+        run["plan"] = pl.apply_facts(run["plan"], run["facts"], brand_website(run))
+        run["plan_approved"] = False
+        cruns.log_decision(run, "intent", "Added the details you gave",
+                           f"User supplied {given} detail(s); placed on the plan as given — "
+                           "nothing else was rewritten.", source="user")
+        cruns.save_run(run)
+        return run
     cruns.log_decision(run, "intent", "Answered the agent's questions",
                        f"User answered {given} question(s)"
                        + (" and asked to go ahead with what is there." if proceed_with_gaps

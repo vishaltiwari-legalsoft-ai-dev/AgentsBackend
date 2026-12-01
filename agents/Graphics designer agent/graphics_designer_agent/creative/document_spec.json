@@ -65,7 +65,7 @@
     "plan": 0.7
   },
   "grounding": {
-    "_about": "A content line is supported when it is the user's words verbatim, or when it cites material/snippets that exist in the inputs and at least 'threshold' of its content words appear in what it cites. Words match when equal, or when both are at least 'stem_length' letters and share that many leading letters. 'ignore_words' never count as content words. The planner refuses a threshold below its safety floor (0.5).",
+    "_about": "A content line is supported when it is the user's words verbatim, or when it cites material/snippets that exist in the inputs and at least 'threshold' of its content words appear in what it cites. Words match when equal, or when both are at least 'stem_length' letters and share that many leading letters. 'ignore_words' never count as content words. The planner refuses a threshold below its safety floor (0.5). A line whose content words overlap an earlier line's by at least 'duplicate_similarity' (Jaccard) counts as a repeat and is dropped.",
     "threshold": 0.6,
     "min_word_length": 3,
     "stem_length": 5,
@@ -151,7 +151,8 @@
       "new",
       "make",
       "need"
-    ]
+    ],
+    "duplicate_similarity": 0.8
   },
   "structural": {
     "_about": "Neutral headings and call-to-action labels that carry no claim. A heading or CTA label must either restate the user's inputs or be one of these; otherwise it is repaired once and then replaced by the fallback for its template.",
@@ -310,7 +311,7 @@
   "pieces": {
     "brochure": {
       "capacity": {
-        "material:points": 1,
+        "material:points": 3,
         "material:steps": 2,
         "facts:testimonial": 1
       },
@@ -358,7 +359,8 @@
           "example": "Book a free assessment"
         }
       ],
-      "capacity_requirement": "points"
+      "capacity_requirement": "points",
+      "_about_capacity": "Items needed to fill one content page: three points make a card page, two steps a steps page, a testimonial its own page. The page count is the most the material can fill (capped by the default when the user names none) — never padded."
     },
     "flyer.event": {
       "requirements": [
@@ -500,15 +502,15 @@
     "manual_need": "All the copy — nothing on these pages was written by the AI"
   },
   "prompts": {
-    "extract": "You read a request for a ${creative_type} for the brand ${brand_name} and list ONLY what the user actually stated. You do not write marketing copy and you never add anything: if the user did not say it, leave it out.\n\nINPUTS (the user's own words):\n<<<\n${inputs}\n>>>\n\nFor every item give \"text\" (the point, shortened if needed, no new words of substance) and \"source\" (the exact words from the inputs it comes from, copied character for character).\nMATERIAL KINDS:\n${kinds}\nFACTS (copy each value exactly as written, only if stated): ${facts}\n${variant_line}REQUIREMENTS to judge (\"met\" only if the inputs state it; cite the exact words):\n${requirements}\n\nReturn ONLY one JSON object with this shape: ${shape}",
+    "extract": "You read a request for a ${creative_type} for the brand ${brand_name} and list ONLY what the user actually stated. You do not write marketing copy and you never add anything: if the user did not say it, leave it out.\n\nINPUTS (the user's own words):\n<<<\n${inputs}\n>>>\n\nFor every item give \"text\" (the point, shortened if needed, no new words of substance) and \"source\" (the exact words from the inputs it comes from, copied character for character).\nMATERIAL KINDS:\n${kinds}\nFACTS (copy each value exactly as written, only if stated): ${facts}\n${variant_line}MUST INCLUDE (\"must_include\"): ${required}\nREQUIREMENTS to judge (\"met\" only if the inputs state it; cite the exact words):\n${requirements}\n\nReturn ONLY one JSON object with this shape: ${shape}",
     "extract_variant_line": "- variant: one of ${variants} if the inputs make it clear, else \"unclear\".\n",
     "brochure": "You are a senior creative director laying out a brochure for the brand ${brand_name}: one cover plus exactly ${n} content pages, using ONLY the user's material.\n\nMATERIAL (what the user stated — the only source of content):\n${material}\n\nBRIEF (for tone and context; quote it only word for word):\n<<<\n${brief}\n>>>\n\nINTAKE ANSWERS:\n${answers}\n\nFACTS THE USER SUPPLIED:\n${facts}\n\n${copy_block}\n\nPAGE RULES\n- \"pages\" has exactly ${n} entries. The LAST page is the \"cta_contact\" closing page; there is exactly one.\n- Templates: ${templates} A template may repeat.\n- ${testimonial_rule}\n\nCOPY RULES\n${rules}\n\nBrand precedent to take reference from (match its style/layout):\n${grounding}\n\nReturn ONLY one JSON object with exactly this shape: ${shape}",
-    "brochure_templates": "\"card_grid\" (${cards_min}-${cards_max} cards; a card is one point from the material, with ${bullets_min}-${bullets_max} short bullets that restate that point's own words), \"steps\" (${steps_min}-${steps_max} steps the user described), \"cta_contact\" (heading + \"body\": one or two sentences built from the user's call to action and message).",
+    "brochure_templates": "\"card_grid\" (${cards_min}-${cards_max} cards; a card is one point from the material, with ${bullets_min}-${bullets_max} short bullets that restate that point's own words), \"steps\" (${steps_min}-${steps_max} steps of a process the user described, in the user's order, each citing its step id), \"cta_contact\" (heading + \"body\": one or two sentences built from the user's call to action and message).",
     "testimonial_supplied": "A client testimonial WAS supplied: include exactly one page {\"template\":\"testimonial\",\"bg\":\"...\"} — the system fills in the quote, author and role.",
     "testimonial_absent": "No testimonial was supplied: do NOT include a testimonial page or any quote.",
     "flyer": "You are a senior creative director laying out a ONE-PAGE flyer for the brand ${brand_name}, using ONLY the user's material.\n\nMATERIAL (what the user stated — the only source of content):\n${material}\n\nBRIEF (for tone and context; quote it only word for word):\n<<<\n${brief}\n>>>\n\nINTAKE ANSWERS:\n${answers}\n\nFACTS THE USER SUPPLIED:\n${facts}\n\n${copy_block}\n\nFLYER RULES\n- \"variant\": ${variants}.\n${kind_line}- The system places the event date, time, venue and speaker, the price line, the call-to-action link and the contact details in their own slots — do not repeat them in \"details\". \"details\": at most ${details_max} other label/value pairs from the material; \"bullets\": at most ${bullets_max}, each one restating a point from the material.\n- \"cta.label\": a short call to action.\n\nCOPY RULES\n${rules}\n\nBrand precedent to take reference from (match its style):\n${grounding}\n\nReturn ONLY one JSON object with exactly this shape: ${shape}",
     "flyer_kind_fixed": "- The kind is fixed: use \"variant\": \"${kind}\".\n",
-    "rules": "GROUNDED COPY — THE MOST IMPORTANT RULE. Every content line (titles, subtitles, card titles, bullets, step text, body, flyer headline/subhead/details/bullets) may only restate, shorten, combine or arrange the MATERIAL above. Put the ids it restates in \"sources\" (or exact snippets copied from the brief). Never add a service, feature, benefit, outcome, guarantee, client, number or price the material does not contain. If a slot has nothing to restate, leave it out — fewer cards and shorter pages are right; filler is wrong.\nHEADINGS and the call-to-action label carry no claims: restate the material (with \"sources\"), or use one of these neutral headings: ${headings}; or one of these call-to-action labels: ${cta_labels}.\nFACTS: the user's facts are listed above by name only. Wherever one belongs in the copy, write its token exactly as shown (for example \"${token_example}\"); the system puts the real value in. Never type a fact's value yourself, and never use a token that is not listed. Contact details and a supplied testimonial are placed by the system — do not write them.\nNumbers, prices, dates, percentages, names, phone numbers, emails and web addresses may appear ONLY through a token or in the material. If the piece would be stronger with something the user has not given, add it to \"needs\" as {\"key\", \"label\"}, using one of these keys: ${need_keys}.\n\"highlight\" is a phrase copied exactly from its title/heading/headline, or \"\".\n\"bg\" is a short photographic scene for the background: no text, no logos, no names.\nEvery value is plain text or a {\"text\",\"sources\"} slot exactly as shown.",
+    "rules": "GROUNDED COPY — THE MOST IMPORTANT RULE. Every content line (titles, subtitles, card titles, bullets, step text, body, flyer headline/subhead/details/bullets) may only restate, shorten, combine or arrange the MATERIAL above. Put the ids it restates in \"sources\" (or exact snippets copied from the brief). Never add a service, feature, benefit, outcome, guarantee, client, number or price the material does not contain. No line or idea may appear twice anywhere in the piece, and no two pages may cover the same ground. If a slot has nothing to restate, leave it out — fewer cards and shorter pages are right; filler is wrong.\nHEADINGS and the call-to-action label carry no claims: restate the material (with \"sources\"), or use one of these neutral headings: ${headings}; or one of these call-to-action labels: ${cta_labels}.\nFACTS: the user's facts are listed above by name only. Wherever one belongs in the copy, write its token exactly as shown (for example \"${token_example}\"); the system puts the real value in. Never type a fact's value yourself, and never use a token that is not listed. Contact details and a supplied testimonial are placed by the system — do not write them.\nNumbers, prices, dates, percentages, names, phone numbers, emails and web addresses may appear ONLY through a token or in the material. If the piece would be stronger with something the user has not given, add it to \"needs\" as {\"key\", \"label\"}, using one of these keys: ${need_keys}.\n\"highlight\" is a phrase copied exactly from its title/heading/headline, or \"\".\n\"bg\" is a short photographic scene for the background: no text, no logos, no names.\nEvery value is plain text or a {\"text\",\"sources\"} slot exactly as shown.",
     "token_example": "Join us on {{event.date}}",
     "copy_assist": "THE USER'S WORDS — copy each of these word for word (identical spelling, capitalisation, numbers and punctuation) into the most fitting field, e.g. a headline as the cover title, a call to action as the closing heading:\n${listed}",
     "copy_exact": "THE USER'S WORDS — EXACT-ONLY MODE. Every text value you write (titles, headings, subtitles, bullets, step text, body, labels) must be copied character for character from these parts; you only decide which page and field each part goes in. Leave a field empty rather than write words of your own. Tokens are allowed.\n${listed}",
@@ -523,7 +525,12 @@
       "unsupported_heading": "the heading ${value} makes a claim the user did not make — restate the material (with sources) or use one of the neutral headings",
       "missing_verbatim": "this text must appear exactly, character for character: ${value}",
       "exact_only": "exact-only mode: ${value} is not taken from the user's words — copy a part exactly or leave the field empty",
-      "unknown_token": "{{${value}}} is not a fact the user supplied — remove it"
+      "unknown_token": "{{${value}}} is not a fact the user supplied — remove it",
+      "duplicate": "${value} repeats a line or idea already used — every line must be new; remove it",
+      "duplicate_heading": "the heading ${value} repeats another page's heading — merge the pages or make each page about something different",
+      "step_not_user": "the step ${value} is not part of a process the user described — steps may only restate the user's own steps (cite their ids)",
+      "step_order": "the steps under ${value} are not in the user's order — keep the order the user gave",
+      "unused_material": "the user's point ${value} is not on any page — every point the user gave must appear once (cite its id); do not leave any out"
     },
     "output_shapes": {
       "slot": {
@@ -606,5 +613,24 @@
         ]
       }
     }
-  }
+  },
+  "brand_material": {
+    "_about": "Where the brand's own known facts live on a brand pack / kit: material kind -> field names. These become material marked origin 'brand' (known, not invented). ONLY fields that hold the brand's real stored information: never the studio's placeholder copy (a pack's default_headline / default_subtext_1 / default_cta are the social editor's Stage-3 defaults — the same call to action for every brand — and are not brand facts). The website is not material: it is stamped into the contact details.",
+    "message": [
+      "tagline"
+    ],
+    "points": [
+      "services"
+    ],
+    "audience": [
+      "audience"
+    ]
+  },
+  "required_copy": {
+    "description": "lines the user says must appear or must be included, any compliance, legal or disclaimer line, and the core message when the user states it explicitly (for example after 'The message:') — each copied exactly, character for character."
+  },
+  "coverage_kinds": [
+    "points",
+    "steps"
+  ]
 }

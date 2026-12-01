@@ -314,7 +314,7 @@ def test_the_render_spec_is_consistent_with_itself():
     sources = br.spec_table(spec["image_sources"])
     for name, source in sources.items():
         stages = source["stages"]
-        assert stages and stages == list(range(1, len(stages) + 1)), f"{name}: stages run 1, 2, … in order"
+        assert stages == list(range(1, len(stages) + 1)), f"{name}: stages run 1, 2, … in order"
     slots = [s for s in br.spec_table(spec["photo_slots"]).values() if s]
     assert len({s["id"] for s in slots}) == len(slots)
     for slot in slots:
@@ -357,7 +357,11 @@ import copy  # noqa: E402
     (lambda s: s["documents"]["flyer"].update(default_page_size="b5"), "documents.flyer.default_page_size names a page"),
     (lambda s: s["documents"]["brochure"].pop("image_calls"), "documents.brochure.image_calls is missing"),
     (lambda s: s["image_sources"]["photo"].update(stages=[2]), "image_sources.photo.stages must run 1, 2, ..."),
-    (lambda s: s["image_sources"]["photo"].update(stages=[]), "image_sources.photo.stages must run 1, 2, ..."),
+    (lambda s: s["image_sources"]["photo"].update(stages=[1, 3]), "image_sources.photo.stages must run 1, 2, ..."),
+    (lambda s: s["photo_slots"]["cover"].update(max_zoom=0.5), "photo_slots.cover.max_zoom must be a number"),
+    (lambda s: s.pop("logo"), "logo is missing"),
+    (lambda s: s["logo"].update(wordmark_min_aspect="wide"), "logo.wordmark_min_aspect must be a number"),
+    (lambda s: s["thresholds"].pop("subject_difference"), "thresholds.subject_difference is missing"),
     (lambda s: s["photo_slots"]["cover"].update(source="painting"), "photo_slots.cover.source names an image source"),
     (lambda s: s["photo_slots"]["flyer"].update(id="cover"), "photo_slots.flyer.id repeats the id of photo_slots.cover"),
     (lambda s: s["photo_slots"]["cover"].update(focus=[0.5, 1.4]), "photo_slots.cover.focus must be [x, y]"),
@@ -408,3 +412,103 @@ def test_a_value_that_is_not_a_colour_becomes_the_neutral_ink_never_a_brand_colo
     assert br.parse_hex("#abc") == (170, 187, 204) and br.parse_hex("navy") is None
     assert br.readable_on((250, 250, 250), prefer=(255, 255, 255)) == ((250, 250, 250), neutral)
     assert br.SHADOW_COLOR == br.parse_hex(br.SPEC["style"]["shadow_color"])
+
+
+# --------------------------------------------------------------------------- #
+# Showcase 2026-12-01 — where the picture is in a pipeline image; a logo's white box
+# --------------------------------------------------------------------------- #
+
+def _pair(size=(320, 180), scene=(0, 120, 320, 180), foundation=(240, 130, 20), colour=(20, 60, 30)):
+    base = Image.new("RGB", size, foundation)
+    top = base.copy()
+    if scene:
+        top.paste(colour, scene)
+    return base, top
+
+
+def test_subject_extent_finds_the_picture_inside_a_stage_2_image():
+    base, top = _pair()
+    x0, y0, x1, y1 = br.subject_extent(base, top)
+    assert x0 <= 0.02 and x1 >= 0.98 and y1 >= 0.98 and abs(y0 - 120 / 180) < 0.04
+    left = _pair(scene=(0, 40, 120, 180))
+    x0, y0, x1, y1 = br.subject_extent(*left)
+    assert x0 <= 0.02 and abs(x1 - 120 / 320) < 0.04 and abs(y0 - 40 / 180) < 0.04
+    assert br.subject_extent(base, base) is None                               # no subject at all
+    assert br.subject_extent(*_pair(scene=(0, 0, 320, 180))) is None           # all picture: nothing to crop to
+    assert br.subject_extent(*_pair(scene=(100, 100, 104, 104))) is None       # a speck is noise
+    assert br.subject_extent(Image.new("RGB", (100, 100)), top) is None        # not the same frame
+    assert br.subject_extent(b"junk", top) is None and br.subject_extent(base, None) is None
+    faint = _pair(colour=(246, 136, 26))
+    assert br.subject_extent(*faint) is None                                   # below the spec's difference
+
+
+def test_a_slot_is_filled_with_the_subject_and_fades_only_where_it_begins():
+    base, top = _pair(size=(640, 360), scene=(0, 240, 640, 360))
+    subject = br.subject_extent(base, top)
+    page = (250, 250, 250)
+
+    def column(**kw):
+        canvas = Image.new("RGB", (200, 200), page)
+        br.paste_photo(canvas, (0, 0, 200, 200), top, fade_edge="top", fade_px=40, **kw)
+        return [canvas.getpixel((100, y)) for y in range(200)]
+
+    plain = column()                                    # as before: the foundation floods the slot
+    assert sum(1 for px in plain if px == (240, 130, 20)) > 60
+    kept = column(subject=subject, max_zoom=1.5)
+    assert not [px for px in kept if px[0] > 200 and px[2] < 90]    # not one row of foundation, even faint
+    assert kept[0] == page and kept[20] == page         # above the subject: the page, untouched
+    covered = [i for i, px in enumerate(kept) if px != page]
+    scene = [i for i, px in enumerate(kept) if px == (20, 60, 30)]
+    assert covered[-1] == scene[-1] == 199 and len(covered) >= 95   # enlarged (1.5x of 67 rows), on the bottom edge
+    ramp = [i for i in covered if i not in scene]
+    assert ramp and max(ramp) - min(ramp) <= 45 and max(ramp) < scene[0] + 3    # one fade: the subject's first rows
+    # No fade edge (an image set as a card): the subject is centred in the crop, no rows dropped.
+    canvas = Image.new("RGB", (200, 100), page)
+    br.paste_photo(canvas, (0, 0, 200, 100), top, subject=subject, max_zoom=1.0)
+    assert canvas.getpixel((100, 99)) == (20, 60, 30) and page not in {canvas.getpixel((100, y)) for y in range(100)}
+    crop, placed = br.crop_to_subject(top, (200, 200), (0.4, 0.2, 0.6, 0.6), max_zoom=3.0)
+    assert crop.size == (200, 200) and 0 <= placed[0] < placed[2] <= 200       # a small subject: zoom is bounded
+
+
+def test_a_logo_saved_on_a_white_box_loses_the_box_and_keeps_its_own_white():
+    tile = Image.new("RGBA", (300, 160), (253, 252, 250, 255))                 # a near-white tile
+    tile.paste((200, 90, 10, 255), (60, 40, 240, 120))                         # the mark
+    tile.paste((255, 255, 255, 255), (120, 60, 180, 100))                      # white INSIDE the mark
+    keyed = br.key_flat_background(tile)
+    assert keyed.getpixel((5, 5))[3] == 0 and keyed.getpixel((295, 155))[3] == 0     # the box is gone
+    assert keyed.getpixel((80, 50)) == (200, 90, 10, 255)                      # the mark is untouched
+    assert keyed.getpixel((150, 80))[3] == 255                                 # enclosed white stays
+    logo = br.load_logo(tile)
+    assert logo.size[0] <= 184 and logo.size[1] <= 84                          # and it is trimmed to the mark
+    # Left alone: a logo that already has transparency, a coloured tile, a busy (not flat) border.
+    clear = Image.new("RGBA", (100, 60), (0, 0, 0, 0))
+    clear.paste((10, 20, 200, 255), (20, 10, 80, 50))
+    assert br.key_flat_background(clear).tobytes() == clear.tobytes()
+    badge = Image.new("RGBA", (100, 60), (20, 60, 160, 255))
+    assert br.key_flat_background(badge).split()[3].getextrema() == (255, 255)
+    busy = Image.new("RGBA", (100, 60), (255, 255, 255, 255))
+    busy.paste((0, 0, 0, 255), (0, 0, 50, 60))
+    assert br.key_flat_background(busy).split()[3].getextrema() == (255, 255)
+    # On a tinted page the keyed logo no longer paints white around the mark.
+    canvas = Image.new("RGB", (400, 200), (252, 235, 211))
+    br.paste_logo(canvas, logo, (100, 60, 100 + logo.width, 60 + logo.height))
+    assert canvas.getpixel((98, 58)) == (252, 235, 211) and (255, 255, 255) != canvas.getpixel((101, 61))
+
+
+def test_a_subject_in_front_of_its_backdrop_is_not_faded_itself():
+    """A person on the brand backdrop: the backdrop is beside the subject
+    anyway, so the fade is laid over the backdrop above the subject and ends
+    where the subject begins — the top of a head is never the part that fades."""
+    base = Image.new("RGB", (640, 360), (240, 130, 20))
+    top = base.copy()
+    top.paste((20, 60, 30), (240, 150, 400, 360))               # a figure, a quarter of the width
+    subject = br.subject_extent(base, top)
+    page = (250, 250, 250)
+    canvas = Image.new("RGB", (200, 200), page)
+    br.paste_photo(canvas, (0, 0, 200, 200), top, fade_edge="top", fade_px=40, subject=subject, max_zoom=1.0)
+    column = [canvas.getpixel((100, y)) for y in range(200)]
+    first = next(i for i, px in enumerate(column) if px == (20, 60, 30))
+    assert column[first - 1] != page and column[first + 1] == (20, 60, 30)     # opaque from its first row
+    faded = [i for i, px in enumerate(column[:first]) if px not in (page, (240, 130, 20))]
+    assert faded and faded[-1] == first - 1 or column[first - 1] == (240, 130, 20)   # the fade is over the backdrop
+    assert column[0] == page                                                     # and nothing is painted before it

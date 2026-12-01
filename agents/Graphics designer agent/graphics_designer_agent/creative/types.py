@@ -104,9 +104,16 @@ DOCUMENT_TYPES: tuple[str, ...] = ("brochure", "flyer")
 #   plans with what exists: missing parts go in ``left_out``, pages shrink,
 #   nothing is filled in. If not even a minimal piece is possible:
 #   :class:`NotEnoughMaterial` (``status: "not_enough_material"``).
-# * Every agent-written content line restates the user's material; a line that
-#   cannot be traced is repaired once, then dropped and listed in
-#   ``dropped_copy`` — never kept.
+# * Every agent-written content line restates the user's material (or the
+#   brand's own stored facts, ``known_from_brand``); a line that cannot be
+#   traced, repeats another line, or invents a step is repaired once, then
+#   dropped and listed in ``dropped_copy`` — never kept.
+# * ``required_copy`` (quoted brief text, "must appear" lines, compliance lines,
+#   a stated core message, words the user approved) is checked verbatim on
+#   EVERY plan; a line the model leaves out is placed by code
+#   (``placed_by_code``), never dropped. Store it once on the run and pass it
+#   back as ``plan(required_copy=…)``; answering only facts questions should
+#   use ``planner.apply_facts`` (no model call, no copy rewritten).
 # =========================================================================== #
 
 PlanStatus = Literal["ready", "needs_input", "not_enough_material"]
@@ -191,6 +198,8 @@ class NeedsInput(TypedDict, total=False):
     count: int                    # pages it would plan
     variant: str                  # flyer: the kind, when known
     round: int                    # this question round (1, 2…); store it on the run
+    required_copy: list[str]      # lines that must appear verbatim — store once, pass to every plan
+    known_from_brand: list[str]   # material taken from the brand's own stored facts
 
 
 class NotEnoughMaterial(NeedsInput, total=False):
@@ -267,8 +276,11 @@ class BrochurePlan(TypedDict):
     type: Literal["brochure"]
     source: PlanSource
     left_out: list[Need]          # what "make it with what I gave" left out (not filled)
-    dropped_copy: list[str]       # agent lines dropped because they could not be traced
+    dropped_copy: list[str]       # agent lines dropped: untraceable, repeated, or not the user's steps
     round: int                    # question rounds that preceded this plan
+    required_copy: list[str]      # lines that must appear verbatim (checked on every plan)
+    placed_by_code: list[str]     # required lines the model left out, placed verbatim by code
+    known_from_brand: list[str]   # material taken from the brand's own stored facts
     needs: list[Need]
     unplaced_copy: list[str]   # user copy the plan could not carry verbatim
     cover: BrochureCover
@@ -298,6 +310,9 @@ class FlyerPlan(TypedDict):
     left_out: list[Need]
     dropped_copy: list[str]
     round: int
+    required_copy: list[str]
+    placed_by_code: list[str]
+    known_from_brand: list[str]
     needs: list[Need]
     unplaced_copy: list[str]   # user copy the plan could not carry verbatim
     variant: FlyerVariant

@@ -9,6 +9,7 @@ library (gated on PyMuPDF).
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from pathlib import Path
@@ -1097,6 +1098,81 @@ def test_the_closing_heading_is_the_cta_fact_while_the_label_is_on_it(monkeypatc
     other = _brochure_run(monkeypatch, facts=plain, plan=_cta_plan())
     assert plan_slots.fact_edits("brochure", other["plan"], other["facts"],
                                  [{"index": 2, "slots": [{"key": "heading", "value": "x"}]}]) == []
+
+
+def test_required_copy_from_any_outcome_is_carried_into_every_later_plan(monkeypatch, stub_doc):
+    """A "must appear" line the planner found (in a question round or a
+    plan) is kept on the run and passed back on every later call — a
+    re-plan can never lose it."""
+    line = "Not legal advice. Results vary."
+    asking = {**_asking(), "required_copy": [line], "known_from_brand": []}
+    planned = {**_BROCHURE_PLAN, "required_copy": [line], "placed_by_code": [line],
+               "known_from_brand": ["Same-day repairs"]}
+    calls = _fake_planner(monkeypatch, asking, planned, planned)
+    run = cruns.create_run("u1", "brochure", brand_id="legalsoft", brief=f"b — '{line}'",
+                           facts=_FACTS)
+    pipeline.make_plan(run)
+    assert cruns.get_run(run["id"])["required_copy"] == [line] and calls[0]["required_copy"] is None
+    pipeline.answer_questions(run, {"points": "Same-day repairs\nToner delivery"})
+    assert calls[1]["required_copy"] == [line]
+    pipeline.make_plan(cruns.get_run(run["id"]))
+    assert calls[2]["required_copy"] == [line]
+    view = pipeline.client_plan(cruns.get_run(run["id"]))
+    assert view["required_copy"] == [line] and view["placed_by_code"] == [line]
+    assert view["known_from_brand"] == ["Same-day repairs"]
+
+
+def test_the_brands_stored_facts_go_to_the_planner_never_studio_placeholders(monkeypatch, stub_doc):
+    """The pack's stored fields and the kit's (e.g. its services), merged,
+    reach every plan through the spec's ``brand_material`` map. The studio's
+    Stage-3 placeholder lines (a default headline, the same "Book a Free
+    Consultation" for every brand) are NOT brand facts: the map names none of
+    them, so no built-in pack contributes one."""
+    spec_fields = {f for k, fields in planner.load_spec()["brand_material"].items()
+                   if not k.startswith("_") for f in fields}
+    assert not spec_fields & {"default_headline", "default_subtext_1", "default_cta"}
+    for brand in ("legalsoft", "medvirtual", "remote_attorneys"):
+        pack = registry.get_pack(brand)
+        facts = planner.brand_facts_from_pack(pack)
+        assert pack.default_cta not in json.dumps(facts), brand
+        assert pack.default_headline not in json.dumps(facts), brand
+    calls = _fake_planner(monkeypatch, _BROCHURE_PLAN, _BROCHURE_PLAN)
+    run = cruns.create_run("u1", "brochure", brand_id="legalsoft", brief="b", facts=_FACTS)
+    pipeline.make_plan(run)
+    assert calls[0]["brand_facts"] == (planner.brand_facts_from_pack(PACK) or None)
+    run["brand_kit_facts"] = {"points": ["Overnight document review"]}
+    pipeline.make_plan(run)
+    sent = calls[1]["brand_facts"]
+    assert "Overnight document review" in sent["points"]
+    for kind, items in planner.brand_facts_from_pack(PACK).items():   # pack + kit, merged
+        assert set(items) <= set(sent[kind])
+
+
+def test_a_facts_only_answer_patches_the_plan_without_a_model_call(monkeypatch, stub_doc):
+    """Answering only contact / event / price / CTA / testimonial questions
+    places them into the EXISTING plan by code — no planner call, no copy
+    rewritten. A material answer re-plans."""
+    planned = {**_BROCHURE_PLAN, "left_out": [{"key": "contact.email", "label": "Email"},
+                                              {"key": "testimonial", "label": "Testimonial"}]}
+    calls = _fake_planner(monkeypatch, planned)
+    run = cruns.create_run("u1", "brochure", brand_id="legalsoft", brief="b", facts=_FACTS,
+                           brand_website="https://legalsoft.com")
+    pipeline.make_plan(run, proceed_with_gaps=True)
+    before = cruns.get_run(run["id"])["plan"]
+    pipeline.answer_questions(run, {"contact.email": "hello@legalsoft.com",
+                                    "testimonial.quote": "They never miss a call.",
+                                    "testimonial.author": "Jo Rivera"})
+    stored = cruns.get_run(run["id"])
+    assert len(calls) == 1                                  # no second planner call
+    assert stored["plan"]["pages"][1]["contact"]["email"] == "hello@legalsoft.com"
+    assert stored["facts"]["testimonial"] == {"quote": "They never miss a call.",
+                                              "author": "Jo Rivera", "role": ""}
+    assert stored["plan"]["cover"] == before["cover"]              # nothing else rewritten
+    assert stored["plan"]["pages"][0] == before["pages"][0]
+    assert not any(n["key"] == "contact.email" for n in stored["plan"]["left_out"])
+    assert any(d["decision"] == "Added the details you gave" for d in stored["decision_log"])
+    pipeline.answer_questions(stored, {"points": "Same-day repairs"})
+    assert len(calls) == 2                                  # material → a re-plan
 
 
 def test_a_failed_build_records_the_image_calls_it_spent(monkeypatch, stub_doc):

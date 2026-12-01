@@ -338,3 +338,17 @@ def test_the_default_base_is_unchanged_two_stages_and_the_legacy_owner():
     run = pipeline.establish_base("legalsoft", "1:1", provider=provider)
     assert len(provider.calls) == 2 and run["user_id"] == "creative-agent"
     assert run["config"].get("element_placement") in (None, "auto")
+
+
+def test_a_placement_that_is_not_a_cell_adds_no_placement_sentence():
+    """A document slot describes its own framing in the subject text and asks
+    for placement 'none'. That must stay a no-op in the studio's placement step
+    (it is: an unrecognised key returns the subject unchanged) — if it ever
+    started reserving empty background again, covers would wash out."""
+    provider = _Counting()
+    pipeline.establish_base("legalsoft", "16:9", provider=provider, subject="a bright law office",
+                            subject_placement="none")
+    prompt = provider.calls[1]["prompt"]
+    assert "a bright law office" in prompt
+    for reserved in ("Position the subject", "completely free of the subject", "open negative space"):
+        assert reserved not in prompt

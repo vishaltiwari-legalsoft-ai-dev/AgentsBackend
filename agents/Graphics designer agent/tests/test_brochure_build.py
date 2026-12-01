@@ -92,6 +92,12 @@ def _calls(*slot_ids) -> int:
     return len(_stages(*slot_ids))
 
 
+def _image_slots(*slot_ids) -> list[str]:
+    """Of these slots, the ones that are images at all (a source with no
+    pipeline stage is drawn by the renderer from the kit's colours)."""
+    return [sid for sid in slot_ids if _stages(sid)]
+
+
 def _source(slot_id) -> str:
     return _SLOT_BY_ID[slot_id]["source"]
 
@@ -166,7 +172,7 @@ def _layouts(plan, brand="legalsoft", size="letter", dpi=72):
     loader, _state = db._brochure_font_loader(pack)
     return bl.layout_brochure(bl.compose_brochure(plan), spec=br.page_spec(size, dpi=dpi),
                               palette=db._brand_palette(pack), font_loader=loader,
-                              logo=db._brochure_logo(pack))
+                              logo=[db._brochure_logo(pack), *db._brochure_logo_variants(pack)])
 
 
 def _plan_strings(plan):
@@ -348,16 +354,21 @@ def test_a_five_page_brochure_makes_two_image_calls_through_the_backbone(provide
     assert {c["aspect_ratio"] for c in provider.calls} <= set(tokens.ASPECT_RATIOS)
     assert all(c["width"] > c["height"] for c in provider.calls)      # the landscape preset: the slot's shape
     cover, closing = prov["pages"][0], prov["pages"][4]
-    assert (cover["photo_slot"], closing["photo_slot"]) == ("cover", "closing")
+    assert cover["photo_slot"] == "cover"
+    assert closing["photo_slot"] == ("closing" if _stages("closing") else None)
     assert cover["image"] == {"kind": _source("cover"), "gd_run_id": cover["image"]["gd_run_id"],
                               "stage": _stages("cover")[-1], "attempt": 1, "model": "test/image-model",
                               "provider": "openrouter"}
-    assert closing["image"] == {**cover["image"], "kind": _source("closing"),
-                                "stage": _stages("closing")[-1]}
-    assert cover["image"]["stage"] != closing["image"]["stage"]       # two different images, one run
+    if _stages("closing"):
+        assert closing["image"] == {**cover["image"], "kind": _source("closing"),
+                                    "stage": _stages("closing")[-1]}
+    else:       # the closing band is drawn from the kit's own colours: no image, and nothing to flag
+        assert closing["image"] is None and closing["flags"] == []
+        assert "closing" not in db.artifact_photos(art)
     assert [p["photo_slot"] for p in prov["pages"][1:4]] == [None] * 3
     assert [p["image"] for p in prov["pages"][1:4]] == [None] * 3
-    assert prov["photos"] == {"cover": cover["image"], "closing": closing["image"]}
+    assert prov["photos"] == {p["photo_slot"]: p["image"] for p in prov["pages"] if p["photo_slot"]}
+    assert set(prov["photos"]) == set(_image_slots("cover", "closing"))
 
 
 def test_the_plans_scene_always_reaches_the_image_prompt(provider, fast):
@@ -377,7 +388,7 @@ def test_the_backbone_run_belongs_to_the_real_owner_not_a_placeholder(provider, 
     art, _ = _build(PLAN, _pack("medvirtual"), owner={"user_id": "user-77", "brand_id": "medvirtual"})
     run = gd_runs.get_run(db.artifact_pages(art)[0]["image"]["gd_run_id"])
     assert (run["user_id"], run["brand_id"]) == ("user-77", "medvirtual")
-    assert run["config"]["element_placement"] == "bottom-center"      # the cover's subject sits low
+    assert run["config"]["element_placement"] == SPEC["photo_slots"]["cover"]["placement"]
 
 
 def test_a_build_that_must_generate_an_image_with_no_owner_is_a_loud_error(provider, fast):
@@ -387,15 +398,10 @@ def test_a_build_that_must_generate_an_image_with_no_owner_is_a_loud_error(provi
         with pytest.raises(db.OwnerRequired, match="no owner") as exc:
             db._designed_document("brochure", PLAN, _pack(), page_size="letter", owner=owner)
         assert not isinstance(exc.value, ValueError) and exc.value.image_calls == 0
-        assert "'cover'" in str(exc.value) and "'closing'" in str(exc.value)     # which images it needed
+        for sid in ("cover", "closing"):                # it names the images it needed, and only those
+            assert (repr(sid) in str(exc.value)) == bool(_stages(sid))
     assert provider.calls == []
-    # Only what is left to generate needs an owner: with one slot supplied, only the other is named ...
-    first, _ = _build(PLAN, _pack())
-    provider.calls.clear()
-    with pytest.raises(db.OwnerRequired) as exc:
-        db._designed_document("brochure", PLAN, _pack(), photos={"cover": db.artifact_photos(first)["cover"]})
-    assert "'closing'" in str(exc.value) and "'cover'" not in str(exc.value) and provider.calls == []
-    # ... and a plan that cannot be rendered is still the user's error first.
+    # A plan that cannot be rendered is still the user's error first.
     with pytest.raises(bl.BrochurePlanError):
         db._designed_document("brochure", {**PLAN, "cover": {"title": ""}}, _pack())
 
@@ -420,7 +426,7 @@ def test_a_cover_only_brochure_still_needs_the_foundation_under_its_photo(provid
 def test_a_rebuild_with_its_photos_supplied_makes_no_image_call(provider, fast):
     first, first_previews = _build(PLAN, _pack(), page_size="letter")
     photos, sources = db.artifact_photos(first), db.artifact_photo_sources(first)
-    assert set(photos) == {"cover", "closing"} == set(sources)
+    assert set(photos) == set(_image_slots("cover", "closing")) == set(sources)
     assert all(Image.open(io.BytesIO(data)).format == "PNG" for data in photos.values())
     provider.calls.clear()
     edited = {**PLAN, "cover": {**PLAN["cover"], "subtitle": "Edited words."}}
@@ -430,9 +436,12 @@ def test_a_rebuild_with_its_photos_supplied_makes_no_image_call(provider, fast):
     assert provider.calls == []                                       # zero image calls
     prov = db.artifact_provenance(again)
     assert prov["photo_calls"] == 0 and prov["photos_ai"] is True and prov["ai"] is True
-    for n in (0, 4):
-        before, after = db.artifact_pages(first)[n]["image"], prov["pages"][n]["image"]
-        assert after == {**before, "reused": True} and prov["pages"][n]["flags"] == []
+    for n, page in enumerate(prov["pages"]):
+        before = db.artifact_pages(first)[n]["image"]
+        if page["photo_slot"] in photos:
+            assert page["image"] == {**before, "reused": True} and page["flags"] == []
+        else:
+            assert page["image"] == before
     assert previews[4][1] == first_previews[4][1]                     # the closing page is pixel-identical
     assert previews[0][1] != first_previews[0][1]                     # the cover shows the edited words
     assert db.artifact_photos(again) == photos                        # and can be passed on again
@@ -441,13 +450,34 @@ def test_a_rebuild_with_its_photos_supplied_makes_no_image_call(provider, fast):
 def test_only_the_missing_slot_is_generated(provider, fast):
     first, _ = _build(PLAN, _pack())
     photos = db.artifact_photos(first)
+    for sid in photos:                                  # leave one image out: exactly its stages run
+        provider.calls.clear()
+        rest = {k: v for k, v in photos.items() if k != sid}
+        art, _ = _build(PLAN, _pack(), photos={**rest, "flyer": b"ignored: no such slot here"})
+        assert [c["stage"] for c in provider.calls] == _stages(sid)
+        assert db.artifact_provenance(art)["photo_calls"] == _calls(sid)
     provider.calls.clear()
-    art, _ = _build(PLAN, _pack(), photos={"cover": photos["cover"]})
-    assert [c["stage"] for c in provider.calls] == _stages("closing")   # only what the closing band needs
-    assert db.artifact_provenance(art)["photo_calls"] == _calls("closing") < _calls("cover", "closing")
+    _build(PLAN, _pack(), photos=photos)
+    assert provider.calls == []
+
+
+def test_a_photo_kept_for_a_slot_that_is_now_drawn_is_ignored_on_a_rebuild(provider, fast):
+    """A run generated before a slot stopped being an image still holds that
+    slot's photo. Passed back on a re-render it is ignored: no call is made for
+    it, no page reports it, it is not stored again, and the pages are the same
+    picture as without it."""
+    drawn = [sid for sid in ("cover", "closing") if not _stages(sid)]
+    if not drawn:
+        pytest.skip("every photo slot of this spec is an image")
+    first, plain = _build(PLAN, _pack())
+    kept = db.artifact_photos(first)
+    stale = next(iter(kept.values()))
     provider.calls.clear()
-    _build(PLAN, _pack(), photos={"closing": photos["closing"], "flyer": b"ignored: no such slot here"})
-    assert [c["stage"] for c in provider.calls] == _stages("cover")     # a photo needs its foundation
+    art, previews = _build(PLAN, _pack(), photos={**kept, **{sid: stale for sid in drawn}})
+    assert provider.calls == []
+    assert set(db.artifact_photos(art)) == set(kept)
+    assert not {row["photo_slot"] for row in db.artifact_pages(art)} & set(drawn)
+    assert [p[1] for p in previews] == [p[1] for p in plain]
 
 
 def test_a_supplied_photo_with_no_record_is_shown_but_not_credited_to_the_model(provider, fast):
@@ -627,6 +657,134 @@ def test_a_spec_the_builder_cannot_honour_fails_when_the_module_loads(mutate, ne
     assert needle in str(exc.value)
 
 
+# --------------------------------------------------------------------------- #
+# Showcase 2026-12-01 — the photo slot, the logo's white box, the icon-only logo
+# --------------------------------------------------------------------------- #
+
+class _Scene:
+    """A provider that answers like the real pipeline: stage 1 is a plain brand
+    foundation, stage 2 is THAT foundation with a scene on the bottom third."""
+
+    name, supports_negative, model = "openrouter", False, "test/image-model"
+    FOUNDATION, SCENE = (240, 130, 20), (20, 60, 30)
+
+    def __init__(self):
+        self.calls = []
+
+    def generate(self, prompt, *, reference_images=None, width=1080, height=1080, **kw):
+        self.calls.append(prompt)
+        image = Image.new("RGB", (width, height), self.FOUNDATION)
+        if reference_images:
+            image.paste(self.SCENE, (0, height * 2 // 3, width, height))
+        buf = io.BytesIO()
+        image.save(buf, format="PNG")
+        return buf.getvalue(), "image/png"
+
+
+def test_the_cover_shows_the_scene_and_never_a_wash_of_the_foundation_above_it(monkeypatch, fast):
+    """Stage 2 is the scene composited ON the brand foundation, so its image
+    still contains the foundation. The slot is filled with the scene; the
+    foundation above it is not painted at all, and the only fade is the one
+    that meets the text area."""
+    fake = _Scene()
+    monkeypatch.setattr(gd_pipeline, "get_provider", lambda *a, **k: fake)
+    art, previews = _build(PLAN, _pack("remote_attorneys"), page_size="letter")
+    record = db.artifact_pages(art)[0]["image"]
+    x0, y0, x1, y1 = record["subject_box"]
+    assert x0 <= 0.02 and x1 >= 0.98 and y1 >= 0.98 and 0.6 <= y0 <= 0.72      # the bottom third, found
+    cover = Image.open(io.BytesIO(previews[0][1])).convert("RGB")
+    layout = _layouts(PLAN, "remote_attorneys", "letter", dpi=72)[0]
+    k = cover.width / layout.spec.size[0]
+    left, top, right, bottom = (round(v * k) for v in layout.photo.box)
+
+    def is_foundation(px):
+        return px[0] > 200 and px[2] < 90 and px[1] > 90                       # the stub's orange
+
+    column = [cover.getpixel(((left + right) // 2, y)) for y in range(top, bottom)]
+    assert not [px for px in column if is_foundation(px)], "the brand foundation washes over the cover"
+    scene_rows = [i for i, px in enumerate(column) if max(abs(px[c] - _Scene.SCENE[c]) for c in range(3)) < 30]
+    assert len(scene_rows) >= 0.25 * len(column)                               # the scene was enlarged to fill
+    assert scene_rows[-1] == len(column) - 1                                   # and stands on the bottom edge
+    assert scene_rows[0] > 0.25 * len(column)                                  # above it: the page, clean
+    page_px = column[2]
+    assert min(page_px) > 215                                                  # (the page's own light surface)
+    # The framing is asked for in words too (data: the slot's 'framing'), with no placement
+    # sentence that reserves empty background.
+    prompt = fake.calls[1]
+    assert "fills the frame" in prompt and "open negative space" not in prompt
+    assert "completely free of the subject" not in prompt
+    # A rebuild from the stored image treats it the same way: the record carries the box.
+    again, again_previews = db._designed_document(
+        "brochure", PLAN, _pack("remote_attorneys"), page_size="letter",
+        photos=db.artifact_photos(art), photo_sources=db.artifact_photo_sources(art))
+    assert again_previews[0][1] == previews[0][1]
+
+
+def test_the_closing_band_is_the_kits_own_ramp_not_a_cropped_foundation(monkeypatch, fast):
+    """The stage-1 foundation is a backdrop for a subject; cropped into a band
+    it read as a blob. The band is drawn from the kit's colours instead — the
+    same for every brand, and it costs no image."""
+    fake = _Scene()
+    monkeypatch.setattr(gd_pipeline, "get_provider", lambda *a, **k: fake)
+    art, previews = _build(PLAN, _pack("remote_attorneys"), page_size="letter")
+    closing = db.artifact_pages(art)[-1]
+    # Not an image: nothing to store, pass back or pay for — the page reports no photo slot.
+    assert closing["photo_slot"] is None and closing["image"] is None
+    assert closing["flags"] == [] and set(db.artifact_photos(art)) == {"cover"}
+    assert SPEC["image_sources"][_source("closing")]["stages"] == []
+    page = Image.open(io.BytesIO(previews[-1][1])).convert("RGB")
+    theme = bl.Theme.from_palette(db._brand_palette(_pack("remote_attorneys")))
+    top_row = [page.getpixel((x, 2)) for x in range(10, page.width - 10, 40)]
+    assert all(max(abs(px[c] - theme.brand[c]) for c in range(3)) < 24 for px in top_row)   # the kit's deep colour
+    assert max(max(px[c] for px in top_row) - min(px[c] for px in top_row) for c in range(3)) <= 12   # across: flat
+    assert db.planned_image_calls("brochure", {**PLAN, "pages": PLAN["pages"][-1:]}) == _calls("cover")
+
+
+def test_a_kit_with_a_wordmark_never_shows_the_icon_alone(provider, fast):
+    """MedVirtual's chosen logo is its icon; the kit also ships wordmarks. The
+    cover and the footer carry the name."""
+    pack = _pack("medvirtual")
+    chosen = br.load_logo(db._brochure_logo(pack))
+    assert chosen.width / chosen.height < SPEC["logo"]["wordmark_min_aspect"]  # the icon
+    variants = db._brochure_logo_variants(pack)
+    assert variants and pack.logo_path.read_bytes() not in variants
+    loader, _state = db._brochure_font_loader(pack)
+    layouts = bl.layout_brochure(bl.compose_brochure(PLAN), spec=br.page_spec("letter", dpi=72),
+                                 palette=db._brand_palette(pack), font_loader=loader,
+                                 logo=[db._brochure_logo(pack), *variants])
+    for lay in layouts:
+        x0, y0, x1, y1 = lay.logo_box
+        assert (x1 - x0) / (y1 - y0) >= SPEC["logo"]["wordmark_min_aspect"], lay.template
+        mark = next(op.args["image"] for op in lay.ops if op.kind == "logo")
+        tone = br.logo_tone(mark)
+        assert br.worst_contrast(tone, (br.WHITE,)) >= SPEC["thresholds"]["logo_visible_contrast"]
+    # ... and that is what the build paints: the cover differs from an icon-only render.
+    full, (cover_full, *_r) = _build(PLAN, pack, page_size="letter")
+    icon, (cover_icon, *_r) = _build(PLAN, pack, page_size="letter", logo_png=db._brochure_logo(pack))
+    assert cover_full[1] != cover_icon[1]
+    # A kit with only an icon still gets its icon (no logo is invented).
+    only = bl.layout_brochure(bl.compose_brochure(PLAN), spec=br.page_spec("letter", dpi=72),
+                              palette=db._brand_palette(pack), font_loader=loader,
+                              logo=db._brochure_logo(pack))[0]
+    lx0, ly0, lx1, ly1 = only.logo_box
+    assert (lx1 - lx0) / (ly1 - ly0) < SPEC["logo"]["wordmark_min_aspect"]
+
+
+def test_the_logo_never_sits_on_a_white_box(provider, fast):
+    """Remote Attorneys' chosen logo is saved on an opaque white tile. No
+    variant is painted with a white rectangle behind it on a tinted page."""
+    pack = _pack("remote_attorneys")
+    raw = Image.open(io.BytesIO(db._brochure_logo(pack))).convert("RGBA")
+    assert raw.split()[3].getextrema() == (255, 255)                           # the white box, as shipped
+    art, previews = _build(PLAN, pack, page_size="letter")
+    inner = Image.open(io.BytesIO(previews[1][1])).convert("RGB")
+    layout = _layouts(PLAN, "remote_attorneys", "letter", dpi=72)[1]
+    k = inner.width / layout.spec.size[0]
+    x0, y0, x1, y1 = (round(v * k) for v in layout.logo_box)
+    around = [inner.getpixel((x, y)) for x in (x0 + 1, x1 - 2) for y in (y0 + 1, y1 - 2)]
+    assert not [px for px in around if min(px) >= 250], "a white box is painted behind the logo"
+
+
 def test_on_page_is_called_after_each_page(provider, fast):
     seen = []
     db.build("brochure", PLAN, _pack(), owner=_owner(_pack()), on_page=lambda done, total: seen.append((done, total)))
@@ -689,8 +847,9 @@ def test_a_failed_photo_does_not_sink_the_document_and_is_said_so(monkeypatch, f
     flagged = [p["index"] for p in prov["pages"] if any(f["code"] == "stand_in_image" for f in p["flags"])]
     assert flagged == [1]                                     # the cover; its reason is on the page
     assert prov["pages"][0]["image"] == {"kind": "stand_in", "reason": prov["pages"][0]["flags"][0]["message"]}
-    assert prov["pages"][4]["image"]["kind"] == _source("closing")   # the foundation it paid for is still used
-    assert set(db.artifact_photos(art)) == {"closing"}
+    if _stages("closing"):      # (were the closing band an image, the foundation it paid for is still used)
+        assert prov["pages"][4]["image"]["kind"] == _source("closing")
+    assert set(db.artifact_photos(art)) == set(_image_slots("closing"))
     assert len(_doc(art).pages) == 5
 
 
@@ -701,7 +860,8 @@ def test_a_failed_foundation_leaves_every_slot_on_the_brand_background(monkeypat
     prov = db.artifact_provenance(art)
     assert len(fake.calls) == 1 and prov["photo_calls"] == 1          # no Stage 2 without a Stage 1
     codes = {p["index"]: [f["code"] for f in p["flags"]] for p in prov["pages"]}
-    assert codes == {1: ["stand_in_image"], 2: [], 3: [], 4: [], 5: ["stand_in_image"]}
+    assert codes == {1: ["stand_in_image"], 2: [], 3: [], 4: [],
+                     5: ["stand_in_image"] if _stages("closing") else []}
 
 
 def test_without_an_image_provider_the_photo_pages_show_the_brand_background(monkeypatch, fast):
@@ -713,7 +873,8 @@ def test_without_an_image_provider_the_photo_pages_show_the_brand_background(mon
     assert prov["ai"] is False and prov["photo_calls"] == 0
     assert "No image model is available (no image-model API key configured)" in prov["fallback_reason"]
     codes = {p["index"]: [f["code"] for f in p["flags"]] for p in prov["pages"]}
-    assert codes == {1: ["stand_in_image"], 2: [], 3: [], 4: [], 5: ["stand_in_image"]}
+    assert codes == {1: ["stand_in_image"], 2: [], 3: [], 4: [],
+                     5: ["stand_in_image"] if _stages("closing") else []}
     assert len(_doc(art).pages) == 5
 
 
@@ -783,7 +944,8 @@ def test_every_page_comes_back_with_its_index_title_preview_and_flags(provider, 
     assert [p["title"] for p in pages] == ["Your Firm, Fully Staffed", "Staffing Built Around Your Caseload",
                                            "Fully Staffed in Three Steps", "", "Book a free staffing call"]
     assert all(p["flags"] == [] and p["continued"] is False for p in pages)
-    assert [p["photo_slot"] for p in pages] == ["cover", None, None, None, "closing"]
+    assert [p["photo_slot"] for p in pages] == ["cover", None, None, None,
+                                                "closing" if _stages("closing") else None]
     assert db.artifact_previews(art) == previews == [p["preview"] for p in pages]
     for n, (name, data, mime) in enumerate(previews, 1):
         assert name == f"page-{n:02d}.jpg" and mime == "image/jpeg"
