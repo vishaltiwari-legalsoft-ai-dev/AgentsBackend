@@ -124,31 +124,31 @@
       "indexes": []
     },
     {
-      "_why": "NOT YET APPLIED (recommended; not required for correctness). Single-field indexes DISABLED for the a12 thread index (2026-12-01): a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
+      "_why": "Single-field indexes DISABLED (indexes: []), as applied to lsbrandkit on 2026-12-01. The a12 thread index: a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
       "collectionGroup": "inbox_triage_thread_index",
       "fieldPath": "t",
       "indexes": []
     },
     {
-      "_why": "NOT YET APPLIED (recommended; not required for correctness). Single-field indexes DISABLED for the a12 thread index (2026-12-01): a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
+      "_why": "Single-field indexes DISABLED (indexes: []), as applied to lsbrandkit on 2026-12-01. The a12 thread index: a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
       "collectionGroup": "inbox_triage_thread_index",
       "fieldPath": "k",
       "indexes": []
     },
     {
-      "_why": "NOT YET APPLIED (recommended; not required for correctness). Single-field indexes DISABLED for the a12 thread index (2026-12-01): a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
+      "_why": "Single-field indexes DISABLED (indexes: []), as applied to lsbrandkit on 2026-12-01. The a12 thread index: a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
       "collectionGroup": "inbox_triage_thread_index",
       "fieldPath": "r",
       "indexes": []
     },
     {
-      "_why": "NOT YET APPLIED (recommended; not required for correctness). Single-field indexes DISABLED for the a12 thread index (2026-12-01): a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
+      "_why": "Single-field indexes DISABLED (indexes: []), as applied to lsbrandkit on 2026-12-01. The a12 thread index: a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
       "collectionGroup": "inbox_triage_thread_index",
       "fieldPath": "g",
       "indexes": []
     },
     {
-      "_why": "NOT YET APPLIED (recommended; not required for correctness). Single-field indexes DISABLED for the a12 thread index (2026-12-01): a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
+      "_why": "Single-field indexes DISABLED (indexes: []), as applied to lsbrandkit on 2026-12-01. The a12 thread index: a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
       "collectionGroup": "inbox_triage_thread_index",
       "fieldPath": "p",
       "indexes": []

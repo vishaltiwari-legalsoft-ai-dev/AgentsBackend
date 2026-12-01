@@ -99,18 +99,18 @@ def test_the_mr_read_path_queries_stayed_index_free():
 
 
 def test_the_live_single_field_exemptions_are_recorded(spec):
-    """Four single-field index exemptions are live in production (2026-12-01).
-    Recorded here so a restored or recreated database comes back without those
-    indexes instead of silently re-indexing every nested leaf on each write.
-    The a12 thread-index maps are recorded too, and say they are not applied
-    yet: they are recommended, never required."""
+    """Nine single-field index exemptions are live in production: four since
+    before 2026-12-01, the five a12 thread-index maps applied to lsbrandkit on
+    2026-12-01. Recorded here so a restored or recreated database comes back
+    without those indexes instead of silently re-indexing every nested leaf on
+    each write. Each entry says it is applied, so none can read as pending."""
     exempt = {(o["collectionGroup"], o["fieldPath"]): o for o in spec["fieldOverrides"]}
     live = {("mr_snapshots", "raw"), ("mr_snapshots", "prev_month_raw"),
-            ("mr_snapshots", "canonical"), ("seo_geo", "answers")}
-    pending = {("inbox_triage_thread_index", field) for field in ("t", "k", "r", "g", "p")}
-    assert set(exempt) == live | pending
-    for key in pending:
-        assert exempt[key]["_why"].startswith("NOT YET APPLIED"), key
+            ("mr_snapshots", "canonical"), ("seo_geo", "answers"),
+            *(("inbox_triage_thread_index", field) for field in ("t", "k", "r", "g", "p"))}
+    assert set(exempt) == live
     for key, override in exempt.items():
         assert override["indexes"] == [], f"{key} must have its indexes disabled"
         assert override.get("_why"), f"undocumented exemption: {key}"
+        assert "as applied to lsbrandkit" in override["_why"], key
+        assert "NOT YET APPLIED" not in override["_why"], key
