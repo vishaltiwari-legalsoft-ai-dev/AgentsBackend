@@ -1924,6 +1924,36 @@ def delete_gsc_grant(brand_id: str) -> None:
 # serves that from single-field indexes, so nothing in this section needs an
 # entry in ``firestore.indexes.json``. No mail body is ever stored.
 #
+# ``inbox_triage_thread_index/{user_id}__{NN}`` (NN = 00..31) is the
+# **thread index** (2026-12-01): the four tracking fields the Worktree reads
+# (``thread_id``, ``kind``, ``received_at``, ``gone``) for EVERY tracking row
+# of one user, spread over :data:`INBOX_THREAD_INDEX_SHARDS` documents by a
+# hash of the message id. Before it, every Worktree rebuild streamed all of a
+# user's tracking rows — 34,436 reads per rebuild for the largest inbox, most
+# of the project's daily reads. Now a rebuild is 32 reads by id, whatever the
+# history size. Access patterns:
+#
+#   * rebuild:  get_all of the user's 32 shard ids    (32 reads, no query)
+#   * write:    every :func:`save_inbox_messages` batch also merges the
+#               projected fields into the shards its rows hash to, IN THE
+#               SAME BATCH — so a tracking row and its index entry commit
+#               together or not at all (no read, no transaction needed:
+#               merges of distinct keys commute)
+#   * build:    the first rebuild after this shipped (or after a reconnect)
+#               finds no complete index, streams the tracking rows once, and
+#               MERGES them into the 32 shards (:func:`save_inbox_thread_index`)
+#               — a merge, so a row some other fire wrote while the read ran
+#               (one that overran its lease and still records its rows) is
+#               kept, not erased. The caller holds the a12 lease.
+#
+# A shard counts only when it carries ``v`` == :data:`INBOX_THREAD_INDEX_VERSION`
+# AND the ``epoch`` the reader asks for — both written ONLY by the full build.
+# The epoch is the connection's ``gmail.connected_at``: a disconnect deletes
+# the rows, and the next connect starts a new epoch, so an index written by a
+# fire that was still running across a disconnect (or a shard re-created by
+# its merge) is never mistaken for the new connection's. Doc ids are
+# assembled only here.
+#
 # ``inbox_triage_system/model_breaker`` is the ONE document that is not per
 # user: the global model breaker (2026-12-01). When OpenRouter refuses the
 # a12 account itself (401/402/403), every user's fire would get the same
@@ -2265,27 +2295,40 @@ def list_inbox_messages(
 
 def save_inbox_messages(user_id: str, docs: dict[str, dict[str, Any]]) -> int:
     """Upsert ``{message_id: fields}`` in batches of 400. Every doc is stamped
-    with the user id and the message id so the equality reads above hold."""
+    with the user id and the message id so the equality reads above hold.
+
+    Each batch also merges those rows' thread-index entries
+    (:func:`inbox_thread_index_patches`) into the shards they hash to, in the
+    same commit, so the index can never lag the rows it mirrors. Rows are
+    written shard by shard, so a batch touches few shards and a shard is
+    written about once per save rather than once per batch: 400 rows plus at
+    most :data:`INBOX_THREAD_INDEX_SHARDS` shard merges stays well under
+    Firestore's 500 writes a batch."""
     written = 0
-    batch = _db().batch()
-    batch_size = 0
     collection = _db().collection(INBOX_MESSAGES)
-    for message_id, fields in docs.items():
-        payload = {**fields, "user_id": user_id, "message_id": message_id, "updated_at": _now()}
-        batch.set(collection.document(inbox_message_doc_id(user_id, message_id)), payload, merge=True)
-        batch_size += 1
-        written += 1
-        if batch_size >= 400:
-            batch.commit()
-            batch = _db().batch()
-            batch_size = 0
-    if batch_size > 0:
+    ordered = sorted(docs.items(), key=lambda item: (inbox_thread_index_shard(item[0]), item[0]))
+    for start in range(0, len(ordered), 400):
+        chunk = dict(ordered[start:start + 400])
+        batch = _db().batch()
+        for message_id, fields in chunk.items():
+            payload = {**fields, "user_id": user_id, "message_id": message_id, "updated_at": _now()}
+            batch.set(collection.document(inbox_message_doc_id(user_id, message_id)), payload, merge=True)
+            written += 1
+        for shard, patch in inbox_thread_index_patches(chunk).items():
+            batch.set(_inbox_thread_index_ref(user_id, shard), {"user_id": user_id, **patch}, merge=True)
         batch.commit()
     return written
 
 
 def delete_inbox_messages(user_id: str) -> int:
-    """Delete every tracking row of one user (a disconnect). Returns the count."""
+    """Delete every tracking row of one user (a disconnect). Returns the count.
+
+    The thread index is deleted before the rows and again after them, one
+    batch each time: an entry a still-running fire merged while the rows were
+    being deleted goes with them. Whatever such a fire writes after that is a
+    row and its entry together, and a shard it re-creates has no ``v``, so
+    it is never read as a built index."""
+    _delete_inbox_thread_index(user_id)
     query = _db().collection(INBOX_MESSAGES).where(
         filter=firestore.FieldFilter("user_id", "==", user_id)
     )
@@ -2302,7 +2345,207 @@ def delete_inbox_messages(user_id: str) -> int:
             batch_size = 0
     if batch_size > 0:
         batch.commit()
+    _delete_inbox_thread_index(user_id)
     return deleted
+
+
+def _delete_inbox_thread_index(user_id: str) -> None:
+    batch = _db().batch()
+    for shard in range(INBOX_THREAD_INDEX_SHARDS):
+        batch.delete(_inbox_thread_index_ref(user_id, shard))
+    batch.commit()
+
+
+# ---- the thread index: what a Worktree rebuild reads instead of every row ----
+
+INBOX_THREAD_INDEX = "inbox_triage_thread_index"
+#: Bumped when the projection changes: every user's next rebuild then reads
+#: the rows once and builds the index again. The build MERGES (see
+#: :func:`save_inbox_thread_index`), so a bump that changes the encoding of
+#: an entry must also move the shards to new doc ids.
+INBOX_THREAD_INDEX_VERSION = 1
+#: 34,436 rows (the largest inbox, 2026-12-01) is ~71k index fields — about
+#: 2.2k per shard, 11% of Firestore's 20,000-fields-a-document limit and
+#: ~85 KB of its 1 MiB. At ~200 rows a day that is years of headroom; the
+#: read logs a warning at :data:`_THREAD_INDEX_WARN_FIELDS` so a re-shard
+#: (bump both constants) is planned long before a write could be refused.
+INBOX_THREAD_INDEX_SHARDS = 32
+_FIRESTORE_FIELDS_PER_DOC = 20_000
+_THREAD_INDEX_WARN_FIELDS = int(_FIRESTORE_FIELDS_PER_DOC * 0.6)
+#: Shards one build commit carries: ~1 MB of entries and field paths for the
+#: largest inbox today, against Firestore's 10 MiB request limit.
+_THREAD_INDEX_BUILD_SHARDS_PER_BATCH = 8
+#: tracking field -> its map on a shard. One map per field, keyed by message
+#: id, so a merge of one field of one message is one leaf and the partial
+#: updates (a thread id found later, a stamp, ``gone``) merge exactly as they
+#: do on the tracking row.
+_THREAD_INDEX_FIELDS: tuple[tuple[str, str], ...] = (
+    ("thread_id", "t"), ("kind", "k"), ("received_at", "r"), ("gone", "g"),
+)
+#: Presence for a row written with none of those fields (a retry write), so
+#: "is this message tracked at all?" — which decides whether sent mail may
+#: become a marker — is answered the way the rows answer it.
+_THREAD_INDEX_PRESENT = "p"
+_THREAD_INDEX_MAPS = tuple(short for _field, short in _THREAD_INDEX_FIELDS) + (_THREAD_INDEX_PRESENT,)
+
+
+def inbox_thread_index_shard(message_id: str) -> int:
+    """Which shard a message's entry lives on. Stable across processes and
+    revisions (a digest, never Python's salted ``hash``)."""
+    digest = hashlib.sha1(str(message_id).encode("utf-8")).digest()
+    return int.from_bytes(digest[:4], "big") % INBOX_THREAD_INDEX_SHARDS
+
+
+def _inbox_thread_index_ref(user_id: str, shard: int):
+    return _db().collection(INBOX_THREAD_INDEX).document(f"{user_id}__{shard:02d}")
+
+
+def inbox_thread_index_patches(docs: dict[str, dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """``{message_id: tracking fields}`` -> ``{shard: merge patch}``. Pure, so
+    the a12 fake store applies the SAME patches the real batch merges.
+
+    A field is in the patch exactly when it is in the row's payload, value
+    verbatim (``None`` included), so the shard holds what a merge leaves on
+    the row. A payload with none of the four still marks the message present.
+    No patch ever carries an empty map: a merge writes an empty map as a leaf
+    and would wipe the whole map."""
+    patches: dict[int, dict[str, Any]] = {}
+    for message_id, fields in docs.items():
+        patch = patches.setdefault(inbox_thread_index_shard(message_id), {})
+        hit = False
+        for field, short in _THREAD_INDEX_FIELDS:
+            if field in fields:
+                patch.setdefault(short, {})[message_id] = fields[field]
+                hit = True
+        if not hit:
+            patch.setdefault(_THREAD_INDEX_PRESENT, {})[message_id] = True
+    return patches
+
+
+def inbox_thread_index_project(doc: dict[str, Any], user_id: str) -> dict[str, Any]:
+    """One tracking row reduced to what the index answers with, row for row:
+    the four fields, each only when it holds something. An empty thread id,
+    an unstamped ``received_at`` and a ``gone`` of ``False`` are left out —
+    every reader treats them exactly as absent (``or ""``, falsy checks), and
+    leaving them out is what lets a build never write a weaker value over a
+    stronger one (:func:`inbox_thread_index_built`)."""
+    row: dict[str, Any] = {"user_id": user_id, "message_id": str(doc.get("message_id") or "")}
+    for field, _short in _THREAD_INDEX_FIELDS:
+        if doc.get(field):
+            row[field] = doc[field]
+    return row
+
+
+def inbox_thread_index_built(
+    tracked: list[dict[str, Any]], user_id: str, *, epoch: str
+) -> dict[int, dict[str, Any]]:
+    """The build's merge patch for every shard, from ``tracked`` (whole
+    tracking rows, as :func:`list_inbox_messages` reads them): each row's
+    non-empty fields (:func:`inbox_thread_index_project`), presence for a row
+    with none, and the ``v`` and ``epoch`` that mark the shard built. Pure,
+    like the patches.
+
+    A patch, not a whole document, so the build is merged in: an entry a
+    concurrent write put in a shard after ``tracked`` was read survives it,
+    and because empty values are never written, a value the read saw empty
+    (a thread id not found yet, a marker not stamped yet) cannot erase the
+    one that write filled in. Never an empty map: merged, it would wipe the
+    whole map."""
+    shards: dict[int, dict[str, Any]] = {
+        shard: {"user_id": user_id, "shard": shard, "v": INBOX_THREAD_INDEX_VERSION,
+                "epoch": str(epoch or "")}
+        for shard in range(INBOX_THREAD_INDEX_SHARDS)
+    }
+    for doc in tracked:
+        message_id = str(doc.get("message_id") or "")
+        if not message_id:
+            continue
+        kept = inbox_thread_index_project(doc, user_id)
+        fields = {field: kept[field] for field, _short in _THREAD_INDEX_FIELDS if field in kept}
+        for shard, patch in inbox_thread_index_patches({message_id: fields}).items():
+            for name, entries in patch.items():
+                shards[shard].setdefault(name, {}).update(entries)
+    return shards
+
+
+def inbox_thread_index_rows(
+    shards: dict[int, Optional[dict[str, Any]]], user_id: str, *, epoch: str
+) -> Optional[list[dict[str, Any]]]:
+    """The index read back as tracking rows — ``{user_id, message_id}`` plus
+    whichever of the four fields hold something
+    (:func:`inbox_thread_index_project`) — in message-id order, the order a
+    full read streams them in (doc ids are ``{user_id}__{id}``).
+    ``None`` unless every shard is there and was written by a full build of
+    this version for this ``epoch``: the caller must then build it. Pure."""
+    rows: dict[str, dict[str, Any]] = {}
+    for shard in range(INBOX_THREAD_INDEX_SHARDS):
+        doc = shards.get(shard)
+        if (
+            not doc or doc.get("v") != INBOX_THREAD_INDEX_VERSION
+            or str(doc.get("epoch") or "") != str(epoch or "")
+        ):
+            return None
+        for field, short in _THREAD_INDEX_FIELDS:
+            for message_id, value in (doc.get(short) or {}).items():
+                row = rows.setdefault(message_id, {"user_id": user_id, "message_id": message_id})
+                if value:
+                    row[field] = value
+        for message_id in doc.get(_THREAD_INDEX_PRESENT) or {}:
+            rows.setdefault(message_id, {"user_id": user_id, "message_id": message_id})
+    return [rows[message_id] for message_id in sorted(rows)]
+
+
+def inbox_thread_index_fields(doc: Optional[dict[str, Any]]) -> int:
+    """How many index fields one shard holds: what the 20,000 limit counts."""
+    return sum(len((doc or {}).get(name) or {}) for name in _THREAD_INDEX_MAPS)
+
+
+def get_inbox_thread_index(user_id: str, *, epoch: str) -> Optional[list[dict[str, Any]]]:
+    """The user's thread index as tracking rows (:func:`inbox_thread_index_rows`),
+    or ``None`` when it has not been built for this ``epoch`` (the
+    connection's ``gmail.connected_at``). :data:`INBOX_THREAD_INDEX_SHARDS`
+    reads by id in one round trip, whatever the history size."""
+    refs = [_inbox_thread_index_ref(user_id, shard) for shard in range(INBOX_THREAD_INDEX_SHARDS)]
+    by_id = {ref.id: shard for shard, ref in enumerate(refs)}
+    shards: dict[int, Optional[dict[str, Any]]] = {}
+    for snap in _db().get_all(refs):
+        if snap.exists and snap.id in by_id:
+            shards[by_id[snap.id]] = snap.to_dict() or {}
+    fullest = max((inbox_thread_index_fields(doc) for doc in shards.values()), default=0)
+    if fullest >= _THREAD_INDEX_WARN_FIELDS:
+        logger.warning(
+            "a12 thread index: a shard holds %d fields (Firestore's limit is %d): re-shard "
+            "(bump INBOX_THREAD_INDEX_SHARDS and INBOX_THREAD_INDEX_VERSION) before it fills",
+            fullest, _FIRESTORE_FIELDS_PER_DOC,
+        )
+    return inbox_thread_index_rows(shards, user_id, epoch=epoch)
+
+
+def save_inbox_thread_index(
+    user_id: str, tracked: list[dict[str, Any]], *, epoch: str
+) -> list[dict[str, Any]]:
+    """Build the user's thread index from ``tracked`` — every tracking row,
+    as just read by :func:`list_inbox_messages` — merged into the shards
+    (:func:`inbox_thread_index_built` says why a merge), and return ``tracked``
+    as index rows: what this rebuild uses, exactly as the full read saw it.
+
+    :data:`_THREAD_INDEX_BUILD_SHARDS_PER_BATCH` shards a commit, so a merge
+    of a large inbox (every entry is a field path in the request) stays far
+    under Firestore's 10 MiB request limit. The commits are not atomic
+    together and need not be: a build cut short leaves some shards without
+    this epoch, the index reads as not built, and the next rebuild builds it
+    again. The caller holds the a12 lease."""
+    shards = inbox_thread_index_built(tracked, user_id, epoch=epoch)
+    order = sorted(shards)
+    for start in range(0, len(order), _THREAD_INDEX_BUILD_SHARDS_PER_BATCH):
+        batch = _db().batch()
+        for shard in order[start:start + _THREAD_INDEX_BUILD_SHARDS_PER_BATCH]:
+            batch.set(
+                _inbox_thread_index_ref(user_id, shard), {**shards[shard], "built_at": _now()},
+                merge=True,
+            )
+        batch.commit()
+    return inbox_thread_index_rows(shards, user_id, epoch=epoch) or []
 
 
 # --------------------------------------------------------------------------- #

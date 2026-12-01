@@ -68,6 +68,14 @@ class FakeStore:
         #: The global model breaker document, ``None`` until first written.
         self.model_breaker: dict | None = None
         self.probe_claims: list[str] = []
+        #: ``(user_id, shard) -> shard document`` — the thread index, kept by
+        #: the store's own pure patch/build rules.
+        self.thread_index: dict[tuple[str, int], dict] = {}
+        #: Tracking-row reads as Firestore bills them, full scans among them,
+        #: and how many times the thread index was built from a full scan.
+        self.reads = 0
+        self.full_reads = 0
+        self.index_builds = 0
 
     def get_inbox_model_breaker(self):
         return copy.deepcopy(self.model_breaker)
@@ -152,10 +160,17 @@ class FakeStore:
         return [uid for uid, d in self.connections.items() if (d.get("gmail") or {}).get("connected")]
 
     def list_inbox_messages(self, user_id, *, retry_due=None):
-        return [
-            copy.deepcopy(d) for d in self.messages.values()
-            if d["user_id"] == user_id and (retry_due is None or d.get("retry_due") == retry_due)
+        found = [
+            copy.deepcopy(self.messages[key]) for key in sorted(self.messages)
+            if self.messages[key]["user_id"] == user_id
+            and (retry_due is None or self.messages[key].get("retry_due") == retry_due)
         ]
+        # Firestore bills a query one read per document it returns, and one
+        # for an empty answer.
+        self.reads += max(1, len(found))
+        if retry_due is None:
+            self.full_reads += 1
+        return found
 
     def save_inbox_messages(self, user_id, docs):
         for message_id, fields in docs.items():
@@ -163,14 +178,36 @@ class FakeStore:
             self.messages.setdefault(key, {}).update(
                 {**fields, "user_id": user_id, "message_id": message_id}
             )
+        # The real batch merges the SAME patches into the shards, in the same commit.
+        for shard, patch in firestore_repo.inbox_thread_index_patches(docs).items():
+            _deep_merge(self.thread_index.setdefault((user_id, shard), {}),
+                        copy.deepcopy({"user_id": user_id, **patch}))
         self.events.append("messages")
         return len(docs)
 
     def delete_inbox_messages(self, user_id):
+        for key in [k for k in self.thread_index if k[0] == user_id]:
+            del self.thread_index[key]
         keys = [k for k, d in self.messages.items() if d["user_id"] == user_id]
         for key in keys:
             del self.messages[key]
         return len(keys)
+
+    def get_inbox_thread_index(self, user_id, *, epoch):
+        """One read per shard id, present or not — as a ``get_all`` is billed."""
+        self.reads += firestore_repo.INBOX_THREAD_INDEX_SHARDS
+        shards = {
+            shard: copy.deepcopy(doc) for (uid, shard), doc in self.thread_index.items() if uid == user_id
+        }
+        return firestore_repo.inbox_thread_index_rows(shards, user_id, epoch=epoch)
+
+    def save_inbox_thread_index(self, user_id, tracked, *, epoch):
+        """Merged in, as the real build merges."""
+        built = firestore_repo.inbox_thread_index_built(tracked, user_id, epoch=epoch)
+        for shard, patch in built.items():
+            _deep_merge(self.thread_index.setdefault((user_id, shard), {}), copy.deepcopy(patch))
+        self.index_builds += 1
+        return firestore_repo.inbox_thread_index_rows(built, user_id, epoch=epoch)
 
     def get_users_by_ids(self, user_ids):
         """``self.users`` is keyed by address for readability; the real read
@@ -407,6 +444,7 @@ class FakeLLM:
 STORE_SEAMS = (
     "get_inbox_connection", "save_inbox_connection", "delete_inbox_connection",
     "list_inbox_messages", "save_inbox_messages", "delete_inbox_messages", "get_users_by_ids",
+    "get_inbox_thread_index", "save_inbox_thread_index",
     "take_inbox_lease", "renew_inbox_lease", "release_inbox_lease",
     "list_connected_inbox_user_ids",
     "get_inbox_model_breaker", "open_inbox_model_breaker", "claim_inbox_model_probe",
@@ -1780,6 +1818,7 @@ def test_a_live_sheet_still_mid_thread_walk_gets_its_worktree_on_that_same_fire(
     pipeline.fire(UID, email=EMAIL, now=NOW)  # the rows land on the sheet
     for key in (f"{UID}__a", f"{UID}__b"):  # ...tracked the way phase 0 tracked
         connected.messages[key].pop("thread_id")
+    connected.thread_index.clear()  # ...which was long before the thread index
     for key in ("thread_backfill", "sent_backfill", "worktree"):
         connected.connections[UID].pop(key, None)
     mailbox.listing = ["a", "b"]
@@ -4089,3 +4128,632 @@ def test_an_account_that_dies_again_right_after_a_good_probe_writes_and_charges_
     assert connected.messages == {} and sheet.inserted == []
     assert connected.connections[UID]["checkpoint"]["history_id"] == "800"
     assert connected.model_breaker["open"] is True
+
+
+# --------------------------------------------------------------------------- #
+# Pinned 2026-12-01: the thread index. Every Worktree rebuild used to read
+# EVERY tracking row of the user (34,436 for the largest inbox, on every fire
+# with mail and at least hourly) — most of the project's Firestore reads. It
+# now reads the 32 shards of the thread index, which every tracking write
+# keeps in step in its own batch; the rows are read in full once, to build it.
+# --------------------------------------------------------------------------- #
+
+import random  # noqa: E402
+import re  # noqa: E402
+from dataclasses import asdict  # noqa: E402
+from email.utils import format_datetime  # noqa: E402
+
+#: Every category the triage can answer, noise included.
+_ALL_CATEGORIES = (
+    "action_required", "reply_needed", "finance", "meeting", "fyi", "other",
+    "notification", "newsletter_promo",
+)
+_TAG = re.compile(r"\[c=(\w+);d=(-|\d{4}-\d{2}-\d{2})\]")
+
+
+class _TaggedLLM:
+    """Answers from a tag in the subject — ``[c=<category>;d=<date|->]`` — so
+    a generated history decides its own categories, actions and due dates.
+    ``c=garble`` is a reply the triage cannot read (a ``needs_review`` row)."""
+
+    def __init__(self):
+        self.invocations = 0
+
+    def invoke(self, conversation):
+        self.invocations += 1
+        text = conversation[1].content
+        found = _TAG.search(text)
+        category, due = (found.group(1), found.group(2)) if found else ("fyi", "-")
+        if category == "garble":
+            return type("R", (), {"content": "I cannot say.", "usage_metadata": None})()
+        deadline = None if due == "-" else due
+        noise = category in worktree.NOISE_CATEGORIES
+        action = None if noise and deadline is None else f"Deal with the {category} item"
+        body = {"summary": f"A {category} mail.", "action": action, "deadline": deadline,
+                "category": category}
+        return type("R", (), {"content": json.dumps(body), "usage_metadata": None})()
+
+
+class _World:
+    """One complete set of fakes — store, mailbox, sheet, model — so two
+    implementations can be driven through the same history side by side."""
+
+    def __init__(self):
+        self.store, self.mailbox, self.sheet, self.model = (
+            FakeStore(), FakeMailbox(), FakeSheet(), _TaggedLLM(),
+        )
+        self.store.connections[UID] = _connected_doc()
+        self.store.connections[UID]["backfill"]["state"] = "done"
+
+    def activate(self, monkeypatch, tracked) -> None:
+        for name in STORE_SEAMS:
+            monkeypatch.setattr(firestore_repo, name, getattr(self.store, name))
+        for name in ("profile", "history_since", "list_inbox", "list_inbox_pairs",
+                     "list_sent_pairs", "stamp", "fetch"):
+            monkeypatch.setattr(gmail_client, name, getattr(self.mailbox, name))
+        for name in ("check", "id_rows", "blank_action_ids", "write_rows",
+                     "read_inbox", "write_worktree"):
+            monkeypatch.setattr(sheet_writer, name, getattr(self.sheet, name))
+        monkeypatch.setattr(summarise, "build_llm", lambda: self.model)
+        monkeypatch.setattr(pipeline, "_tracked", tracked)
+
+    def index_rows(self) -> list[dict] | None:
+        """The index as the store would answer it, without counting a read."""
+        epoch = str(self.store.connections[UID]["gmail"]["connected_at"])
+        shards = {s: d for (u, s), d in self.store.thread_index.items() if u == UID}
+        return firestore_repo.inbox_thread_index_rows(shards, UID, epoch=epoch)
+
+    def rows_projected(self) -> list[dict]:
+        return [
+            firestore_repo.inbox_thread_index_project(doc, UID)
+            for key, doc in sorted(self.store.messages.items()) if doc["user_id"] == UID
+        ]
+
+
+def _old_tracked(user_id, doc, lease):
+    """What ``_build_worktree`` did before the index: read every row."""
+    return firestore_repo.list_inbox_messages(user_id)
+
+
+@pytest.fixture()
+def two_worlds(monkeypatch, grant):
+    """``(old, new, use)``: the full-scan build and the index build, each over
+    its own fakes; ``use(world)`` points every seam at that world."""
+    monkeypatch.setattr(gmail_client, "service", lambda creds: "gmail-service")
+    monkeypatch.setattr(sheet_writer, "service", lambda: "sheets-service")
+    monkeypatch.setattr(sheet_writer, "service_account_email", lambda: "hub@project.iam.gserviceaccount.com")
+    from marketing_research_agent import sources_registry
+
+    monkeypatch.setattr(sources_registry, "find_source", lambda sid: None)
+    old, new = _World(), _World()
+    new_tracked = pipeline._tracked
+
+    def use(world):
+        world.activate(monkeypatch, _old_tracked if world is old else new_tracked)
+
+    return old, new, use
+
+
+def _generated_history(seed: int):
+    """A reproducible history: one step at a time, each a time jump (five
+    minutes to twelve days — so threads cross the 3-day chase line and the
+    30-day close line with no mail arriving), maybe some mail, maybe a reply
+    she sent (sometimes one she then deleted), maybe a Status she set, and
+    once, the live sheets' shape — rows tracked before thread ids existed."""
+    rng = random.Random(seed)
+    threads = [f"t{i}" for i in range(9)]
+    topic = {thread: f"Topic {i}" for i, thread in enumerate(threads)}
+    now, count, steps = NOW, 0, []
+    for index in range(36):
+        now = now + rng.choice([
+            timedelta(minutes=5), timedelta(minutes=5), timedelta(hours=2),
+            timedelta(days=1), timedelta(days=3), timedelta(days=4), timedelta(days=12),
+        ])
+        mail = []
+        for _ in range(rng.choice([0, 0, 1, 1, 2, 3])):
+            count += 1
+            thread = rng.choice(threads)
+            category = rng.choice([*_ALL_CATEGORIES, "garble"])
+            at = (now - timedelta(minutes=rng.randint(1, 4))).astimezone(TEAM_TIMEZONE)
+            days = rng.choice([None, None, 0, 2, 9])
+            due = "-" if days is None else (at.date() + timedelta(days=days)).isoformat()
+            mine = rng.random() < 0.15
+            mail.append(Message(
+                id=f"m{count:03d}", thread_id=thread, received_at=at,
+                from_=f"Her Name <{EMAIL}>" if mine else f"someone{rng.randint(1, 4)}@client.in",
+                to="her@firm.com", date_header=format_datetime(at),
+                subject=("Re: " if rng.random() < 0.5 else "") + f"{topic[thread]} [c={category};d={due}]",
+                body_text="Generated.",
+            ))
+        sent = None
+        if rng.random() < 0.3:
+            count += 1
+            deleted = rng.random() < 0.15
+            sent = (f"s{count:03d}", rng.choice(threads),
+                    None if deleted else (now - timedelta(minutes=rng.randint(1, 3))).astimezone(TEAM_TIMEZONE))
+        status = (rng.random(), rng.choice(["Done", "Ignore", "", "In progress"])) if rng.random() < 0.25 else None
+        steps.append({"now": now, "mail": mail, "sent": sent, "status": status, "legacy": index == 8})
+    return steps
+
+
+def _apply_step(world: _World, step: dict, history_id: int) -> None:
+    box = world.mailbox
+    for message in step["mail"]:
+        box.messages[message.id] = message
+    box.history_added = [message.id for message in step["mail"]]
+    box.history_id = str(history_id)
+    if step["sent"]:
+        message_id, thread, at = step["sent"]
+        box.sent.append((message_id, thread))
+        if at is not None:
+            box.sent_times[message_id] = at
+    if step["status"] and world.sheet.rows:
+        pick, value = step["status"]
+        ids = sorted(world.sheet.rows)
+        world.sheet.set_status(ids[int(pick * len(ids))], value)
+    if step["legacy"]:
+        # The two live sheets: rows tracked before the Worktree existed —
+        # retry bookkeeping only, no thread, no time — which is also before
+        # the index existed. About half the rows are reset to that shape.
+        for key in sorted(world.store.messages):
+            doc = world.store.messages[key]
+            if doc.get("kind") != "sent" and sum(map(ord, key)) % 2 == 0:
+                world.store.messages[key] = {
+                    name: doc[name] for name in
+                    ("user_id", "message_id", "status", "attempts", "sheet_row", "retry_due")
+                    if name in doc
+                }
+        for key in ("thread_backfill", "sent_backfill"):
+            world.store.connections[UID].pop(key, None)
+        world.store.thread_index.clear()
+        box.listing = sorted(box.messages)
+
+
+@pytest.mark.parametrize("seed", [3, 11, 29, 47, 101])
+def test_the_worktree_from_the_thread_index_is_the_worktree_a_full_read_builds(
+    two_worlds, monkeypatch, seed
+):
+    """The equivalence pin. The same generated history — mail, replies she
+    sent, Statuses she set, a legacy phase, and long stretches of time with
+    no mail at all — driven through the old full-scan build and the new
+    index build. After every fire the two must agree on everything: the tab,
+    byte for byte; the Worktree record; both backfills; the report; and the
+    tracking rows themselves. And the index must equal a full read of the
+    rows it mirrors, at every step."""
+    old, new, use = two_worlds
+    monkeypatch.setattr(worktree, "MAX_PROCESSES", 6)  # so the tab's cap is exercised
+    monkeypatch.setattr(worktree, "RECENT_RESERVED", 2)
+    # One stamp a fire, so a marker's time often lands on a LATER fire than
+    # the marker itself — a write of ``received_at`` (or ``gone``) alone.
+    monkeypatch.setattr(pipeline, "SENT_STAMPS_PER_FIRE", 1)
+    seen_status: set[str] = set()
+    aged_without_mail = capped = 0
+    previous_tab: list = []
+
+    for number, step in enumerate(_generated_history(seed)):
+        reports = {}
+        for world in (old, new):
+            _apply_step(world, step, 900 + number)
+            use(world)
+            reports[id(world)] = pipeline.fire(UID, email=EMAIL, now=step["now"])
+
+        assert new.sheet.worktree == old.sheet.worktree, f"step {number}: the tab differs"
+        timing = ("seconds",)  # wall clock, the one field that is not a fact of the history
+        assert {k: v for k, v in asdict(reports[id(new)]).items() if k not in timing} ==             {k: v for k, v in asdict(reports[id(old)]).items() if k not in timing}, f"step {number}"
+        for key in ("worktree", "thread_backfill", "sent_backfill"):
+            assert new.store.connections[UID].get(key) == old.store.connections[UID].get(key), \
+                f"step {number}: {key}"
+        assert new.store.messages == old.store.messages, f"step {number}: tracking rows"
+        assert new.index_rows() == new.rows_projected(), f"step {number}: index drifted"
+
+        seen_status.update(new.sheet.worktree_column("Status"))
+        if not step["mail"] and not step["sent"] and new.sheet.worktree != previous_tab:
+            aged_without_mail += 1
+        capped += int((new.store.connections[UID].get("worktree") or {}).get("total", 0) > 6)
+        previous_tab = [list(row) for row in new.sheet.worktree]
+
+    # The history really exercised what the pin is about.
+    assert {worktree.STATUS_OVERDUE_REPLY, worktree.STATUS_WAITING_ON_US} <= seen_status
+    assert aged_without_mail >= 1, "time alone must have moved the tab at least once"
+    assert old.store.full_reads > new.store.full_reads == new.store.index_builds == 2, (
+        "the old build read every row on every rebuild; the new one only to build the "
+        "index — on its first rebuild and once more after the legacy rows reset it"
+    )
+    del capped  # informative only: some seeds overflow the tab, some never do
+
+
+def test_time_alone_turns_a_thread_overdue_through_the_index(connected, mailbox, sheet):
+    """No mail for three days: the thread crosses the chase line on the
+    hourly rebuild, from the index, with no full read."""
+    connected.connections[UID]["backfill"]["state"] = "done"
+    mailbox.messages = {"a": _message("a", thread="t1", at=datetime(2026, 9, 18, 14, 0, tzinfo=TEAM_TIMEZONE))}
+    mailbox.history_added = ["a"]
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert sheet.worktree_column("Status") == [worktree.STATUS_WAITING_ON_US]
+    assert connected.full_reads == connected.index_builds == 1
+
+    mailbox.history_added = []
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(days=4))
+
+    assert sheet.worktree_column("Status") == [worktree.STATUS_OVERDUE_REPLY]
+    assert connected.full_reads == 1, "the rebuild read the index, not the rows"
+
+
+def _history_of(store: FakeStore, total: int) -> None:
+    """``total`` rows tracked already, the way the live inboxes hold them."""
+    for index in range(total):
+        store.messages[f"{UID}__old{index:05d}"] = {
+            "user_id": UID, "message_id": f"old{index:05d}", "status": "ok", "attempts": 1,
+            "sheet_row": None, "retry_due": False, "thread_id": f"old-t{index % 700}",
+            "from_me": False, "received_at": "2026-08-01T10:00:00+05:30",
+            "subject": "Old", "category": "fyi", "deadline": None, "action": None,
+        }
+
+
+@pytest.mark.parametrize("total", [2_000, 8_000])
+@pytest.mark.parametrize("new_mail", [1, 40])
+def test_a_rebuild_reads_the_32_index_shards_whatever_the_history_size(
+    connected, mailbox, sheet, total, new_mail
+):
+    """The read-count pin. The index is built from one full read, once; every
+    rebuild after it — however many rows the user has, however much mail
+    just landed — reads the 32 shards and the (empty) retry query, and the
+    rows it adds go into the shards by the same writes that store them."""
+    connected.connections[UID]["backfill"]["state"] = "done"
+    _history_of(connected, total)
+    mailbox.messages = {"first": _message("first", thread="t0")}
+    mailbox.history_added = ["first"]
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert connected.index_builds == 1 and connected.full_reads == 1
+    built_at = connected.reads
+    assert built_at >= total, "the one-time build read every row"
+
+    fresh = [f"n{i:03d}" for i in range(new_mail)]
+    mailbox.messages.update({m: _message(m, thread=f"t{i % 5}") for i, m in enumerate(fresh)})
+    mailbox.history_added = fresh
+    report = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+
+    assert report.new_rows == new_mail and sheet.worktree_writes == 2
+    rebuild_reads = connected.reads - built_at
+    assert rebuild_reads == firestore_repo.INBOX_THREAD_INDEX_SHARDS + 1, (
+        "32 shards and one empty retry query — not a read per tracked row"
+    )
+    assert connected.full_reads == 1 and connected.index_builds == 1
+    epoch = connected.connections[UID]["gmail"]["connected_at"]
+    shards = {s: d for (u, s), d in connected.thread_index.items() if u == UID}
+    indexed = firestore_repo.inbox_thread_index_rows(shards, UID, epoch=epoch)
+    assert len(indexed) == total + 1 + new_mail, "this fire's rows are in the index already"
+
+
+def test_the_old_full_read_is_what_the_index_replaced(connected, mailbox, sheet, monkeypatch):
+    """The same rebuild through the old line reads every row — the baseline
+    the pin above is measured against."""
+    connected.connections[UID]["backfill"]["state"] = "done"
+    _history_of(connected, 3_000)
+    monkeypatch.setattr(pipeline, "_tracked", _old_tracked)
+    mailbox.messages = {"a": _message("a", thread="t0")}
+    mailbox.history_added = ["a"]
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    before = connected.reads
+    mailbox.messages["b"] = _message("b", thread="t0")
+    mailbox.history_added = ["b"]
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert connected.reads - before >= 3_000
+
+
+def test_a_reconnect_starts_a_new_index_and_a_disconnect_removes_it(connected, mailbox, sheet):
+    connected.connections[UID]["backfill"]["state"] = "done"
+    mailbox.messages = {"a": _message("a", thread="t1")}
+    mailbox.history_added = ["a"]
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert connected.index_builds == 1
+    assert len([k for k in connected.thread_index if k[0] == UID]) == firestore_repo.INBOX_THREAD_INDEX_SHARDS
+
+    # A new consent while connected: the rows stay, the epoch moves, and the
+    # next rebuild reads the rows once more rather than trust an index
+    # written for the connection before.
+    connected.connections[UID]["gmail"]["connected_at"] = (NOW + timedelta(hours=1)).isoformat()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(hours=2))
+    assert connected.index_builds == 2
+
+    pipeline.disconnect(UID)
+    assert connected.messages == {} and connected.thread_index == {}
+
+
+def test_a_late_merge_after_a_disconnect_is_never_read_as_a_built_index():
+    """A fire still running across a disconnect may merge into a shard the
+    disconnect just deleted. That shard has no ``v`` and no epoch; and a
+    whole index written by such a fire carries the OLD epoch. Neither is
+    read as the next connection's index."""
+    rows = [{"message_id": "a", "thread_id": "t1"}, {"message_id": "b"}]
+    built = firestore_repo.inbox_thread_index_built(rows, UID, epoch="E1")
+    assert firestore_repo.inbox_thread_index_rows(built, UID, epoch="E1") == [
+        {"user_id": UID, "message_id": "a", "thread_id": "t1"},
+        {"user_id": UID, "message_id": "b"},
+    ]
+    assert firestore_repo.inbox_thread_index_rows(built, UID, epoch="E2") is None
+    partial = {s: d for s, d in built.items() if s != 0}
+    assert firestore_repo.inbox_thread_index_rows(partial, UID, epoch="E1") is None
+    late = dict(built)
+    late[0] = {"user_id": UID, "t": {"c": "t9"}}  # what a merge into a deleted shard creates
+    assert firestore_repo.inbox_thread_index_rows(late, UID, epoch="E1") is None
+    stale = dict(built)
+    stale[3] = {**built[3], "v": firestore_repo.INBOX_THREAD_INDEX_VERSION + 1}
+    assert firestore_repo.inbox_thread_index_rows(stale, UID, epoch="E1") is None
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_the_index_patches_merge_to_exactly_what_the_rows_merge_to(seed):
+    """Store level, randomized: every kind of write a12 makes — a new row, a
+    retry write with none of the four fields, a thread id found later, a
+    sent marker, its stamp, ``gone``, and a row written over a marker —
+    applied as merges to the rows and as the store's patches to the shards,
+    with the index rebuilt from the rows at random points. The index read
+    back always equals the rows reduced to the four fields, in the order a
+    full read streams them, and no patch ever carries an empty map."""
+    rng = random.Random(seed)
+    rows: dict[str, dict] = {}
+    shards: dict[int, dict] = {}
+    built = firestore_repo.inbox_thread_index_built([], UID, epoch="E")
+    shards.update(copy.deepcopy(built))
+    ids = [f"{rng.randrange(16**8):08x}" for _ in range(120)]
+    for _ in range(400):
+        batch: dict[str, dict] = {}
+        for message_id in rng.sample(ids, rng.randint(1, 12)):
+            kind = rng.choice(["row", "retry", "thread", "marker", "stamp", "gone", "legacy"])
+            batch[message_id] = {
+                "row": lambda: {"thread_id": rng.choice(["", "t1", "t2"]), "from_me": False,
+                                "received_at": "2026-09-17T10:05:00+05:30", "status": "ok",
+                                "category": "fyi", "subject": "S"},
+                "retry": lambda: {"status": "ok", "attempts": 2, "retry_due": False, "sheet_row": 4},
+                "thread": lambda: {"thread_id": rng.choice(["t3", "t4"])},
+                "marker": lambda: {"kind": "sent", "thread_id": "t1", "from_me": True, "received_at": None},
+                "stamp": lambda: {"received_at": "2026-09-18T09:30:00+05:30"},
+                "gone": lambda: {"gone": True},
+                "legacy": lambda: {"status": "ok", "attempts": 1, "sheet_row": 2, "retry_due": False},
+            }[kind]()
+        for message_id, fields in batch.items():
+            rows.setdefault(message_id, {}).update({**fields, "user_id": UID, "message_id": message_id})
+        patches = firestore_repo.inbox_thread_index_patches(batch)
+        for patch in patches.values():
+            assert all(isinstance(entries, dict) and entries for entries in patch.values()), patch
+        for shard, patch in patches.items():
+            _deep_merge(shards.setdefault(shard, {}), copy.deepcopy(patch))
+        if rng.random() < 0.05:
+            shards = copy.deepcopy(firestore_repo.inbox_thread_index_built(list(rows.values()), UID, epoch="E"))
+        expected = [firestore_repo.inbox_thread_index_project(rows[m], UID) for m in sorted(rows)]
+        assert firestore_repo.inbox_thread_index_rows(shards, UID, epoch="E") == expected
+
+
+# ---- the store's own functions, over an in-memory Firestore -------------------
+
+class _MemRef:
+    def __init__(self, db, collection: str, doc_id: str):
+        self._db, self.collection, self.id = db, collection, doc_id
+
+    @property
+    def key(self):
+        return (self.collection, self.id)
+
+
+class _MemSnap:
+    def __init__(self, ref: _MemRef, doc):
+        self.reference, self.id, self._doc = ref, ref.id, doc
+        self.exists = doc is not None
+
+    def to_dict(self):
+        return copy.deepcopy(self._doc)
+
+
+class _MemQuery:
+    def __init__(self, db, collection: str, filters: list):
+        self._db, self._collection, self._filters = db, collection, filters
+
+    def where(self, *, filter):
+        return _MemQuery(self._db, self._collection, [*self._filters, filter])
+
+    def stream(self):
+        for (collection, doc_id), doc in sorted(self._db.docs.items()):
+            if collection != self._collection:
+                continue
+            if all(f.op_string == "==" and doc.get(f.field_path) == f.value for f in self._filters):
+                self._db.reads += 1
+                yield _MemSnap(_MemRef(self._db, collection, doc_id), doc)
+
+
+class _MemCollection:
+    def __init__(self, db, name: str):
+        self._db, self._name = db, name
+
+    def document(self, doc_id: str) -> _MemRef:
+        return _MemRef(self._db, self._name, doc_id)
+
+    def where(self, *, filter):
+        return _MemQuery(self._db, self._name, [filter])
+
+
+def _firestore_merge(target: dict, data: dict) -> None:
+    """``set(..., merge=True)`` as the client sends it: every leaf is a field
+    path, and an EMPTY map is itself a leaf (it replaces what was there)."""
+    for key, value in data.items():
+        if isinstance(value, dict) and value:
+            if not isinstance(target.get(key), dict):
+                target[key] = {}
+            _firestore_merge(target[key], value)
+        else:
+            target[key] = copy.deepcopy(value)
+
+
+class _MemBatch:
+    def __init__(self, db):
+        self._db, self.ops = db, []
+
+    def set(self, ref, data, merge=False):
+        self.ops.append(("set", ref.key, copy.deepcopy(data), merge))
+
+    def delete(self, ref):
+        self.ops.append(("delete", ref.key, None, False))
+
+    def commit(self, timeout=None):
+        assert len(self.ops) <= 500, "Firestore refuses a batch of more than 500 writes"
+        for op, key, data, merge in self.ops:
+            if op == "delete":
+                self._db.docs.pop(key, None)
+            elif merge:
+                _firestore_merge(self._db.docs.setdefault(key, {}), data)
+            else:
+                self._db.docs[key] = data
+        self._db.commits.append(list(self.ops))
+
+
+class _MemFirestore:
+    def __init__(self):
+        self.docs: dict[tuple[str, str], dict] = {}
+        self.commits: list[list] = []
+        self.reads = 0
+
+    def collection(self, name: str) -> _MemCollection:
+        return _MemCollection(self, name)
+
+    def batch(self) -> _MemBatch:
+        return _MemBatch(self)
+
+    def get_all(self, refs):
+        for ref in refs:
+            self.reads += 1  # a missing document is billed as a read too
+            yield _MemSnap(ref, self.docs.get(ref.key))
+
+
+def test_the_stores_writes_keep_the_index_in_step_batch_by_batch(monkeypatch):
+    """The real ``firestore_repo`` functions, no Firestore reached: a save of
+    1,000 rows commits each row's index entry in the SAME batch as the row,
+    no batch exceeds Firestore's 500 writes, a shard is written about once
+    per save, a rebuild is 32 reads, and a disconnect removes the index."""
+    db = _MemFirestore()
+    monkeypatch.setattr(firestore_repo, "_db", lambda: db)
+    shards = firestore_repo.INBOX_THREAD_INDEX_SHARDS
+    epoch = "2026-09-17T09:00:00+00:00"
+
+    assert firestore_repo.get_inbox_thread_index(UID, epoch=epoch) is None, "nothing built yet"
+    assert db.reads == shards
+    firestore_repo.save_inbox_messages(UID, {"pre": {"status": "ok", "attempts": 1}})
+    rows = firestore_repo.save_inbox_thread_index(
+        UID, firestore_repo.list_inbox_messages(UID), epoch=epoch,
+    )
+    assert rows == [{"user_id": UID, "message_id": "pre"}]
+
+    docs = {f"{i:06x}": {"thread_id": f"t{i % 37}", "received_at": "2026-09-17T10:05:00+05:30",
+                         "status": "ok", "category": "fyi"} for i in range(1000)}
+    db.commits.clear()
+    firestore_repo.save_inbox_messages(UID, docs)
+    index_writes = 0
+    for ops in db.commits:
+        assert len(ops) <= 500
+        written = {key[1].split("__", 1)[1] for op, key, _d, _m in ops
+                   if key[0] == firestore_repo.INBOX_MESSAGES}
+        indexed: set[str] = set()
+        for op, key, data, merge in ops:
+            if key[0] == firestore_repo.INBOX_THREAD_INDEX:
+                assert merge, "a save merges into the index; only a build overwrites it"
+                assert "v" not in data and "epoch" not in data, "only a build marks it built"
+                indexed |= set(data.get("t") or {})
+                index_writes += 1
+        assert indexed == written, "every row's index entry is in its own batch"
+    assert len(db.commits) == 3
+    assert index_writes <= shards + len(db.commits), "rows go in shard by shard"
+
+    db.reads = 0
+    got = firestore_repo.get_inbox_thread_index(UID, epoch=epoch)
+    assert db.reads == shards, "a rebuild is 32 reads by id, whatever the history"
+    assert got == [
+        firestore_repo.inbox_thread_index_project(doc, UID)
+        for doc in firestore_repo.list_inbox_messages(UID)
+    ]
+    assert firestore_repo.get_inbox_thread_index(UID, epoch="another connection") is None
+
+    assert firestore_repo.delete_inbox_messages(UID) == 1001
+    assert not [k for k in db.docs if k[0] == firestore_repo.INBOX_THREAD_INDEX]
+    firestore_repo.save_inbox_messages(UID, {"late": {"thread_id": "t1"}})  # a fire still running
+    assert firestore_repo.get_inbox_thread_index(UID, epoch=epoch) is None
+
+
+def test_the_shard_of_a_message_is_stable_and_spread():
+    """A digest, not Python's per-process ``hash``: every revision and every
+    instance must put a message on the same shard."""
+    assert firestore_repo.inbox_thread_index_shard("18c5f3a2b1d4e6f7") == firestore_repo.inbox_thread_index_shard("18c5f3a2b1d4e6f7")
+    counts = [0] * firestore_repo.INBOX_THREAD_INDEX_SHARDS
+    for index in range(32_000):
+        counts[firestore_repo.inbox_thread_index_shard(f"{index * 7919:016x}")] += 1
+    assert min(counts) > 800 and max(counts) < 1200, counts
+    import hashlib
+
+    digest = hashlib.sha1(b"18c5f3a2b1d4e6f7").digest()
+    assert firestore_repo.inbox_thread_index_shard("18c5f3a2b1d4e6f7") == (
+        int.from_bytes(digest[:4], "big") % firestore_repo.INBOX_THREAD_INDEX_SHARDS
+    )
+
+
+def test_rows_written_while_the_index_is_built_are_kept_not_erased(store, monkeypatch):
+    """The build reads every row, then writes. A fire that overran its lease
+    still records its rows (by design), so a write CAN land in between: a
+    new row, a thread id found, a stamp. The build is merged in and never
+    writes an empty value, so none of them is lost or weakened."""
+    store.messages.update({
+        f"{UID}__old": {"user_id": UID, "message_id": "old", "status": "ok"},
+        f"{UID}__s1": {"user_id": UID, "message_id": "s1", "kind": "sent",
+                       "thread_id": "t1", "received_at": None},
+    })
+    real_read = store.list_inbox_messages
+
+    def read_then_another_fire_writes(user_id, *, retry_due=None):
+        seen = real_read(user_id, retry_due=retry_due)
+        store.save_inbox_messages(user_id, {
+            "late": {"thread_id": "t2", "received_at": "2026-09-18T09:00:00+05:30"},
+            "old": {"thread_id": "t1"},
+            "s1": {"received_at": "2026-09-18T09:30:00+05:30"},
+        })
+        return seen
+
+    monkeypatch.setattr(firestore_repo, "list_inbox_messages", read_then_another_fire_writes)
+    tracked = firestore_repo.list_inbox_messages(UID)
+    used = store.save_inbox_thread_index(UID, tracked, epoch="E")
+
+    assert [row["message_id"] for row in used] == ["old", "s1"], "this rebuild uses what it read"
+    assert store.get_inbox_thread_index(UID, epoch="E") == [
+        {"user_id": UID, "message_id": "late", "thread_id": "t2",
+         "received_at": "2026-09-18T09:00:00+05:30"},
+        {"user_id": UID, "message_id": "old", "thread_id": "t1"},
+        {"user_id": UID, "message_id": "s1", "kind": "sent", "thread_id": "t1",
+         "received_at": "2026-09-18T09:30:00+05:30"},
+    ], "the next rebuild sees every write, the late ones included"
+
+
+def test_the_stores_build_is_merged_in_so_writes_during_the_read_survive(monkeypatch):
+    """The real build, over the in-memory Firestore: rows written after the
+    full read and before the build's commits keep their entries and their
+    filled-in values, and the build goes out a few shards a commit."""
+    db = _MemFirestore()
+    monkeypatch.setattr(firestore_repo, "_db", lambda: db)
+    firestore_repo.save_inbox_messages(UID, {
+        "a": {"thread_id": "", "status": "ok"},
+        "s": {"kind": "sent", "thread_id": "t1", "received_at": None},
+    })
+    seen = firestore_repo.list_inbox_messages(UID)
+    firestore_repo.save_inbox_messages(UID, {  # another fire, mid-build
+        "a": {"thread_id": "t9"}, "s": {"received_at": "2026-09-18T09:30:00+05:30"},
+        "late": {"thread_id": "t2"},
+    })
+    db.commits.clear()
+
+    used = firestore_repo.save_inbox_thread_index(UID, seen, epoch="E")
+
+    assert used == [{"user_id": UID, "message_id": "a"},
+                    {"user_id": UID, "message_id": "s", "kind": "sent", "thread_id": "t1"}]
+    assert all(merge for ops in db.commits for _op, _key, _data, merge in ops), "merged, never overwritten"
+    assert len(db.commits) == firestore_repo.INBOX_THREAD_INDEX_SHARDS // 8
+    assert firestore_repo.get_inbox_thread_index(UID, epoch="E") == [
+        {"user_id": UID, "message_id": "a", "thread_id": "t9"},
+        {"user_id": UID, "message_id": "late", "thread_id": "t2"},
+        {"user_id": UID, "message_id": "s", "kind": "sent", "thread_id": "t1",
+         "received_at": "2026-09-18T09:30:00+05:30"},
+    ]
