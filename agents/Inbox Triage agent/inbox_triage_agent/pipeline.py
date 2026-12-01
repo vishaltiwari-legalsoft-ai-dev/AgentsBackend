@@ -86,7 +86,9 @@ from app.services import firestore_repo
 
 from . import gmail_client, gmail_oauth, sheet_writer, summarise, user_label, worktree
 from .gmail_client import GmailUnavailable, HistoryExpired, MessageGone
-from .gmail_oauth import ExchangeFailed, RevokedGrant, TokenKeyMissing, TokenRefreshFailed
+from .gmail_oauth import (
+    ExchangeFailed, RevokedGrant, SealedTokenUnreadable, TokenKeyMissing, TokenRefreshFailed,
+)
 from .sheet_layout import RowFacts, agent_values, parse_sheet_ref, sheet_url
 from .sheet_writer import (
     CHECK_MR_SOURCE, CHECK_OK, ORDER_BLOCKED, ORDER_FILTERED, ORDER_RETRY_SECONDS,
@@ -145,13 +147,13 @@ FIRE_BUDGET_SECONDS = 240.0
 #: Kept back from the budget for the two writes and the persist at the end.
 WRITE_RESERVE_SECONDS = 20.0
 #: Kept back on top of that for the Worktree pass while either of its
-#: one-time backfills is still going — one Firestore scan, the two backfills'
-#: Gmail reads, one sheet read and at most one Sheets write.
+#: one-time backfills is still going — the thread index (32 reads by id), the
+#: two backfills' Gmail reads, one sheet read and at most one Sheets write.
 WORKTREE_RESERVE_SECONDS = 45.0
 #: And kept back inside that, so the sheet read and the tab's write always
 #: happen however long the backfills took. Once the backfills are done this
-#: is ALL the Worktree pass holds back: a rebuild is one scan, one read and at
-#: most one write. A tab that is not ours holds back nothing.
+#: is ALL the Worktree pass holds back: a rebuild is the thread index, one
+#: sheet read and at most one write. A tab that is not ours holds back nothing.
 WORKTREE_WRITE_RESERVE_SECONDS = 12.0
 #: The least work time worth starting a fire for, after the reserves. Below
 #: it the fire is ``deferred`` rather than run for nothing.
@@ -682,7 +684,7 @@ def _revoke_stored_grant(doc: dict) -> bool:
         return False
     try:
         plain = gmail_oauth.open_(str(sealed))
-    except (RevokedGrant, TokenKeyMissing):
+    except (RevokedGrant, TokenKeyMissing, SealedTokenUnreadable):
         return False
     return gmail_oauth.revoke(plain)
 
@@ -1171,6 +1173,10 @@ def fire(
         _record_deferred(user_id, doc, report.deferred, now)
         logger.warning("a12 fire for user %s deferred after the sheet check", user_label(user_id))
     except RevokedGrant as exc:
+        logger.warning(
+            "a12 fire for user %s: the Gmail connection is marked revoked (google_error=%s)",
+            user_label(user_id), getattr(exc, "google_error", "") or "none",
+        )
         _mark_revoked(user_id, doc, str(exc), now)
         report.ok, report.error = False, str(exc)
     except (GmailUnavailable, SheetsUnavailable, ModelUnavailable, TokenRefreshFailed, HttpError) as exc:
@@ -1686,7 +1692,7 @@ def _worktree_pass(
     Runs only when it would change something: mail landed or a row was
     rewritten this fire, the last build is over an hour old, one of the two
     one-time backfills is still going, or a sent marker is still waiting for
-    its timestamp. Otherwise it costs nothing at all — not a Firestore scan,
+    its timestamp. Otherwise it costs nothing at all — not a Firestore read,
     not a Gmail call, not a sheet read, not a write.
 
     Nothing here can fail the fire. The Worktree is derived from rows that are
@@ -1743,7 +1749,7 @@ def _build_worktree(
     previous: dict, spreadsheet_id: str, sheets, now: datetime, deadline: float,
     lease: _Lease,
 ) -> tuple[dict, dict, dict]:
-    tracked = firestore_repo.list_inbox_messages(user_id)
+    tracked = _tracked(user_id, doc, lease)
     markers = {
         str(entry.get("message_id") or ""): dict(entry)
         for entry in tracked if entry.get("message_id") and worktree.is_sent_marker(entry)
@@ -1802,6 +1808,38 @@ def _build_worktree(
         spreadsheet_id, values, previous_rows=int(previous.get("rows") or 0), svc=sheets
     )
     return thread_backfill, sent_backfill, state
+
+
+def _tracked(user_id: str, doc: dict, lease: _Lease) -> list[dict]:
+    """Every tracking row of the user, reduced to the four fields a build
+    reads (``thread_id``, ``kind``, ``received_at``, ``gone``).
+
+    From the thread index — :data:`firestore_repo.INBOX_THREAD_INDEX_SHARDS`
+    reads, whatever the history size — which every tracking write keeps in
+    step in its own batch. Only when there is no complete index for this
+    connection yet (the first rebuild after it shipped, or after a
+    reconnect) are the rows read in full, once, and the index written from
+    them.
+
+    What makes that overwrite safe: tracking rows are written only by the
+    fire holding this lease, and the lease is made to cover the write after
+    the long read — proved with the store if it is running short, so a fire
+    whose lease ran out and was taken writes nothing (:class:`LeaseLost`,
+    caught by the pass). A disconnect clears the lease without this fire
+    noticing, but it also ends the epoch (``gmail.connected_at``) the index
+    is written for, so whatever this fire writes is never read as the next
+    connection's."""
+    epoch = str((doc.get("gmail") or {}).get("connected_at") or "")
+    indexed = firestore_repo.get_inbox_thread_index(user_id, epoch=epoch)
+    if indexed is not None:
+        return indexed
+    tracked = firestore_repo.list_inbox_messages(user_id)
+    lease.cover(RETRIED_COVER_SECONDS)
+    logger.info(
+        "a12: thread index for user %s built from %d tracking rows (a one-time full read)",
+        user_label(user_id), len(tracked),
+    )
+    return firestore_repo.save_inbox_thread_index(user_id, tracked, epoch=epoch)
 
 
 def _worktree_hash(values: list[list[str]]) -> str:

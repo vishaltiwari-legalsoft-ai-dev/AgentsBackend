@@ -2,21 +2,20 @@
 
 Mounted under ``/api/seo-geo``. Auth: any signed-in user reads and runs; only a
 Creator edits the brand registry; the cron entry is gated by ``x-cron-key``
-(matched against ``SEO_CRON_KEY``, endpoint is inert until that env var is set).
+(matched against ``SEO_CRON_KEY``) or a Cloud Scheduler OIDC token, via
+``require_cron_caller`` — inert until one of the two is configured.
 """
 from __future__ import annotations
 
-import hmac
 import logging
-import os
 import re
 
 from datetime import date, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
 
-from app.security import get_current_user, require_creator
+from app.security import get_current_user, require_creator, require_cron_caller
 from app.services.run_tracking import CHANGE, CRON, JOB, Activity, ActivityTrail
 from seo_geo_agent import advisor as seo_advisor
 from seo_geo_agent import gsc_oauth as seo_oauth
@@ -746,8 +745,8 @@ def ask_expert(brand_id: str, payload: AskIn, user=Depends(get_current_user),
 
 # ------------------------------- cron -------------------------------
 
-@router.post("/seo-geo/cron/run")
-def cron_run(request: Request, response: Response,
+@router.post("/seo-geo/cron/run", dependencies=[Depends(require_cron_caller("SEO_CRON_KEY"))])
+def cron_run(response: Response,
              act: Activity = trail.records("cron", "Scheduled SEO sweep",
                                            unit=JOB, actor=CRON)):
     """Scheduled per-brand sweep.
@@ -767,11 +766,6 @@ def cron_run(request: Request, response: Response,
     night (every shift ~0), the stored history covered half as many nights and
     the Serper spend doubled. A brand whose rankings weren't updated still ran:
     it is counted in ``rank_checks_failed`` and logged, not failed."""
-    expected = os.environ.get("SEO_CRON_KEY", "")
-    if not expected:
-        raise HTTPException(status_code=503, detail="SEO_CRON_KEY not configured")
-    if not hmac.compare_digest(request.headers.get("x-cron-key", ""), expected):
-        raise HTTPException(status_code=403, detail="Bad cron key")
     results = {}
     rank_failed: list[str] = []
     for brand in insights.list_brands():

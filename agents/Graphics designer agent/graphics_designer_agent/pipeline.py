@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import uuid
 from dataclasses import asdict
@@ -1236,6 +1237,36 @@ def _logo_placement_hint(layout: dict) -> str:
 # only for the shared base (2 calls), not once per frame.
 # --------------------------------------------------------------------------- #
 
+# A print page — or a photo slot on one — is NOT a studio preset, and this
+# module keeps no table of pages: the one place a page's size is stated is the
+# document renderer's spec (creative/render_spec.json → page_sizes). A caller
+# passes the shape it needs as "W:H"; the backbone generates at the nearest
+# ratio its stages accept (the presets — every stage's prompt, canvas and
+# provider call is keyed on them) and the caller fits the result to its slot.
+
+def backbone_aspect_ratio(shape: str | None) -> str:
+    """The aspect ratio Stage 1 / Stage 2 will actually generate for ``shape``.
+
+    ``shape`` is a studio preset (``"4:5"`` — returned as is) or any ``"W:H"``:
+    a print page's size (``"612:792"``) or a photo slot's own pixel shape
+    (``"2550:1782"``). Anything that is not a preset is mapped to the NEAREST
+    preset by shape — a landscape slot gets a landscape image instead of the
+    silent 4:5 default this used to fall back to. Only a value that is not a
+    shape at all falls back to the default."""
+    token = str(shape or "").strip().lower()
+    if token in ASPECT_RATIOS:
+        return token
+    try:
+        w, h = (float(part) for part in token.split(":"))
+        if w <= 0 or h <= 0:
+            raise ValueError(token)
+    except ValueError:
+        return DEFAULT_AR
+    want = math.log(w / h)
+    return min(ASPECT_RATIOS,
+               key=lambda ar: abs(math.log(ASPECT_RATIOS[ar]["w"] / ASPECT_RATIOS[ar]["h"]) - want))
+
+
 def establish_base(
     brand_id: str | None,
     aspect_ratio: str = "1:1",
@@ -1246,6 +1277,9 @@ def establish_base(
     subject: str | None = None,
     provider: ImageProvider | None = None,
     user_id: str = "creative-agent",
+    stage1_only: bool = False,
+    subject_placement: str | None = None,
+    foundation: dict | None = None,
 ) -> dict:
     """Run the backbone's Stage 1 (foundation) + Stage 2 (subject) once to create
     the shared visual system a multi-frame creative is built on.
@@ -1258,17 +1292,48 @@ def establish_base(
     scene — this is how a carousel gets a DISTINCT image per slide while every base
     still shares the same brand Stage-1 foundation/palette. It rides the existing
     custom-element ("AI" variant) path, so no new prompt machinery is needed.
+
+    ``aspect_ratio`` may be a studio preset or any ``"W:H"`` (a print page, a photo slot)
+    — see :func:`backbone_aspect_ratio` for what is generated; the caller fits
+    the image to its exact slot.
+
+    ``stage1_only=True`` stops after the approved Stage-1 foundation (one image
+    call): the brand background with no subject, read back with
+    :func:`approved_foundation_png`. The run is left ready for Stage 2.
+
+    ``foundation`` is such a run: pass it back to run Stage 2 on it WITHOUT
+    generating Stage 1 again (one image call). That is how a document gets one
+    shared foundation and, where it needs one, a photo on it — and how a
+    failed Stage 2 leaves the foundation it was built on usable.
+
+    ``subject_placement`` is one of the studio's nine placement cells
+    (``"bottom-center"`` …) for the Stage-2 subject; ``None`` keeps the
+    studio's automatic placement.
+
+    ``user_id`` is the owner the run is recorded under. A caller that has a
+    real owner must pass it; the default only names the legacy callers that
+    do not yet.
     """
-    run = create_run(user_id, brand_id)
-    run["config"]["aspect_ratio"] = aspect_ratio if aspect_ratio in ASPECT_RATIOS else DEFAULT_AR
     pack = registry.get_pack(brand_id)
     # ``provider`` stays None unless a caller pins one: generate() then resolves
     # each stage's own model (Stage 1 = the gradient model, Stage 2 = the image
     # model), exactly as the studio does.
-
-    v1 = stage1_variant or (pack.stage1_variants[0]["id"] if pack.stage1_variants else "A")
-    generate(run, 1, variant=v1, provider=provider, extra_references=reference_images)
-    approve(run, 1)
+    if foundation is not None:
+        run = foundation
+        if run.get("brand_id") != pack.id:
+            raise PipelineError("The foundation run belongs to a different brand.")
+        if _approved_png(run, 1) is None:
+            raise PipelineError("The foundation run has no approved Stage 1 image.")
+    else:
+        run = create_run(user_id, brand_id)
+        run["config"]["aspect_ratio"] = backbone_aspect_ratio(aspect_ratio)
+        v1 = stage1_variant or (pack.stage1_variants[0]["id"] if pack.stage1_variants else "A")
+        generate(run, 1, variant=v1, provider=provider, extra_references=reference_images)
+        approve(run, 1)
+    if stage1_only:
+        return run
+    if subject_placement:
+        run["config"]["element_placement"] = subject_placement
     if subject and subject.strip():
         run["config"]["custom_element"] = {"subject": subject.strip()}
         v2 = "AI"
@@ -1284,6 +1349,23 @@ def approved_base_png(run: dict) -> bytes | None:
     or None. Public accessor so the creative layer can analyse the base — e.g. the
     layout brain inspecting where the subject landed — before the text overlay."""
     return _approved_png(run, 2)
+
+
+def approved_foundation_png(run: dict) -> bytes | None:
+    """The run's approved Stage-1 foundation (the brand background, no subject),
+    or None — what a ``stage1_only`` base produces."""
+    return _approved_png(run, 1)
+
+
+def approved_attempt(run: dict, stage: int) -> dict | None:
+    """The attempt record behind a stage's approved image — which attempt it
+    was, and the provider and model that made it — or None when the stage has
+    no approval. For callers that record where an image came from."""
+    st = run["stages"][str(stage)]
+    approved = st.get("approved")
+    if not approved:
+        return None
+    return next((a for a in st["attempts"] if a["attempt"] == approved["attempt"]), None)
 
 
 def render_frame_on_base(

@@ -1,0 +1,126 @@
+{
+  "_about": "What the brochure / flyer renderer is told, as data: paper, output, which templates show an image and what kind, how many image calls a document may make, the fit pass's steps and cut-offs, and the type scale. Loaded once at import by creative/brochure_render.py (SPEC) and read by brochure_layout.py and document_builder.py. Lengths are PDF points on a US-Letter-wide page (they scale with the page width); shares are fractions of the page height unless a key says otherwise. Page geometry that is still written in the templates' code is listed in the hardcode ledger, not here.",
+  "version": 1,
+
+  "output": {
+    "print_dpi": 300,
+    "pdf_jpeg_quality": 88,
+    "preview_max_width_px": 1240,
+    "preview_jpeg_quality": 84
+  },
+
+  "page_sizes": {
+    "_about": "Trim sizes in PDF points (1/72 in).",
+    "letter": [612.0, 792.0],
+    "a4": [595.276, 841.89],
+    "legacy": [595.0, 743.75]
+  },
+  "default_page_size": "legacy",
+
+  "documents": {
+    "_about": "Per document kind: the page size used when neither the caller nor the plan names one, the most pages it may have, and the most image-model calls ONE build may make (a build that would need more is refused before it makes any).",
+    "brochure": {"default_page_size": "legacy", "max_pages": 12, "image_calls": 2},
+    "flyer": {"default_page_size": "letter", "max_pages": 1, "image_calls": 2}
+  },
+
+  "image_sources": {
+    "_about": "What a photo slot can be for, and which pipeline stages produce it. Stage 1 is the brand foundation; stage 2 is a scene on that foundation. One base is established per document, so its image calls are the distinct stages its slots need.",
+    "photo": {"stages": [1, 2]},
+    "brand_background": {"stages": [1]}
+  },
+
+  "photo_slots": {
+    "_about": "Per template: null means the template has NO image slot and no image is ever requested for such a page. 'id' is the key an image is stored and passed back under; 'source' is a key of image_sources; 'placement' is one of the pipeline's nine subject cells (or null); 'focus' is the point of the image kept in view when it is cropped to the slot, as [x, y] in 0..1.",
+    "cover": {"id": "cover", "kind": "hero", "source": "photo", "placement": "bottom-center",
+              "focus": [0.5, 1.0], "top_share": 0.46, "fade_edge": "top", "fade_share": 0.2},
+    "cta_contact": {"id": "closing", "kind": "band", "source": "brand_background", "placement": null,
+                    "focus": [0.5, 0.35], "height_share": 0.36, "fade_edge": "bottom", "fade_share": 0.32},
+    "flyer": {"id": "flyer", "kind": "card", "source": "photo", "placement": "middle-center",
+              "focus": [0.5, 0.36], "focus_beside": [0.5, 0.4],
+              "min_share": 0.17, "preferred_share": 0.26, "max_share": 0.34, "max_share_alone": 0.42,
+              "beside_min_aspect": 1.5, "beside_card_width_share": 0.54},
+    "card_grid": null,
+    "steps": null,
+    "testimonial": null,
+    "feature": null
+  },
+
+  "flyer": {
+    "_about": "Per variant: what it leads with, then everything else between the headline and the footer, in order. 'photo' is the image card. A block whose plan field is empty is not on the page.",
+    "variants": {
+      "event": ["details", "photo", "bullets", "price"],
+      "service": ["bullets", "photo", "details", "price"],
+      "promo": ["price", "photo", "bullets", "details"]
+    }
+  },
+
+  "fit": {
+    "_about": "The fit pass. 'scales' are tried largest first (1.0 is the normal size; a role's own minimum in type_scale is the floor). 'rooms' open the spacing of a page with height to spare; 'talls' is how much taller than its words a pull-quote card may be made, up to 'tall_fill' of the page. An arrangement that takes less than 'light_fill' of the height makes the alternatives be tried; the preferred arrangement is kept when it fits at 'prefer_first_from' or larger. Up to 'steps_side_by_side_max' steps may stand side by side as columns (a layout choice about column width — it is NOT a limit on how many steps a page may have; more are set as a numbered list). 'compact' is the most lines a piece of copy may take (at the normal size) for its block to be set in narrow columns.",
+    "scales": [1.25, 1.2, 1.15, 1.1, 1.05, 1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6],
+    "cover_max_scale": 1.15,
+    "pull_quote_scales": [1.65, 1.5, 1.4, 1.3],
+    "rooms": [1.0, 1.15, 1.3, 1.45, 1.6, 1.8, 2.0],
+    "talls": [1.0, 1.1, 1.2, 1.3],
+    "tall_fill": 0.72,
+    "light_fill": 0.5,
+    "prefer_first_from": 0.9,
+    "steps_side_by_side_max": 3,
+    "compact": {
+      "card_columns": {"card_title": 1, "card_body": 2},
+      "step_columns": {"step_title": 2, "step_body": 3},
+      "detail_columns": {"detail_label": 1, "detail_value": 2},
+      "bullet_columns": {"flyer_bullet": 2}
+    }
+  },
+
+  "thresholds": {
+    "_about": "Cut-offs. 'min_contrast' is WCAG AA for body text and holds for every text/background pair. A logo or a button whose contrast against what is under it falls below its 'visible' value is given a plate / inverted. A page tint is eased toward white until its luminance is at least 'page_tint_luminance'; a kit 'light' colour darker than 'light_stop_luminance' is lightened first.",
+    "min_contrast": 4.5,
+    "logo_visible_contrast": 1.6,
+    "button_visible_contrast": 1.6,
+    "page_tint_luminance": 0.83,
+    "light_stop_luminance": 0.4
+  },
+
+  "style": {
+    "shadow_opacity": 0.15,
+    "shadow_color": "#101C38",
+    "card_padding_pt": 18
+  },
+
+  "neutral_palette": {
+    "_about": "What a document is drawn in when the brand kit gives no gradient of its own: greys, never another brand's colour. Every page drawn with it is flagged 'no_brand_gradient'. 'gradient' runs light to deep; 'text' is the ink, and also what stands in for a colour value that cannot be read.",
+    "gradient": ["#FFFFFF", "#DDE1E7", "#8D96A3", "#3F4856"],
+    "text": "#161616"
+  },
+
+  "type_scale": {
+    "_about": "Per kind of copy: the font role (heading | strong | body), its normal, minimum and maximum size in points, and its line height as a multiple of the size. The minimum is the floor the fit pass never goes below.",
+    "cover_title":    {"role": "heading", "normal_pt": 40.0, "min_pt": 24.0, "max_pt": 46.0, "line_height": 1.10},
+    "cover_subtitle": {"role": "body",    "normal_pt": 15.0, "min_pt": 10.5, "max_pt": 17.5, "line_height": 1.40},
+    "heading":        {"role": "heading", "normal_pt": 26.0, "min_pt": 17.0, "max_pt": 31.0, "line_height": 1.14},
+    "intro":          {"role": "body",    "normal_pt": 12.5, "min_pt": 10.0, "max_pt": 15.0, "line_height": 1.45},
+    "card_title":     {"role": "heading", "normal_pt": 11.5, "min_pt": 9.0,  "max_pt": 14.5, "line_height": 1.22},
+    "card_body":      {"role": "body",    "normal_pt": 10.5, "min_pt": 9.0,  "max_pt": 13.5, "line_height": 1.45},
+    "badge":          {"role": "heading", "normal_pt": 11.5, "min_pt": 8.5,  "max_pt": 14.5, "line_height": 1.00},
+    "step_title":     {"role": "heading", "normal_pt": 14.0, "min_pt": 10.5, "max_pt": 17.5, "line_height": 1.22},
+    "step_body":      {"role": "body",    "normal_pt": 10.5, "min_pt": 9.0,  "max_pt": 13.5, "line_height": 1.45},
+    "quote":          {"role": "body",    "normal_pt": 17.0, "min_pt": 11.0, "max_pt": 28.0, "line_height": 1.50},
+    "author":         {"role": "heading", "normal_pt": 12.5, "min_pt": 10.0, "max_pt": 15.5, "line_height": 1.25},
+    "role":           {"role": "body",    "normal_pt": 10.5, "min_pt": 9.0,  "max_pt": 13.0, "line_height": 1.35},
+    "cta_heading":    {"role": "heading", "normal_pt": 31.0, "min_pt": 19.0, "max_pt": 37.0, "line_height": 1.12},
+    "cta_body":       {"role": "body",    "normal_pt": 13.5, "min_pt": 10.5, "max_pt": 16.5, "line_height": 1.45},
+    "contact_name":   {"role": "heading", "normal_pt": 13.0, "min_pt": 10.0, "max_pt": 16.0, "line_height": 1.30},
+    "contact":        {"role": "body",    "normal_pt": 12.5, "min_pt": 10.0, "max_pt": 15.5, "line_height": 1.30},
+    "feature_body":   {"role": "body",    "normal_pt": 12.0, "min_pt": 9.5,  "max_pt": 14.5, "line_height": 1.50},
+    "flyer_headline": {"role": "heading", "normal_pt": 34.0, "min_pt": 21.0, "max_pt": 40.0, "line_height": 1.10},
+    "flyer_subhead":  {"role": "body",    "normal_pt": 14.0, "min_pt": 10.5, "max_pt": 16.5, "line_height": 1.40},
+    "detail_label":   {"role": "heading", "normal_pt": 9.5,  "min_pt": 8.0,  "max_pt": 11.5, "line_height": 1.25},
+    "detail_value":   {"role": "heading", "normal_pt": 13.0, "min_pt": 10.0, "max_pt": 16.0, "line_height": 1.25},
+    "flyer_bullet":   {"role": "body",    "normal_pt": 12.0, "min_pt": 9.5,  "max_pt": 14.5, "line_height": 1.40},
+    "price_lead":     {"role": "heading", "normal_pt": 21.0, "min_pt": 13.0, "max_pt": 26.0, "line_height": 1.18},
+    "price":          {"role": "heading", "normal_pt": 13.5, "min_pt": 10.5, "max_pt": 16.5, "line_height": 1.20},
+    "button":         {"role": "heading", "normal_pt": 13.5, "min_pt": 10.5, "max_pt": 16.5, "line_height": 1.15},
+    "cta_url":        {"role": "body",    "normal_pt": 10.5, "min_pt": 9.0,  "max_pt": 12.5, "line_height": 1.30}
+  }
+}

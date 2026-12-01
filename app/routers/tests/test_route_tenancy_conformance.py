@@ -59,6 +59,7 @@ import pytest
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 
+from app import security
 from app.config import settings
 from app.main import app as fastapi_app
 from app.route_inventory import iter_api_routes, iter_api_routes_with_mount_deps
@@ -109,11 +110,13 @@ CREATOR_ONLY = "CREATOR_ONLY"
 #: existing label with room in it.
 GEO_EDITOR_ONLY = "GEO_EDITOR_ONLY"
 
-#: No FastAPI auth dependency, but guarded *inside the handler* by a shared
-#: secret compared with :func:`hmac.compare_digest`. A dependency-graph scan
-#: alone would call these unauthenticated, which is why
+#: No FastAPI *user* auth dependency, but guarded by
+#: :func:`app.security.require_cron_caller`: the route's own shared key
+#: (constant-time compare) or a Cloud Scheduler OIDC token bound to its URL.
+#: The user-guard scan alone would call these unauthenticated, which is why
 #: :func:`test_cron_routes_reject_a_missing_or_wrong_secret` asserts the
-#: behaviour rather than trusting this label.
+#: behaviour and :func:`test_every_cron_route_sits_behind_require_cron_caller_with_its_own_key`
+#: the wiring, rather than trusting this label.
 CRON_SECRET = "CRON_SECRET"
 
 #: Genuinely public: health, the sign-in exchange, and OAuth callbacks that
@@ -298,12 +301,14 @@ ROUTE_LEDGER: dict[tuple[str, str], tuple[str, str]] = {
     ("POST", "/api/creative/runs"): (TENANT_SCOPED, INTERNAL_ONLY),
     ("GET", "/api/creative/runs/{run_id}"): (TENANT_SCOPED, INTERNAL_ONLY),
     ("POST", "/api/creative/runs/{run_id}/acknowledge"): (TENANT_SCOPED, INTERNAL_ONLY),
+    ("POST", "/api/creative/runs/{run_id}/answers"): (TENANT_SCOPED, INTERNAL_ONLY),
     ("GET", "/api/creative/runs/{run_id}/artifact/{name}"): (TENANT_SCOPED, INTERNAL_ONLY),
     ("POST", "/api/creative/runs/{run_id}/autonomous"): (TENANT_SCOPED, INTERNAL_ONLY),
     ("GET", "/api/creative/runs/{run_id}/decisions"): (TENANT_SCOPED, INTERNAL_ONLY),
     ("POST", "/api/creative/runs/{run_id}/generate"): (TENANT_SCOPED, INTERNAL_ONLY),
     ("POST", "/api/creative/runs/{run_id}/intent"): (TENANT_SCOPED, INTERNAL_ONLY),
     ("POST", "/api/creative/runs/{run_id}/override"): (TENANT_SCOPED, INTERNAL_ONLY),
+    ("POST", "/api/creative/runs/{run_id}/pages/{index}/render"): (TENANT_SCOPED, INTERNAL_ONLY),
     ("POST", "/api/creative/runs/{run_id}/plan"): (TENANT_SCOPED, INTERNAL_ONLY),
     ("POST", "/api/creative/runs/{run_id}/plan/approve"): (TENANT_SCOPED, INTERNAL_ONLY),
     ("POST", "/api/creative/runs/{run_id}/plan/text"): (TENANT_SCOPED, INTERNAL_ONLY),
@@ -1057,13 +1062,13 @@ def test_authenticated_routes_refuse_an_anonymous_caller(
 
 @pytest.mark.parametrize(("method", "path"), _with_tenancy(CRON_SECRET))
 def test_cron_routes_reject_a_missing_or_wrong_secret(method: str, path: str) -> None:
-    """The cron endpoints carry no FastAPI dependency — assert the real guard.
+    """The cron endpoints carry no AUTH dependency — assert the real guard.
 
-    Labelling them CRON_SECRET is a claim about code inside the handler. This is
-    the test that makes the claim answerable: no header, and a wrong header,
-    must both be refused. 503 counts as refusal — that is what the handlers
-    answer when the secret is not configured at all, which is still "you did not
-    get in".
+    Labelling them CRON_SECRET is a claim about ``require_cron_caller``, which
+    the dependency-graph scan does not count as a user guard. This is the test
+    that makes the claim answerable: no header, and a wrong header, must both
+    be refused. 503 counts as refusal — that is what the guard answers when
+    nothing is configured at all, which is still "you did not get in".
     """
     for headers in ({}, {"x-cron-key": "not-the-key"}):
         resp = client.request(method, path, headers=headers)
@@ -1071,6 +1076,72 @@ def test_cron_routes_reject_a_missing_or_wrong_secret(method: str, path: str) ->
             f"{method} {path} answered {resp.status_code} with headers={headers}; "
             "a cron endpoint must refuse an unauthenticated caller."
         )
+
+
+#: Each cron's OWN key. One leaked key buys one job, and rotating one never
+#: breaks another — so two routes sharing a key is a defect, not a shortcut.
+CRON_KEY_ENVS = {
+    ("POST", "/api/cron/provider-balance"): "PROVIDER_BALANCE_CRON_KEY",
+    ("POST", "/api/geo/cron/poll"): "GEO_CRON_KEY",
+    ("POST", "/api/inbox/cron/poll"): "INBOX_CRON_KEY",
+    ("POST", "/api/mr/cron/refresh"): "MR_CRON_KEY",
+    ("POST", "/api/seo-geo/cron/run"): "SEO_CRON_KEY",
+}
+
+
+def _cron_key_envs_of(route: APIRoute) -> list[str]:
+    """The ``require_cron_caller`` key env(s) anywhere in this route's dependency tree."""
+    found: list[str] = []
+
+    def walk(dep) -> None:
+        env = getattr(getattr(dep, "call", None), "cron_key_env", None)
+        if env:
+            found.append(env)
+        for sub in getattr(dep, "dependencies", []) or []:
+            walk(sub)
+
+    walk(route.dependant)
+    return found
+
+
+def test_every_cron_route_sits_behind_require_cron_caller_with_its_own_key() -> None:
+    """The guard is a dependency now, so its presence is checkable, not assumed.
+
+    Exactly the CRON_SECRET routes carry it, each once, each with its own key.
+    A new cron added without the guard, or with a neighbour's key, is red here.
+    """
+    seen: dict[tuple[str, str], list[str]] = {}
+    for path, route in iter_api_routes(fastapi_app):
+        envs = _cron_key_envs_of(route)
+        for method in route.methods - {"HEAD", "OPTIONS"}:
+            if envs or (method, path) in CRON_KEY_ENVS:
+                seen[(method, path)] = envs
+    assert seen == {mp: [env] for mp, env in CRON_KEY_ENVS.items()}
+    assert set(CRON_KEY_ENVS) == set(_with_tenancy(CRON_SECRET))
+
+
+@pytest.mark.parametrize(("method", "path"), _with_tenancy(CRON_SECRET))
+def test_a_cron_route_accepts_only_a_token_bound_to_its_own_url(
+        method: str, path: str, monkeypatch) -> None:
+    """With OIDC on, each route asks the verifier for ITS URL on each allowed
+    origin — so a token minted for one cron cannot drive another — and a
+    refused token is a 401 before the handler runs. The verifier is stubbed:
+    google-auth's own checks are exercised in ``tests/test_cron_registry.py``.
+    """
+    for env in CRON_KEY_ENVS.values():
+        monkeypatch.delenv(env, raising=False)
+    monkeypatch.setenv("CRON_OIDC_AUDIENCES", "https://svc-a.example,https://svc-b.example")
+    monkeypatch.setenv("CRON_OIDC_EMAILS", "cron-invoker@p.iam.gserviceaccount.com")
+    asked: list[object] = []
+
+    def refuse(token, request, audience=None, **kwargs):  # noqa: ARG001
+        asked.append(audience)
+        raise ValueError("Token has wrong audience")
+
+    monkeypatch.setattr(security.google_id_token, "verify_oauth2_token", refuse)
+    resp = client.request(method, path, headers={"Authorization": "Bearer minted-elsewhere"})
+    assert resp.status_code == 401, resp.text
+    assert asked == [[f"https://svc-a.example{path}", f"https://svc-b.example{path}"]]
 
 
 # --------------------------------------------------------------------------- #

@@ -226,6 +226,11 @@ def staging_env(prod: dict) -> list[dict]:
     # yet; localhost keeps it usable from a dev machine on day one.
     literal("CORS_ORIGINS", "http://localhost:3000,http://localhost:3001")
     literal("APP_PUBLIC_URL", "")  # filled in after the service reports its URI
+    # Production's OIDC audiences are production's URLs. Carried over, a token
+    # the production scheduler minted would open staging's crons — the very
+    # thing staging's own cron keys exist to prevent. Staging starts key-only;
+    # its own origins are set once its URI is known.
+    literal("CRON_OIDC_AUDIENCES", "")
     return [env[k] for k in sorted(env)]
 
 
@@ -267,43 +272,106 @@ def create_service(session, prod: dict) -> str:
     return ""
 
 
-def is_invokable(session, name: str) -> bool:
-    r = session.post(
-        f"https://run.googleapis.com/v2/projects/{PROJECT}/locations/{REGION}/services/{name}:getIamPolicy",
-        timeout=30,
-    )
-    if r.status_code != 200:
-        return False
-    return any(
-        b.get("role") == "roles/run.invoker" and "allUsers" in (b.get("members") or [])
-        for b in r.json().get("bindings", [])
-    )
+INVOKER_ROLE = "roles/run.invoker"
+PUBLIC_MEMBER = "allUsers"
+
+#: How the member-domain org constraint words its refusal of ``allUsers``. That
+#: refusal is a standing, deliberate configuration of this org, not a failure
+#: of the run, so it is reported and skipped rather than raised.
+_ORG_POLICY_REFUSAL_MARKERS = (
+    "allowedPolicyMemberDomains", "permitted customer", "organization policy",
+)
 
 
-def allow_unauthenticated(session, name: str) -> None:
-    """Make the service reachable, exactly as production is.
+def _iam_url(name: str, verb: str) -> str:
+    return (f"https://run.googleapis.com/v2/projects/{PROJECT}/locations/{REGION}"
+            f"/services/{name}:{verb}")
 
-    This is not the security boundary and never was: production runs
-    ``--allow-unauthenticated`` too, and what actually stands between the
-    internet and any data is ``/api/auth/google`` plus the sign-in allowlist,
-    re-checked on every request. Staging mirroring that is the point — a layer
-    with different auth semantics to production tests the wrong thing.
 
-    Staging's own JWT secret and allowlist still apply, so reachable here means
-    "a legalsoft.com account can sign in", not "anyone can read anything".
+def get_iam_policy(session, name: str) -> dict:
+    """The service's whole IAM policy, as it stands.
+
+    v2 ``getIamPolicy`` is a GET (a POST answers 404 — which the old check read
+    as "not invokable" and followed with a policy REPLACE). Version 3 is asked
+    for so a conditional binding comes back intact and round-trips unchanged.
+    Raises when the policy cannot be read: a policy that was not read is never
+    written.
     """
-    r = session.post(
-        f"https://run.googleapis.com/v2/projects/{PROJECT}/locations/{REGION}/services/{name}:setIamPolicy",
-        json={"policy": {"bindings": [
-            {"role": "roles/run.invoker", "members": ["allUsers"]}
-        ]}},
-        timeout=60,
-    )
+    r = session.get(_iam_url(name, "getIamPolicy"),
+                    params={"options.requestedPolicyVersion": 3}, timeout=30)
     if r.status_code != 200:
-        # An org policy (constraints/iam.allowedPolicyMemberDomains) commonly
-        # refuses allUsers, and the reason only appears in the body. Surface it
-        # rather than raising a bare "400 Bad Request" that says nothing.
-        raise RuntimeError(f"setIamPolicy failed ({r.status_code}): {r.text[:400]}")
+        raise RuntimeError(f"getIamPolicy failed ({r.status_code}): {r.text[:400]}")
+    return r.json()
+
+
+def has_public_invoker(policy: dict) -> bool:
+    return any(
+        b.get("role") == INVOKER_ROLE and PUBLIC_MEMBER in (b.get("members") or [])
+        and not b.get("condition")
+        for b in policy.get("bindings") or []
+    )
+
+
+def with_public_invoker(policy: dict) -> dict:
+    """``policy`` plus ``allUsers`` on run.invoker, and nothing taken away.
+
+    Every binding, member, condition, the ``etag`` and the ``version`` are
+    carried over, so the write is a read-modify-write: sent with the etag it was
+    read at, setIamPolicy refuses it (409) if anyone changed the policy since,
+    rather than silently overwriting their change. The input is not mutated.
+    """
+    merged = copy.deepcopy(policy)
+    bindings = merged.setdefault("bindings", [])
+    for binding in bindings:
+        if binding.get("role") == INVOKER_ROLE and not binding.get("condition"):
+            members = binding.setdefault("members", [])
+            if PUBLIC_MEMBER not in members:
+                members.append(PUBLIC_MEMBER)
+            break
+    else:
+        bindings.append({"role": INVOKER_ROLE, "members": [PUBLIC_MEMBER]})
+    return merged
+
+
+def ensure_public_invoker(session, name: str, service: dict | None) -> str:
+    """Make the service reachable the way production is; return what was done.
+
+    Not the security boundary and never was: what stands between the internet
+    and any data is ``/api/auth/google`` plus the sign-in allowlist, re-checked
+    on every request, and the cron routes' own guard. Staging's own JWT secret
+    and allowlist apply, so reachable means "a legalsoft.com account can sign
+    in", not "anyone can read anything".
+
+    Production is reachable because Cloud Run's invoker check is DISABLED on
+    the service (``invokerIamDisabled``) — the org policy bans ``allUsers``. So:
+
+    * invoker check disabled → nothing is needed; the policy is not touched;
+    * ``allUsers`` already an unconditional invoker → nothing to add;
+    * otherwise add it with a read-modify-write (:func:`with_public_invoker`);
+      an org-policy refusal is reported and skipped, anything else raises.
+
+    The policy is never replaced: the old code sent ``{"bindings": [allUsers]}``
+    alone, which would have dropped every existing binding on the service.
+    """
+    if service is None:
+        return "skipped: the service is not visible yet — re-run once it reports a URI"
+    if service.get("invokerIamDisabled"):
+        return ("invoker IAM check is disabled on the service (as production) — "
+                "no binding needed; IAM policy untouched")
+    policy = get_iam_policy(session, name)
+    if has_public_invoker(policy):
+        return f"{PUBLIC_MEMBER} already holds {INVOKER_ROLE}; IAM policy untouched"
+    r = session.post(_iam_url(name, "setIamPolicy"),
+                     json={"policy": with_public_invoker(policy)}, timeout=60)
+    if r.status_code == 200:
+        kept = len(policy.get("bindings") or [])
+        return f"granted {INVOKER_ROLE} to {PUBLIC_MEMBER}; {kept} existing binding(s) kept"
+    if r.status_code in (400, 403) and any(m in r.text for m in _ORG_POLICY_REFUSAL_MARKERS):
+        return (f"skipped: the org policy refuses {PUBLIC_MEMBER} "
+                "(constraints/iam.allowedPolicyMemberDomains); IAM policy untouched. "
+                "Staging is reachable only with the service's invoker IAM check "
+                "disabled, as production is — a service-config change, not IAM.")
+    raise RuntimeError(f"setIamPolicy failed ({r.status_code}): {r.text[:400]}")
 
 
 def main() -> int:
@@ -350,10 +418,8 @@ def main() -> int:
     else:
         print("\nservice already exists — left untouched")
 
-    if not is_invokable(session, STAGING_SERVICE):
-        print("\ngranting run.invoker to allUsers (mirrors production)")
-        allow_unauthenticated(session, STAGING_SERVICE)
-        print("    granted")
+    print("\npublic reachability (run.invoker):")
+    print(f"    {ensure_public_invoker(session, STAGING_SERVICE, get_service(session, STAGING_SERVICE))}")
 
     print("\nStaging layer ready. Its JWT secret and cron keys are freshly")
     print("generated, so production tokens and schedulers cannot reach it.")

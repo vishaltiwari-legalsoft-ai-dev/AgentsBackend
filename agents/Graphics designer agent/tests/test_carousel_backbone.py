@@ -230,3 +230,111 @@ def test_a_slide_shows_only_the_plans_copy_and_legible_ink(monkeypatch):
     # The mock base is a light brand gradient: white ink is flipped and recorded.
     assert head["color"] == "dark"
     assert any(r["layer"] == "headline" and r["to"] == "dark" for r in prov["contrast_guard"])
+
+
+# ── The backbone as the document rail's only image engine (2026-12-01) ────────
+# A brochure or flyer gets its images from the same four steps: one Stage-1
+# foundation per document, and Stage 2 on it where a slot is for a photo.
+
+import pathlib  # noqa: E402
+
+from graphics_designer_agent import tokens  # noqa: E402
+from graphics_designer_agent.creative import brochure_render  # noqa: E402
+
+
+class _Counting:
+    name = "rec"
+    supports_negative = False
+    model = "test/model"
+
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    def generate(self, prompt, *, reference_images=None, width=1080, height=1080, **kw):
+        self.calls.append({"prompt": prompt, "refs": len(reference_images or []), "w": width,
+                           "h": height, "ar": kw.get("aspect_ratio")})
+        buf = BytesIO()
+        Image.new("RGB", (width, height), (20, 60, 160)).save(buf, "PNG")
+        return buf.getvalue(), "image/png"
+
+
+@pytest.mark.parametrize("shape,generated", [
+    ("4:5", "4:5"), ("1:1", "1:1"), ("16:9", "16:9"), ("9:16", "9:16"),      # studio presets: as given
+    ("3:4", "4:5"), ("5:7", "4:5"),                                         # no such preset: the nearest
+    ("2550:1782", "16:9"), ("2480:1263", "16:9"),                           # landscape photo slots
+    ("1000:950", "1:1"), ("900:1500", "9:16"),
+    ("banana", "4:5"), ("", "4:5"), (None, "4:5"), ("0:5", "4:5"), ("4:5:6", "4:5"),
+])
+def test_a_print_page_or_a_photo_slot_is_generated_at_the_nearest_ratio_the_backbone_accepts(shape, generated):
+    assert pipeline.backbone_aspect_ratio(shape) == generated
+
+
+def _page_shapes() -> dict[str, str]:
+    """Every print page the document renderer knows, as the "W:H" a caller hands the backbone."""
+    return {name: f"{w:g}:{h:g}" for name, (w, h) in brochure_render.PAGE_SIZES.items()}
+
+
+def test_the_backbone_keeps_no_page_table_and_print_sizes_are_never_studio_presets():
+    """A page's size is stated ONCE, in the renderer's spec. The backbone is
+    handed a shape and generates at a ratio its stages accept."""
+    assert not hasattr(pipeline, "PRINT_PAGE_RATIOS")
+    assert not (pathlib.Path(pipeline.__file__).with_name("backbone_spec.json")).exists()
+    shapes = _page_shapes()
+    assert shapes and not set(brochure_render.PAGE_SIZES) & set(tokens.ASPECT_RATIOS)
+    for name, shape in shapes.items():
+        generated = pipeline.backbone_aspect_ratio(shape)
+        assert generated in tokens.ASPECT_RATIOS, name
+        preset = tokens.ASPECT_RATIOS[generated]
+        assert preset["h"] > preset["w"], f"{name}: a portrait page generates at a portrait ratio"
+
+
+def test_a_stage1_only_base_is_one_image_call_owned_by_the_caller():
+    provider = _Counting()
+    page = next(iter(_page_shapes().values()))                    # a print page's own shape
+    generated = pipeline.backbone_aspect_ratio(page)
+    run = pipeline.establish_base("medvirtual", page, provider=provider, user_id="user-42",
+                                  stage1_only=True)
+    assert len(provider.calls) == 1 and provider.calls[0]["refs"] == 0
+    assert (run["user_id"], run["brand_id"], run["config"]["aspect_ratio"]) == ("user-42", "medvirtual", generated)
+    preset = tokens.ASPECT_RATIOS[generated]
+    assert provider.calls[0]["ar"] == generated
+    assert (provider.calls[0]["w"], provider.calls[0]["h"]) == (preset["w"], preset["h"])
+    assert pipeline.approved_foundation_png(run) is not None
+    assert pipeline.approved_base_png(run) is None                 # no Stage 2 was run
+    assert run["stages"]["2"]["attempts"] == []
+    attempt = pipeline.approved_attempt(run, 1)
+    assert (attempt["attempt"], attempt["provider"], attempt["model"]) == (1, "rec", "test/model")
+    assert pipeline.approved_attempt(run, 2) is None
+
+
+def test_stage_2_runs_on_a_given_foundation_without_generating_stage_1_again():
+    provider = _Counting()
+    run = pipeline.establish_base("legalsoft", "2550:1782", provider=provider, user_id="user-42",
+                                  stage1_only=True)
+    again = pipeline.establish_base("legalsoft", provider=provider, foundation=run,
+                                    subject="a bright law office", subject_placement="bottom-center")
+    assert again is run and len(provider.calls) == 2               # one more call, not two
+    assert provider.calls[1]["refs"] >= 1                          # Stage 2 was shown the foundation
+    assert [c["ar"] for c in provider.calls] == ["16:9", "16:9"]
+    assert "a bright law office" in provider.calls[1]["prompt"]
+    assert "along the bottom of the frame" in provider.calls[1]["prompt"]
+    assert pipeline.approved_base_png(run) is not None
+    assert pipeline.approved_attempt(run, 2)["attempt"] == 1
+
+
+def test_a_foundation_of_another_brand_or_without_stage_1_is_refused():
+    provider = _Counting()
+    run = pipeline.establish_base("legalsoft", "1:1", provider=provider, stage1_only=True)
+    with pytest.raises(pipeline.PipelineError, match="different brand"):
+        pipeline.establish_base("medvirtual", provider=provider, foundation=run)
+    from graphics_designer_agent.runs import create_run
+    with pytest.raises(pipeline.PipelineError, match="no approved Stage 1"):
+        pipeline.establish_base("legalsoft", provider=provider, foundation=create_run("u", "legalsoft"))
+    assert len(provider.calls) == 1
+
+
+def test_the_default_base_is_unchanged_two_stages_and_the_legacy_owner():
+    provider = _Counting()
+    run = pipeline.establish_base("legalsoft", "1:1", provider=provider)
+    assert len(provider.calls) == 2 and run["user_id"] == "creative-agent"
+    assert run["config"].get("element_placement") in (None, "auto")

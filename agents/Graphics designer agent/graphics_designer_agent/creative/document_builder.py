@@ -1,10 +1,17 @@
 """Structured layout engine — render a reviewed plan into real, branded assets.
 
 This is the "match or exceed the reference" engine. Unlike the social pipeline
-(flat images from the image model), brochures and decks are built as *structured*
-documents with live text and the brand's real palette + fonts:
+(flat images from the image model), brochures and decks are laid out from a
+structured plan in the brand's real palette + fonts:
 
-- ``build_brochure_pdf``     — reportlab (selectable text, print-grade).
+- ``build_brochure_pdf``     — Pillow pages assembled with reportlab. Each page is
+                               a RASTER image painted at 300 DPI on Letter, A4 or
+                               the legacy 4:5 page — not vector type. The PDF adds
+                               metadata, link annotations and an invisible text
+                               layer aligned with the printed words. No bleed, no
+                               crop marks, RGB.
+- ``build_flyer_pdf``        — a one-page flyer (event / service / promo) from the
+                               same engine, with the same rules.
 - ``build_presentation_pptx``— python-pptx (real, editable slides + speaker notes).
 - ``build_carousel_frames``  — Pillow PNGs, one per frame, one consistent system.
 - ``build_blog_images``      — Pillow cover + in-article PNGs.
@@ -19,7 +26,7 @@ from __future__ import annotations
 
 import io
 import logging
-import os
+import re
 import zipfile
 from typing import Any, Callable, Optional
 
@@ -48,6 +55,15 @@ OnArtifact = Optional[Callable[[Artifact], None]]
 # manifest copies the pair onto the artifact the UI already receives, so a
 # stand-in is never presented as AI output. Artifacts that never involve the
 # image model (the PPTX deck) carry no provenance at all.
+#
+# A brochure or flyer PDF says more, because it also carries WORDS: ``ai`` is
+# true only when the copy came from the model (``plan["source"] == "llm"``) AND
+# every image did. Its provenance adds ``document``, ``copy_source``,
+# ``photos_ai``, ``photo_calls`` (image calls this build made), ``photos`` (per
+# photo-slot id, where the image came from), ``logo`` / ``logo_reason``,
+# ``page_size``, ``dpi``, ``page_count``, ``pages`` (per page: index, plan
+# index, title, photo slot, image record, flags) and ``warnings`` — see
+# ``_designed_document``.
 
 _MOCK_REASON = ("The offline mock image provider is configured (GD_IMAGE_PROVIDER=mock), "
                 "so this is a placeholder image, not an AI generation.")
@@ -103,22 +119,27 @@ def _emit(on_artifact: OnArtifact, artifacts: list[Artifact]) -> list[Artifact]:
 # --------------------------------------------------------------------------- #
 
 def _hex_to_rgb(value: str) -> tuple[int, int, int]:
-    v = (value or "").lstrip("#")
-    if len(v) == 3:
-        v = "".join(c * 2 for c in v)
-    if len(v) != 6:
-        return (15, 15, 15)
-    try:
-        return (int(v[0:2], 16), int(v[2:4], 16), int(v[4:6], 16))
-    except ValueError:
-        return (15, 15, 15)
+    """A colour value → RGB; one that cannot be read becomes the spec's
+    neutral ink (never a colour of some brand)."""
+    return brochure_render.hex_to_rgb(value)
 
 
 def _brand_palette(pack: Any) -> dict[str, Any]:
+    """The pack's own colours, by job. A kit with no gradient of its own is
+    drawn in the spec's NEUTRAL palette (``render_spec.json`` →
+    ``neutral_palette``: greys) and the result says so (``"neutral": True``,
+    which a brochure or flyer turns into a ``no_brand_gradient`` flag on every
+    page) — it is never quietly drawn in another brand's colours."""
     lc = getattr(pack, "locked_colors", {}) or {}
-    grad = list(lc.get("gradient") or ["#FFFFFF", "#1746A2"])
-    if len(grad) < 2:
-        grad = ["#FFFFFF", grad[0] if grad else "#1746A2"]
+    neutral = brochure_render.SPEC["neutral_palette"]
+    own = lc.get("gradient")
+    grad = [c for c in (own if isinstance(own, (list, tuple)) else [])
+            if brochure_render.parse_hex(c) is not None]
+    is_neutral = not grad
+    if is_neutral:
+        grad = list(neutral["gradient"])
+    elif len(grad) < 2:
+        grad = [neutral["gradient"][0], grad[0]]      # the kit's one colour, from the neutral light end
     cta = lc.get("cta") if isinstance(lc.get("cta"), dict) else {}
     deep = grad[-1]
     return {
@@ -126,9 +147,10 @@ def _brand_palette(pack: Any) -> dict[str, Any]:
         "light": grad[0],
         "deep": deep,
         "accent": lc.get("accent", deep),
-        "text": lc.get("text", "#0F0F0F"),
+        "text": lc.get("text") or neutral["text"],
         "cta_from": cta.get("from", lc.get("accent", deep)),
         "cta_to": cta.get("to", deep),
+        "neutral": is_neutral,
     }
 
 
@@ -319,7 +341,8 @@ def _guarded(render: Callable[[], bytes]) -> bytes:
 
 
 def build_carousel_frames(plan: dict[str, Any], pack: Any,
-                          on_artifact: OnArtifact = None) -> list[Artifact]:
+                          on_artifact: OnArtifact = None, *,
+                          owner: Optional[dict] = None) -> list[Artifact]:
     """Render a TRUE carousel: a DISTINCT on-brand image per slide, not one photo ×N.
 
     Each slide runs the backbone's Stage 1 (brand foundation) + Stage 2 with its own
@@ -333,6 +356,10 @@ def build_carousel_frames(plan: dict[str, Any], pack: Any,
     takes roughly one slide's wall-clock, not five. A slide whose image generation
     fails individually falls back to a local gradient text-frame, so one bad slide
     never sinks the whole set.
+
+    ``owner`` (``{"user_id", "brand_id"}``) is who each slide's pipeline run is
+    recorded under; a caller that has not been given one yet still gets the
+    pipeline's legacy placeholder owner.
     """
     import concurrent.futures
 
@@ -342,6 +369,10 @@ def build_carousel_frames(plan: dict[str, Any], pack: Any,
     frames = (plan.get("frames", []) or [])[:_MAX_GENERATED_FRAMES]
     brief = plan.get("rationale", "") or ""
     brand_id = getattr(pack, "id", None)
+    owner_user = _owner_user(owner)
+    if owner_user:
+        _check_owner_brand(owner, pack)
+    run_owner = {"user_id": owner_user} if owner_user else {}
     # "images_only" → each slide is the on-brand AI image with ONLY the brand logo
     # composited; no headline/body/CTA copy is drawn. "text" (default) overlays the
     # per-slide copy via the deterministic Stage-3 renderer.
@@ -388,7 +419,7 @@ def build_carousel_frames(plan: dict[str, Any], pack: Any,
         try:
             run = pipeline.establish_base(
                 brand_id, "1:1", reference_images=refs,
-                subject=fr.get("subject") or None,
+                subject=fr.get("subject") or None, **run_owner,
             )
             guard: dict = {}
             if images_only:
@@ -546,15 +577,19 @@ def engine_status() -> dict[str, bool]:
         "carousel": True,   # Pillow
         "blog": True,       # Pillow
         "brochure": _reportlab_available(),
+        "flyer": _reportlab_available(),
         "presentation": _pptx_available(),
     }
 
 
-# A4-ish portrait page for the generated brochure spreads, and how many pages we
-# parallelise at once (each page is its own image generation).
-_BROCHURE_AR = "4:5"
-_BROCHURE_CONCURRENCY = 4
-
+# --- document images: the four-step backbone -------------------------------- #
+#
+# A brochure's or flyer's images come from the SAME pipeline as every studio
+# creative — ``pipeline.establish_base`` — never from an image provider called
+# here. One base per document: Stage 1 (the brand foundation) once, then
+# Stage 2 (the scene) on that foundation when a slot is for a photo. So a
+# brochure costs two image calls whatever its length, and a rebuild that is
+# handed the images it already has (``photos=``) costs none.
 
 def _study_brand_brochures(brand_id: Optional[str]) -> str:
     """Vision pass over the brand's REAL brochures (the Drive-synced references).
@@ -587,176 +622,779 @@ def _study_brand_brochures(brand_id: Optional[str]) -> str:
         return ""
 
 
-# Guard clauses appended to every background prompt — backgrounds must never
-# carry their own copy or branding; the engine draws those on top.
-_BG_GUARD = ("editorial photography, natural light, generous negative space, "
-             "no text, no words, no logos, no watermarks")
+# Guard clauses appended to every scene — an image must never carry its own
+# copy or branding; the engine draws those on top. (Where the subject sits is
+# the slot's placement, passed to the pipeline separately.)
+_BG_GUARD = "editorial photography, natural light, no text, no words, no logos, no watermarks"
 
 
-def _bg_prompt(page: dict[str, Any], palette: dict[str, Any], style_note: str) -> str:
-    """The full image-model prompt for one page's background."""
-    scene = (page.get("bg") or page.get("heading") or "abstract professional scene").strip()
-    if page.get("template") in ("cover", "cta_contact"):
-        mood = "hero-grade, cinematic, high production value"
-    else:
-        mood = "calm understated backdrop, muted, low contrast"
-    parts = [scene, mood,
-             f"brand palette around {palette['deep']} and {palette['light']}",
-             _BG_GUARD]
+def _one_clause(text: Any) -> str:
+    """``text`` as a single clause: the pipeline's placement step drops whole
+    sentences that talk about position, and a plan's scene must never be the
+    sentence that goes — so the subject is handed over as one."""
+    return re.sub(r"\s*[.;]+\s*", ", ", str(text or "").strip()).strip(" ,")
+
+
+def _photo_subject(scene: Any, style_note: str = "") -> Optional[str]:
+    """The Stage-2 subject for a document's photo: the plan's own scene plus the
+    guard clauses (and the house-style note, when there is one). ``None`` when
+    the plan names no scene — the backbone then uses the brand's own subject."""
+    scene = _one_clause(scene)
+    if not scene:
+        return None
+    parts = [scene, "hero-grade, high production value", _BG_GUARD]
     if style_note:
-        parts.append(f"House style: {style_note}")
-    return ". ".join(parts)
+        parts.append(f"house style: {_one_clause(style_note)}")
+    return ", ".join(parts)
 
 
-def _render_brochure_backgrounds(pages: list[dict[str, Any]], pack: Any,
-                                 style_note: str) -> list[Optional[bytes]]:
-    """One background PNG per page via the GD image provider, generated in
-    parallel. ``None`` entries (no provider / a failed generation) make that page
-    fall back to the calm gradient — one failure never sinks the document."""
+class OwnerRequired(RuntimeError):
+    """A brochure or flyer build has an image to generate but was not told who
+    owns the run. A programming error in the CALLER — never the user's mistake
+    and never a reason to ship a page without its image — so it is loud: not a
+    ``ValueError`` (which the HTTP layer answers 400 with), and raised before
+    any image call."""
+
+
+_FAILED_REASON = ("Image generation failed, so the brand background is shown in place of a "
+                  "generated image.")
+_SUPPLIED_REASON = ("An image on this page was supplied to the build without a record of where "
+                    "it came from, so it is not credited to the image model.")
+
+
+def _owner_user(owner: Any) -> Optional[str]:
+    """The owning user's id from ``owner={"user_id", "brand_id"}``, or ``None``."""
+    uid = owner.get("user_id") if isinstance(owner, dict) else None
+    return uid.strip() if isinstance(uid, str) and uid.strip() else None
+
+
+def _check_owner_brand(owner: dict, pack: Any) -> None:
+    """The owner's brand must be the brand being rendered — an image run is
+    never recorded under one brand while it paints another's document."""
+    claimed = owner.get("brand_id")
+    if claimed in (None, ""):
+        return
+    if claimed not in (getattr(pack, "id", None), getattr(pack, "firestore_brand_id", None)):
+        raise ValueError("owner.brand_id is not the brand this document is being rendered for.")
+
+
+def _image_record(run: dict, stage: int, kind: str) -> dict:
+    """Where a backbone image came from: the run, the stage's approved attempt
+    and the model that made it. Output of the offline mock provider is marked
+    as the stand-in it is."""
+    from .. import pipeline
+
+    attempt = pipeline.approved_attempt(run, stage) or {}
+    record = {"kind": kind, "gd_run_id": run.get("id"), "stage": stage,
+              "attempt": attempt.get("attempt"), "model": attempt.get("model"),
+              "provider": attempt.get("provider")}
+    if attempt.get("provider") == "mock":
+        record.update(stand_in=True, reason=_MOCK_REASON)
+    return record
+
+
+def _photo_slots(layouts: list) -> dict[str, tuple[Any, dict]]:
+    """``{slot id: (slot, the plan page it is on)}`` for a laid-out document —
+    pages that share an id share one image, so the first page with it speaks."""
+    slots: dict[str, tuple[Any, dict]] = {}
+    for layout in layouts:
+        if layout.photo is not None:
+            slots.setdefault(layout.photo.id, (layout.photo, layout.page))
+    return slots
+
+
+# What each pipeline stage IS, is code: how it is run on the backbone and which
+# accessor reads its image back. WHICH stages a photo slot needs is data —
+# ``render_spec.json`` → ``image_sources.<source>.stages`` — and everything
+# about image calls below (the plan, the count, the budget check, what a
+# failed stage costs, which image a slot shows) is derived from that.
+
+def _run_foundation(pipeline: Any, run: Optional[dict], want: dict) -> dict:
+    """Stage 1: the brand foundation, on a new run owned by the caller."""
+    return pipeline.establish_base(want["brand_id"], want["shape"], user_id=want["user_id"],
+                                   stage1_only=True)
+
+
+def _run_scene(pipeline: Any, run: Optional[dict], want: dict) -> dict:
+    """Stage 2: the plan's scene (or the brand's own subject) on that foundation."""
+    scene = want["scene"]
+    style_note = _study_brand_brochures(want["brand_id"]) if str(scene or "").strip() else ""
+    pipeline.establish_base(want["brand_id"], want["shape"], user_id=want["user_id"],
+                            foundation=run, subject=_photo_subject(scene, style_note),
+                            subject_placement=want["placement"])
+    return run
+
+
+_STAGE_STEPS: dict[int, tuple[Callable[[Any, Optional[dict], dict], dict], str]] = {
+    1: (_run_foundation, "approved_foundation_png"),
+    2: (_run_scene, "approved_base_png"),
+}
+
+
+def _source_stages(source: str) -> list[int]:
+    """The pipeline stages that produce an image source, in order (the spec's
+    ``image_sources``). A slot shows the image of the LAST of them."""
     try:
-        provider = providers.get_provider(agent_id="a1")
-    except Exception as exc:  # noqa: BLE001 - offline → all-gradient brochure
-        logger.warning("brochure: no image provider (%s); gradient backgrounds", exc)
-        return [None] * len(pages)
-    palette = _brand_palette(pack)
-    w, h = brochure_render._BROCHURE_PAGE
+        return sorted(int(stage) for stage in _IMAGE_SOURCES[source]["stages"])
+    except KeyError:
+        raise RuntimeError(f"render_spec.json names no image source {source!r}.") from None
 
-    def _one(page: dict[str, Any]) -> Optional[bytes]:
+
+def _stage_plan(sources: Any) -> list[int]:
+    """The stages ONE base must run to serve these image sources: the union of
+    what each needs, in order. Its length is the number of image calls."""
+    return sorted({stage for source in sources for stage in _source_stages(source)})
+
+
+def planned_image_calls(kind: str, plan: dict[str, Any], *,
+                        page_size: Optional[str] = None) -> int:
+    """How many image-model calls building this plan will make when every one
+    of its image slots has to be generated — exactly what
+    :func:`build` then spends (a rebuild that is handed some of its images in
+    ``photos`` spends less; one handed all of them spends none).
+
+    Pure: it reads the plan and the spec — no brand, no fonts, no image call,
+    no storage. The count is the number of distinct pipeline stages the plan's
+    image slots need (which templates have a slot, what each slot is for and
+    which stages that takes are all ``render_spec.json``).
+
+    Raises ``ValueError`` for a kind that is not a document or an unknown page
+    size, and ``brochure_layout.BrochurePlanError`` for a plan of the wrong
+    shape. A plan whose copy cannot be fitted is refused by the build before
+    any image call (see :func:`check_fit`); this count is for one that fits."""
+    if kind not in _DOCUMENTS:
+        raise ValueError(f"No image plan for creative type: {kind}")
+    _document_page_spec(kind, plan, page_size)
+    templates = {page["template"] for page in _DOCUMENTS[kind]["compose"](plan)}
+    sources = {brochure_layout.PHOTO_SLOT_SOURCES[brochure_layout.PHOTO_SLOT_IDS[template]]
+               for template in templates if brochure_layout.PHOTO_SLOTS.get(template)}
+    return len(_stage_plan(sources))
+
+
+def _document_images(layouts: list, pack: Any, *, owner: Any = None,
+                     photos: Optional[dict] = None, photo_sources: Optional[dict] = None,
+                     budget: Optional[int] = None,
+                     ) -> tuple[dict[str, bytes], dict[str, dict], int]:
+    """The image for every photo slot of a laid-out document.
+
+    Returns ``(image bytes by slot id, where each came from by slot id, image
+    calls made)``. A slot the caller supplies in ``photos`` is used as given
+    and nothing is generated for it. For the rest ONE backbone base is
+    established, running the stages their sources need (:func:`_stage_plan` —
+    data, not a fixed two calls). A slot with no image for an HONEST reason
+    (no image model configured, a stage that failed) is absent from the first
+    dict and its record says why — the page then shows the brand background,
+    flagged; one failure never sinks the document, and every stage that
+    succeeded before it is still used.
+
+    A slot left to generate with no ``owner`` is :class:`OwnerRequired`, raised
+    before any image call: a forgotten owner is the caller's bug, not a reason
+    for a stand-in.
+
+    ``budget`` is the most image calls this build may make (the spec's
+    ``documents.<kind>.image_calls``): a build that would need more is a
+    ``RuntimeError`` before it makes any."""
+    slots = _photo_slots(layouts)
+    images: dict[str, bytes] = {}
+    records: dict[str, dict] = {}
+    for sid in slots:
+        data = (photos or {}).get(sid)
+        if data is None:
+            continue
+        if brochure_render.decode_image(data) is None:
+            raise ValueError(f"photos[{sid!r}] is not an image this builder can read.")
+        images[sid] = bytes(data)
+        source = (photo_sources or {}).get(sid)
+        records[sid] = {**(dict(source) if isinstance(source, dict) and source.get("kind")
+                           else {"kind": "supplied", "reason": _SUPPLIED_REASON}),
+                        "reused": True}
+    missing = [sid for sid in slots if sid not in images]
+    if not missing:
+        return images, records, 0
+
+    stages = {sid: _source_stages(slots[sid][0].source) for sid in missing}
+    plan = _stage_plan(slots[sid][0].source for sid in missing)
+    if budget is not None and len(plan) > int(budget):
+        raise RuntimeError(f"This document's image slots need {len(plan)} image calls; "
+                           f"render_spec.json allows it {budget}.")
+    user_id = _owner_user(owner)
+    if user_id is None:
+        raise OwnerRequired(
+            f"This build must generate the image for {', '.join(repr(sid) for sid in missing)} but "
+            "was given no owner. Pass owner={'user_id': ..., 'brand_id': ...}, or supply those "
+            "images in photos=.")
+    _check_owner_brand(owner, pack)
+
+    from .. import pipeline
+
+    # The base is shaped for the slot that needs the most of it (the scene, when there is one).
+    lead_slot, lead_page = slots[max(missing, key=lambda sid: len(stages[sid]))]
+    want = {"brand_id": getattr(pack, "id", None), "user_id": user_id,
+            "shape": "%d:%d" % lead_slot.shape,     # generated at the nearest ratio the backbone accepts
+            "scene": lead_page.get("bg"), "placement": lead_slot.placement}
+    run: Optional[dict] = None
+    calls = 0
+    failed_at: Optional[int] = None         # the first stage that did not produce an image
+    reason = _FAILED_REASON
+    for stage in plan:
+        runner, _reader = _STAGE_STEPS[stage]
         try:
-            png, _mime = provider.generate(
-                _bg_prompt(page, palette, style_note),
-                width=w, height=h, aspect_ratio=_BROCHURE_AR, image_size="2K",
-            )
-            return png
-        except Exception:  # noqa: BLE001 - page falls back to the gradient
-            logger.warning("brochure background failed for template=%s; gradient fallback",
-                           page.get("template"), exc_info=True)
-            return None
+            run = runner(pipeline, run, want)
+            calls += 1
+        except providers.ImageProviderUnavailable as exc:
+            # No model to call at all: nothing was spent on this stage.
+            logger.warning("document images: no image model (%s); brand background instead",
+                           exc.fallback_reason)
+            reason = (f"No image model is available ({exc.fallback_reason}), so the brand "
+                      "background is shown in place of a generated image.")
+            failed_at = stage
+            break
+        except Exception:  # noqa: BLE001 - the document is still built, honestly flagged
+            calls += 1                      # the call was made (and may have been billed)
+            logger.warning("document images: stage %s failed; brand background in the slots "
+                           "that needed it", stage, exc_info=True)
+            failed_at = stage
+            break
+    for sid in missing:
+        shown = stages[sid][-1]             # a slot shows the image of its source's last stage
+        data = None
+        if run is not None and (failed_at is None or shown < failed_at):
+            data = getattr(pipeline, _STAGE_STEPS[shown][1])(run)
+        if data:
+            images[sid] = data
+            records[sid] = _image_record(run, shown, slots[sid][0].source)
+        else:
+            records[sid] = {"kind": "stand_in", "reason": reason}
+    return images, records, calls
 
-    from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=_BROCHURE_CONCURRENCY) as pool:
-        return list(pool.map(_one, pages))
+
+# --- brand type + logo for a brochure --------------------------------------- #
+
+# Weight words in a face name, most specific first ("extralight" before "light").
+_WEIGHT_WORDS = (
+    ("hairline", 100), ("thin", 100), ("extralight", 200), ("ultralight", 200),
+    ("semibold", 600), ("demibold", 600), ("extrabold", 800), ("ultrabold", 800),
+    ("light", 300), ("regular", 400), ("book", 400), ("medium", 500),
+    ("black", 900), ("heavy", 900), ("bold", 700),
+)
+# The weight each type role asks the brand for.
+_FONT_ROLE_WEIGHT = {"heading": 700, "strong": 600, "body": 400}
+
+
+def _variant_weight(variant: dict) -> int:
+    weight = variant.get("weight")
+    if isinstance(weight, (int, float)) and not isinstance(weight, bool) and 1 <= weight <= 1000:
+        return int(weight)
+    name = "".join(ch for ch in str(variant.get("name") or variant.get("file") or "").lower()
+                   if ch.isalpha())
+    return next((w for word, w in _WEIGHT_WORDS if word in name), 400)
+
+
+def _variant_upright(variant: dict) -> bool:
+    text = f"{variant.get('style', '')} {variant.get('name', '')}".lower()
+    return "italic" not in text and "oblique" not in text
+
+
+def _brochure_font_files(pack: Any) -> dict[str, Optional[str]]:
+    """The brand's own font file for each type role — the upright face nearest
+    the role's weight: bold for headings, REGULAR for body copy wherever the
+    brand has one (a brand that ships a single face uses it for both).
+    ``None`` when the brand has no font file on disk at all."""
+    fonts_dir = getattr(pack, "fonts_dir", None)
+    faces: list[tuple[int, str]] = []
+    for variant in (getattr(pack, "font_variants", None) or []):
+        try:
+            path = fonts_dir / variant["file"]
+            if _variant_upright(variant) and path.exists():
+                faces.append((_variant_weight(variant), str(path)))
+        except Exception:  # noqa: BLE001 - one bad entry must not lose the family
+            continue
+    out: dict[str, Optional[str]] = {}
+    for role, target in _FONT_ROLE_WEIGHT.items():
+        if faces:
+            # Nearest weight; on a tie the body leans lighter, headings heavier.
+            out[role] = min(faces, key=lambda f: (abs(f[0] - target),
+                                                  f[0] if role == "body" else -f[0]))[1]
+        else:
+            out[role] = _font_path(pack)
+    return out
+
+
+def _brochure_font_loader(pack: Any) -> tuple[Callable[[int, Optional[str]], Any], dict]:
+    """``(font_loader, state)`` for the brochure layout. ``state["fallback"]``
+    turns true if any role had to fall back to a non-brand typeface — the
+    fallback is loaded AT THE REQUESTED SIZE (never Pillow's 10 px default)."""
+    files = _brochure_font_files(pack)
+    state = {"fallback": False}
+
+    def load(size: int, role: Optional[str] = None):
+        path = files.get(role or "body") or files.get("body")
+        if path:
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:  # noqa: BLE001
+                logger.warning("brochure: brand font %s could not be opened", path, exc_info=True)
+        state["fallback"] = True
+        try:
+            return ImageFont.truetype("arial.ttf", size=size)
+        except Exception:  # noqa: BLE001
+            return ImageFont.load_default(size=size)
+
+    return load, state
+
+
+def _brochure_logo(pack: Any) -> Optional[bytes]:
+    """The brand's logo for a brochure, or ``None`` when it has none.
+
+    Same source the carousel builder uses — ``pipeline.brand_logo_png``, the
+    logo on file for the brand — then the logo bundled with the brand pack (the
+    documented offline fallback of ``BrandPack.logo_path``)."""
+    png: Optional[bytes] = None
+    try:
+        from .. import pipeline
+
+        png = pipeline.brand_logo_png(getattr(pack, "id", None))
+    except Exception:  # noqa: BLE001 - a logo lookup must never block the document
+        logger.warning("brochure: brand logo lookup failed", exc_info=True)
+    if png:
+        return png
+    try:
+        path = getattr(pack, "logo_path", None)
+        if path is not None and path.is_file():
+            return path.read_bytes()
+    except Exception:  # noqa: BLE001
+        logger.warning("brochure: bundled brand logo unreadable", exc_info=True)
+    return None
+
+
+# --- brochure + flyer build -------------------------------------------------- #
+
+# Page rasters are painted at ``brochure_render.PRINT_DPI`` and embedded as JPEG
+# (lossless PNG pages made tens-of-MB PDFs). Quality 88 with full-resolution
+# chroma keeps coloured type clean at 0.3–0.9 MB a page as measured (a
+# five-page brochure is 3.4–3.9 MB).
+# (The numbers are data: ``render_spec.json`` → ``output``.)
+_OUTPUT: dict = brochure_render.SPEC["output"]
+_PDF_JPEG_QUALITY: int = int(_OUTPUT["pdf_jpeg_quality"])
+# Per-page preview images returned beside the PDF (screen-sized, not print).
+_PREVIEW_MAX_W: int = int(_OUTPUT["preview_max_width_px"])
+_PREVIEW_JPEG_QUALITY: int = int(_OUTPUT["preview_jpeg_quality"])
+
+# Per-page flags the UI shows on a page. code → plain message.
+_FLAG_MESSAGES = {
+    "text_shrunk": "The text on this page was set smaller than its normal size so it would "
+                   "fit. Shorten the copy for larger type.",
+    "no_logo": "The brand kit has no logo, so this page has none.",
+    "stand_in_image": "The image for this page was not generated; the brand background is "
+                      "shown in its place.",
+    "no_brand_gradient": "The brand kit has no gradient colours, so this page is drawn in neutral "
+                         "greys instead of brand colours.",
+}
+
+_AUTO = object()   # "resolve the brand's logo yourself"
+
+# The documents this engine lays out as pages: how a plan becomes pages (code),
+# and — from ``render_spec.json`` → ``documents`` — the page size used when
+# neither the caller nor the plan names one and the most image-model calls one
+# build may make.
+_COMPOSERS: dict[str, Callable[[Any], list]] = {
+    "brochure": brochure_layout.compose_brochure,
+    "flyer": brochure_layout.compose_flyer,
+}
+_DOCUMENTS: dict[str, dict[str, Any]] = {
+    kind: {"compose": _COMPOSERS[kind], **entry}
+    for kind, entry in brochure_render.spec_table(brochure_render.SPEC["documents"]).items()
+    if kind in _COMPOSERS}
+# What a photo slot can be for → the pipeline stages that produce it.
+_IMAGE_SOURCES: dict[str, dict] = brochure_render.spec_table(brochure_render.SPEC["image_sources"])
+
+
+def check_spec(spec: dict, where: str = "render_spec.json") -> None:
+    """The half of the spec's validation only the builder can do: every
+    document kind it builds is in the spec (and the spec names none it cannot
+    build), and every stage an image source asks for is one it can run. Run at
+    import, so a disagreement is a ``brochure_render.SpecError`` then — not a
+    ``KeyError`` in the middle of a build."""
+    documents = brochure_render.spec_table(spec["documents"])
+    for kind in sorted(set(_COMPOSERS) - set(documents)):
+        raise brochure_render.SpecError(f"{where}: documents.{kind} is missing")
+    for kind in sorted(set(documents) - set(_COMPOSERS)):
+        raise brochure_render.SpecError(
+            f"{where}: documents.{kind} names a document this builder cannot build "
+            f"(it builds: {', '.join(sorted(_COMPOSERS))})")
+    for name, source in brochure_render.spec_table(spec["image_sources"]).items():
+        for stage in source["stages"]:
+            if stage not in _STAGE_STEPS:
+                raise brochure_render.SpecError(
+                    f"{where}: image_sources.{name}.stages asks for stage {stage}; the image "
+                    f"pipeline has stages {', '.join(str(s) for s in sorted(_STAGE_STEPS))}")
+
+
+check_spec(brochure_render.SPEC)
+
+# Optional per-page callback — ``on_page(done, total)`` after each page is painted.
+OnPage = Optional[Callable[[int, int], None]]
+
+
+def _flag(code: str, message: Optional[str] = None) -> dict:
+    return {"code": code, "message": message or _FLAG_MESSAGES[code]}
+
+
+def _copy_source(plan: Any) -> str:
+    """Who wrote the words, from ``plan["source"]``: ``llm`` | ``manual`` |
+    ``template`` (the old canned fallback) | ``unknown``."""
+    source = str((plan or {}).get("source") or "").strip().lower() if isinstance(plan, dict) else ""
+    if source in ("llm", "agent+llm"):
+        return "llm"
+    if source == "manual":
+        return "manual"
+    if source in ("deterministic", "template"):
+        return "template"
+    return "unknown"
+
+
+_COPY_REASONS = {
+    "manual": "The words in this {doc} were written by the user, not by a model.",
+    "template": "The words in this {doc} came from a built-in template, not from a model.",
+    "unknown": "The plan does not say who wrote the words in this {doc}, so they are not "
+               "credited to a model.",
+}
+
+
+def _document_page_spec(kind: str, plan: Any,
+                        page_size: Optional[str]) -> "brochure_render.PageSpec":
+    """Page size: the caller's ``page_size``, else ``plan["page_size"]``, else
+    the document's default (the legacy 4:5 page for a brochure, Letter for a
+    flyer). Unknown names are a ``ValueError``."""
+    chosen = page_size if page_size is not None else (
+        plan.get("page_size") if isinstance(plan, dict) else None)
+    if chosen in (None, ""):
+        chosen = _DOCUMENTS[kind]["default_page_size"]
+    return brochure_render.page_spec(chosen)
+
+
+def check_fit(kind: str, plan: dict[str, Any], pack: Any, *,
+              page_size: Optional[str] = None) -> dict:
+    """Will this plan's copy fit this brand's type on this paper?
+
+    ``kind`` is ``"brochure"`` or ``"flyer"``. Pure measurement — no image
+    call, no Firestore, no storage — so it can run before generation and after
+    every copy edit. Returns ``brochure_layout.fit_report``: per rendered page
+    and per piece of copy, ``fits`` at the normal size, fits only ``shrunk``,
+    or ``overflow`` (cannot fit at the minimum size, with roughly how many
+    characters over), plus ``ok`` and user-facing ``errors`` naming each page
+    and slot.
+
+    Raises ``brochure_layout.BrochurePlanError`` (a ``ValueError`` carrying
+    ``page_index``, ``slot_key`` and ``chars_over``) when the plan's shape or
+    types are wrong, and ``ValueError`` for an unknown kind or page size."""
+    if kind not in _DOCUMENTS:
+        raise ValueError(f"No fit check for creative type: {kind}")
+    pages = _DOCUMENTS[kind]["compose"](plan)
+    spec = _document_page_spec(kind, plan, page_size)
+    font_loader, _state = _brochure_font_loader(pack)
+    return brochure_layout.fit_report(pages, spec=spec, palette=_brand_palette(pack),
+                                      font_loader=font_loader)
+
+
+def check_brochure_fit(plan: dict[str, Any], pack: Any, *,
+                       page_size: Optional[str] = None) -> dict:
+    """:func:`check_fit` for a brochure (the name this had before flyers)."""
+    return check_fit("brochure", plan, pack, page_size=page_size)
+
+
+def _require_reportlab(what: str) -> None:
+    if not _reportlab_available():
+        raise RuntimeError(
+            f"{what} (PDF) generation needs reportlab — add it to requirements "
+            "and `pip install reportlab`."
+        )
 
 
 def build_brochure_pdf(plan: dict[str, Any], pack: Any,
-                       on_artifact: OnArtifact = None) -> list[Artifact]:
-    """Designed brochure: cards over AI-generated on-brand background photos
-    (strong hero treatment on cover/CTA, soft texture under content pages),
-    assembled into a selectable-text PDF. With no image provider every page
-    falls back to the calm gradient — never plain text."""
-    if not _reportlab_available():
-        raise RuntimeError(
-            "Brochure (PDF) generation needs reportlab — add it to requirements "
-            "and `pip install reportlab`."
-        )
-    artifact, _rasters = _designed_brochure_pdf(plan, pack)
+                       on_artifact: OnArtifact = None, *,
+                       page_size: Optional[str] = None,
+                       photos: Optional[dict[str, bytes]] = None,
+                       owner: Optional[dict] = None,
+                       on_page: OnPage = None,
+                       photo_sources: Optional[dict[str, dict]] = None) -> list[Artifact]:
+    """A designed brochure as one PDF.
+
+    ``page_size`` is ``"letter"``, ``"a4"`` or ``"legacy"`` (the 4:5 page this
+    rail always made — the default when neither the caller nor
+    ``plan["page_size"]`` names one). Pages are RASTER, painted at
+    ``brochure_render.PRINT_DPI``; the PDF carries title/author metadata, link
+    annotations over the contact details and an invisible text layer aligned
+    with the words it mirrors. It is not vector type.
+
+    The plan is validated and fully laid out BEFORE any image is requested, so
+    a plan that cannot be rendered (wrong shape, copy that cannot fit) raises
+    ``brochure_layout.BrochurePlanError`` without spending an image call.
+
+    Images come from the four-step pipeline, one base per document — see
+    :func:`build` for ``owner``, ``photos``, ``photo_sources`` and ``on_page``.
+
+    The returned artifact also carries, for the API layer to expose:
+    ``artifact_pages(art)`` — per page: index, plan index, title, photo slot,
+    where its image came from, flags and a preview image —,
+    ``artifact_previews(art)`` — just the preview images — and
+    ``artifact_photos(art)`` — the images it used, to pass back as ``photos``."""
+    _require_reportlab("Brochure")
+    artifact, _previews = _designed_document(
+        "brochure", plan, pack, page_size=page_size, photos=photos, owner=owner,
+        on_page=on_page, photo_sources=photo_sources)
     return _emit(on_artifact, [artifact])
 
 
-def _designed_brochure_pdf(plan: dict[str, Any], pack: Any, *,
-                           logo_png: Optional[bytes] = None) -> tuple[Artifact, list[bytes]]:
-    """Compose the plan into templated pages, render each to a PNG via the brochure
-    layout engine, and assemble the hybrid (image + invisible selectable text) PDF.
-    Returns the PDF artifact and the per-page rasters (for page caching)."""
+def build_flyer_pdf(plan: dict[str, Any], pack: Any,
+                    on_artifact: OnArtifact = None, *,
+                    page_size: Optional[str] = None,
+                    photos: Optional[dict[str, bytes]] = None,
+                    owner: Optional[dict] = None,
+                    on_page: OnPage = None,
+                    photo_sources: Optional[dict[str, dict]] = None) -> list[Artifact]:
+    """A one-page flyer as a PDF — the same engine, rules and guarantees as
+    :func:`build_brochure_pdf` (validated and laid out before any image call;
+    nothing invented, clipped or dropped; contrast, logo, links, flags).
+
+    The plan is the flat flyer shape (``variant`` event | service | promo,
+    ``headline``, ``highlight``, ``subhead``, ``details``, ``bullets``,
+    ``price_line``, ``cta``, ``contact``, ``bg``). ``page_size`` is
+    ``"letter"`` (the default), ``"a4"`` or ``"legacy"``. Its one image is the
+    photo slot ``"flyer"``."""
+    _require_reportlab("Flyer")
+    artifact, _previews = _designed_document(
+        "flyer", plan, pack, page_size=page_size, photos=photos, owner=owner,
+        on_page=on_page, photo_sources=photo_sources)
+    return _emit(on_artifact, [artifact])
+
+
+def _designed_document(kind: str, plan: dict[str, Any], pack: Any, **options: Any
+                       ) -> tuple[Artifact, list[Artifact]]:
+    """Validate → lay out → (only then) resolve images → paint → assemble.
+    Returns the PDF artifact and its per-page preview images.
+
+    A build that fails says what it had already spent: the exception carries
+    ``image_calls`` (0 for a plan refused before any image was requested)."""
+    spent = {"image_calls": 0}
+    try:
+        return _design_document(kind, plan, pack, spent, **options)
+    except Exception as exc:
+        if getattr(exc, "image_calls", None) is None:
+            exc.image_calls = spent["image_calls"]      # type: ignore[attr-defined]
+        raise
+
+
+def _design_document(kind: str, plan: dict[str, Any], pack: Any, spent: dict, *,
+                     page_size: Optional[str] = None, logo_png: Any = _AUTO,
+                     photos: Optional[dict[str, bytes]] = None,
+                     owner: Optional[dict] = None, on_page: OnPage = None,
+                     photo_sources: Optional[dict[str, dict]] = None,
+                     ) -> tuple[Artifact, list[Artifact]]:
+    pages = _DOCUMENTS[kind]["compose"](plan)
+    spec = _document_page_spec(kind, plan, page_size)
+    font_loader, font_state = _brochure_font_loader(pack)
+    logo = _brochure_logo(pack) if logo_png is _AUTO else logo_png
     palette = _brand_palette(pack)
-    pages = brochure_layout.compose_brochure(plan)
-    style_note = _study_brand_brochures(getattr(pack, "id", None))
-    backgrounds = _render_brochure_backgrounds(pages, pack, style_note)
+    layouts = brochure_layout.layout_brochure(
+        pages, spec=spec, palette=palette, font_loader=font_loader, logo=logo)
+    has_logo = any(lay.logo_box is not None for lay in layouts)
 
-    def _fonts(size: int, name: Optional[str] = None):
-        return _load_font(pack, size, name)
+    # Everything above is pure. From here on images may be requested.
+    images, records, image_calls = _document_images(
+        layouts, pack, owner=owner, photos=photos, photo_sources=photo_sources,
+        budget=_DOCUMENTS[kind].get("image_calls"))
+    spent["image_calls"] = image_calls
+    decoded = {sid: brochure_render.decode_image(data) for sid, data in images.items()}
 
-    rasters: list[bytes] = []
-    assembled: list[tuple] = []
-    for page, bg in zip(pages, backgrounds):
-        png = brochure_layout.render_page(
-            page, size=brochure_render._BROCHURE_PAGE, palette=palette,
-            font_loader=_fonts, logo_png=logo_png, bg_png=bg,
-        )
-        rasters.append(png)
-        assembled.append((png, {}, page.get("text_lines", [])))
+    brand_name = getattr(pack, "name", "") or ""
+    assembled: list[tuple[bytes, Any]] = []
+    page_records: list[dict] = []
+    previews: list[Artifact] = []
+    for i, layout in enumerate(layouts):
+        slot = layout.photo
+        photo = decoded.get(slot.id) if slot is not None else None
+        image = brochure_layout.render_layout(layout, photo=photo)
+        assembled.append((brochure_render.to_jpeg(image, quality=_PDF_JPEG_QUALITY), layout))
+        preview: Artifact = (
+            f"page-{i + 1:02d}.jpg",
+            brochure_render.to_jpeg(image, quality=_PREVIEW_JPEG_QUALITY, max_w=_PREVIEW_MAX_W),
+            "image/jpeg")
+        previews.append(preview)
+        record = dict(records[slot.id]) if slot is not None else None
+        flags: list[dict] = []
+        if layout.text_shrunk:
+            flags.append(_flag("text_shrunk"))
+        if not has_logo:
+            flags.append(_flag("no_logo"))
+        if palette["neutral"]:
+            flags.append(_flag("no_brand_gradient"))
+        if record is not None and (photo is None or record.get("stand_in")
+                                   or record["kind"] == "stand_in"):
+            flags.append(_flag("stand_in_image", record.get("reason")))
+        page_records.append({
+            "index": i + 1, "plan_index": layout.plan_index, "template": layout.template,
+            "title": layout.title, "continued": layout.continued,
+            "photo_slot": slot.id if slot is not None else None, "image": record,
+            "flags": flags, "preview": preview})
+        if on_page:
+            try:
+                on_page(i + 1, len(layouts))
+            except Exception:  # noqa: BLE001 - progress is best-effort
+                logger.warning("on_page callback failed", exc_info=True)
 
-    pdf = _assemble_brochure_pdf(assembled)
-    cover = plan.get("cover", {})
-    fname = _slug(cover.get("title", "brochure")) + ".pdf"
-    art = (fname, pdf, "application/pdf")
-    missing = [i for i, bg in enumerate(backgrounds, 1) if bg is None]
-    if missing:
-        many = len(missing) > 1
-        reason = (f"{len(missing)} of {len(pages)} page backgrounds could not be generated by "
-                  f"the image model (page{'s' if many else ''} "
-                  f"{', '.join(str(i) for i in missing)}); "
-                  f"{'those pages use' if many else 'that page uses'} a plain brand "
-                  "gradient instead of an AI photo.")
-        return _stand_in(art, reason), rasters
-    # Same selector ``providers.get_provider`` uses: a mock-generated background
-    # is a placeholder, whatever else succeeded.
-    if (os.environ.get("GD_IMAGE_PROVIDER") or "").strip().lower() == "mock":
-        return _stand_in(art, _MOCK_REASON), rasters
-    return _from_model(art), rasters
+    title = brochure_render.normalise(pages[0].get("heading"))
+    pdf = _assemble_brochure_pdf(
+        assembled, spec, title=title or brand_name, author=brand_name,
+        subject=brochure_render.normalise(pages[0].get("subtitle") or pages[0].get("subhead")))
+    art: Artifact = (_slug(title or kind) + ".pdf", pdf, "application/pdf")
+
+    # Provenance. ``ai`` is true only when the words AND every image came from
+    # a model — a PDF is never called AI-made on the strength of its images.
+    copy_source = _copy_source(plan)
+    reasons: list[str] = []
+    if copy_source != "llm":
+        reasons.append(_COPY_REASONS[copy_source].format(doc=kind))
+    image_reasons: list[str] = []
+    for record in records.values():
+        made = record["kind"] in _IMAGE_SOURCES and not record.get("stand_in")
+        why = None if made else (record.get("reason") or _SUPPLIED_REASON)
+        if why and why not in image_reasons:
+            image_reasons.append(why)
+    reasons.extend(image_reasons)
+    warnings = [w for layout in layouts for w in layout.warnings]
+    if font_state["fallback"]:
+        warnings.append("A brand font could not be loaded, so a default typeface was used.")
+    if palette["neutral"]:
+        warnings.append(_FLAG_MESSAGES["no_brand_gradient"])
+    out = _ProvenancedArtifact(art, {
+        "ai": not reasons,
+        "fallback_reason": " ".join(reasons) or None,
+        "document": kind,
+        "copy_source": copy_source,
+        "photos_ai": not image_reasons,
+        "photo_calls": image_calls,
+        "photos": {sid: dict(record) for sid, record in records.items()},
+        "logo": has_logo,
+        "logo_reason": None if has_logo else _FLAG_MESSAGES["no_logo"],
+        "brand_colours": not palette["neutral"],
+        "page_size": spec.name,
+        "dpi": spec.dpi,
+        "page_count": len(layouts),
+        "pages": [{k: v for k, v in rec.items() if k != "preview"} for rec in page_records],
+        "warnings": warnings,
+    })
+    out.pages = page_records
+    out.photos = dict(images)
+    return out, previews
 
 
-def _pdf_wrap(text: str, width: int) -> list[str]:
-    words = (text or "").split()
-    lines, cur = [], ""
-    for w in words:
-        if len(cur) + len(w) + 1 <= width or not cur:
-            cur = f"{cur} {w}".strip()
-        else:
-            lines.append(cur)
-            cur = w
-    if cur:
-        lines.append(cur)
-    return lines or [""]
+def artifact_pages(art: Artifact) -> list[dict]:
+    """Per-page results of a built brochure or flyer: ``index`` (1-based),
+    ``plan_index`` (0 = the cover, or the flyer; 1..n = the plan's ``pages`` in
+    order — a continuation page carries the index of the page it continues),
+    ``template``, ``title``, ``continued``, ``photo_slot`` (the id of the
+    page's image slot — ``"cover"`` | ``"closing"`` | ``"flyer"`` — or
+    ``None``), ``image`` (where that image came from: ``{"kind": "photo" |
+    "brand_background", "gd_run_id", "stage", "attempt", "model", "provider"}``,
+    or ``{"kind": "stand_in", "reason"}``; ``None`` without a slot), ``flags``
+    (``[{"code", "message"}]`` with codes ``text_shrunk`` | ``no_logo`` |
+    ``stand_in_image`` | ``no_brand_gradient``) and ``preview`` (a ``(name, bytes, "image/jpeg")``
+    artifact). ``[]`` for anything else."""
+    return list(getattr(art, "pages", None) or [])
 
 
-# Each brochure page is a full photographic 2K–4K composite. Embedding those as
-# lossless PNG produces tens-of-MB PDFs (slow/failed downloads). Downscale to a
-# crisp print resolution and embed as JPEG — a ~10× size cut with no visible loss
-# at brochure scale.
-_PDF_PAGE_MAX_W = 1654   # ~200 DPI at A4 width
-_PDF_JPEG_QUALITY = 85
+def artifact_previews(art: Artifact) -> list[Artifact]:
+    """The per-page preview images of a built brochure or flyer, in page order."""
+    return [rec["preview"] for rec in artifact_pages(art)]
 
 
-def _compact_page(png_bytes: bytes) -> bytes:
-    """Downscale a page raster to print resolution and re-encode as JPEG."""
-    im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
-    if im.width > _PDF_PAGE_MAX_W:
-        im = im.resize((_PDF_PAGE_MAX_W, round(_PDF_PAGE_MAX_W * im.height / im.width)), Image.LANCZOS)
-    out = io.BytesIO()
-    im.save(out, format="JPEG", quality=_PDF_JPEG_QUALITY, optimize=True)
-    return out.getvalue()
+def artifact_photos(art: Artifact) -> dict[str, bytes]:
+    """The images a built brochure or flyer used, by photo-slot id (``"cover"``,
+    ``"closing"``, ``"flyer"``) — store them and pass them back as ``photos=``
+    to rebuild (after a copy edit, say) without a single image call. A slot
+    that shows the brand background because nothing was generated is absent.
+    ``{}`` for anything else."""
+    return dict(getattr(art, "photos", None) or {})
 
 
-def _assemble_brochure_pdf(pages: list[tuple]) -> bytes:
-    """Place each rendered page image full-bleed, then write the page's text as an
-    INVISIBLE layer (PDF text render mode 3) so the document stays selectable and
-    searchable even though the visible text is the crisp brand-font raster."""
+def artifact_photo_sources(art: Artifact) -> dict[str, dict]:
+    """Where each of :func:`artifact_photos`' images came from, by slot id —
+    pass it back as ``photo_sources=`` beside ``photos=`` so a rebuild keeps
+    saying which run and model made its images."""
+    return {rec["photo_slot"]: dict(rec["image"]) for rec in artifact_pages(art)
+            if rec.get("photo_slot") and rec.get("image")
+            and rec["photo_slot"] in (getattr(art, "photos", None) or {})}
+
+
+def _winansi(text: str) -> bool:
+    """Whether the PDF's built-in Helvetica can carry ``text`` (cp1252)."""
+    try:
+        text.encode("cp1252")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def _assemble_brochure_pdf(pages: list[tuple[bytes, Any]], spec: Any, *, title: str,
+                           author: str, subject: str = "") -> bytes:
+    """One full-page JPEG per page, plus what makes the PDF usable on screen:
+
+    * document metadata (title, author) from the plan and the brand;
+    * a link annotation over every contact detail that can be opened (URL,
+      e-mail, phone), at the place it is printed;
+    * an INVISIBLE text layer (render mode 3), each line at its own baseline
+      and stretched to its own printed width, so selecting or searching lands
+      on the words it mirrors. Only text the page shows goes in; a line the
+      built-in font cannot encode is left out rather than written as garbage.
+    """
+    from reportlab import rl_config
     from reportlab.lib.utils import ImageReader
+    from reportlab.pdfbase.pdfmetrics import stringWidth
     from reportlab.pdfgen import canvas
 
-    page_w = 595.0  # ~A4 width in points
-    first = Image.open(io.BytesIO(pages[0][0]))
-    iw, ih = first.size
-    page_h = page_w * (ih / iw)
-
+    page_w, page_h = spec.width_pt, spec.height_pt
+    k = 1.0 / spec.scale        # pixels → points
     buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=(page_w, page_h))
-    for png, layout, lines in pages:
-        c.drawImage(ImageReader(io.BytesIO(_compact_page(png))), 0, 0, width=page_w, height=page_h,
-                    preserveAspectRatio=False)
-        # Invisible, selectable text roughly in the same zone as the visible copy.
-        zone = (layout or {}).get("placement", "left")
-        x = page_w * (0.55 if zone == "right" else 0.08)
-        text = c.beginText(x, page_h * 0.9)
-        text.setTextRenderMode(3)  # invisible — visual text comes from the image
-        text.setFont("Helvetica", 11)
-        for ln in lines:
-            for wrapped in _pdf_wrap(ln, 56):
-                text.textLine(wrapped)
-        c.drawText(text)
-        c.showPage()
-    c.save()
+    # reportlab wraps every stream in ASCII85 by default — a 25% larger file for
+    # nothing (the page JPEGs are the file). Write binary streams instead. The
+    # switch is process-wide; a PDF another thread writes meanwhile is valid
+    # either way, only its encoding differs.
+    a85_before = rl_config.useA85
+    rl_config.useA85 = 0
+    try:
+        c = canvas.Canvas(buf, pagesize=(page_w, page_h))
+        c.setTitle(title or author or "Brochure")
+        if author:
+            c.setAuthor(author)
+            c.setCreator(author)
+        if subject:
+            c.setSubject(subject)
+        for jpeg, layout in pages:
+            c.drawImage(ImageReader(io.BytesIO(jpeg)), 0, 0, width=page_w, height=page_h,
+                        preserveAspectRatio=False)
+            for block in layout.texts:
+                size_pt = block.size * k
+                for line in block.lines:
+                    text = line.text
+                    if not text.strip() or not _winansi(text):
+                        continue
+                    natural = stringWidth(text, "Helvetica", size_pt)
+                    if natural <= 0:
+                        continue
+                    t = c.beginText(line.x * k, page_h - line.baseline * k)
+                    t.setTextRenderMode(3)  # invisible — the visible type is in the image
+                    t.setFont("Helvetica", size_pt)
+                    t.setHorizScale(100.0 * (line.width * k) / natural)
+                    t.textOut(text)
+                    c.drawText(t)
+            for (x0, y0, x1, y1), uri in layout.links:
+                c.linkURL(uri, (x0 * k, page_h - y1 * k, x1 * k, page_h - y0 * k),
+                          relative=0, thickness=0)
+            c.showPage()
+        c.save()
+    finally:
+        rl_config.useA85 = a85_before
     return buf.getvalue()
 
 
@@ -840,20 +1478,55 @@ _BUILDERS = {
     "carousel": build_carousel_frames,
     "blog": build_blog_images,
     "brochure": build_brochure_pdf,
+    "flyer": build_flyer_pdf,
     "presentation": build_presentation_pptx,
 }
 
 
 def build(creative_type: str, plan: dict[str, Any], pack: Any,
-          on_artifact: OnArtifact = None) -> list[Artifact]:
+          on_artifact: OnArtifact = None, *,
+          page_size: Optional[str] = None,
+          photos: Optional[dict[str, bytes]] = None,
+          owner: Optional[dict] = None,
+          on_page: OnPage = None,
+          photo_sources: Optional[dict[str, dict]] = None) -> list[Artifact]:
     """Render a reviewed plan into one or more downloadable artifacts.
 
     ``on_artifact`` (optional) is called for each artifact the moment it is ready,
     so the caller can persist + show it while the rest of the set is still rendering.
+
+    ``owner`` is ``{"user_id": ..., "brand_id": ...}`` — who the image-pipeline
+    runs behind this build are recorded under. A brochure or flyer that has an
+    image to generate (a photo slot not supplied in ``photos``) and no owner
+    raises :class:`OwnerRequired` before any image call — a forgotten owner is
+    a programming error, never a silent stand-in. An ``owner["brand_id"]``
+    that is not ``pack``'s brand is a ``ValueError``.
+
+    The rest apply to a brochure or flyer only (a ``ValueError`` otherwise):
+
+    * ``page_size`` — ``"letter"`` | ``"a4"`` | ``"legacy"``.
+    * ``photos`` — images by photo-slot id (``"cover"``, ``"closing"``,
+      ``"flyer"``). A slot present here is NOT generated; with every slot
+      supplied the build makes no image call at all. Take them from
+      ``artifact_photos(art)`` of an earlier build.
+    * ``photo_sources`` — where those images came from, by slot id
+      (``artifact_photo_sources(art)`` of that earlier build), so the rebuilt
+      pages keep their run / model record. Without it a supplied image is
+      recorded as ``{"kind": "supplied"}`` and not credited to the model.
+    * ``on_page`` — ``on_page(done, total)`` after each page is painted.
     """
     builder = _BUILDERS.get(creative_type)
     if not builder:
         raise ValueError(f"No document builder for creative type: {creative_type}")
+    if creative_type in _DOCUMENTS:
+        return builder(plan, pack, on_artifact=on_artifact, page_size=page_size, photos=photos,
+                       owner=owner, on_page=on_page, photo_sources=photo_sources)
+    for name, value in (("page_size", page_size), ("photos", photos), ("on_page", on_page),
+                        ("photo_sources", photo_sources)):
+        if value is not None:
+            raise ValueError(f"{name} applies to a brochure or flyer, not to a {creative_type}.")
+    if creative_type == "carousel":
+        return builder(plan, pack, on_artifact=on_artifact, owner=owner)
     return builder(plan, pack, on_artifact=on_artifact)
 
 

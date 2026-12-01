@@ -11,6 +11,7 @@ import logging
 import os
 from functools import lru_cache
 
+from pydantic import PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Project owners — always granted the top-tier Creator role (Super Admin + the
@@ -240,6 +241,43 @@ class Settings(BaseSettings):
     # Auto-mode planner (Graphics Designer): plans gradient/element/text/logo
     # from the user's brief. Routed through OpenRouter like every model here.
     gd_planner_model: str = "openai/gpt-5.6-sol"
+    # Creative Agent (brochure / flyer) — operational settings, defined once
+    # here. ENV-ONLY (env var = the name upper-cased, e.g. GD_FLYER): changing
+    # one is a redeploy, not a console switch — a non-secret runtime override
+    # list comes with the template system. Each is typed and parsed ONCE, here,
+    # at startup: a bad value (GD_FLYER=maybe, a zero or negative cap) stops the
+    # service with the field's name. Readers use the typed value directly.
+    # Offer and accept the one-page flyer. OFF until the flyer is redesigned
+    # (its output was judged not usable).
+    gd_flyer: bool = False
+    # Paper sizes offered (comma-separated) and the one used when the user
+    # picks none — narrowed to what the renderer can make, and checked at
+    # startup, by creative/document_rules.py (paper_rules / check_settings).
+    gd_paper_sizes: str = "letter,a4"
+    gd_default_paper_size: str = "letter"
+    # A generation whose heartbeat is older than this is presumed dead and a
+    # new press may reclaim the run (seconds). Cloud Run's request cap: the
+    # first heartbeat only lands after the image work (one image call can take
+    # minutes), so anything shorter lets a second press double-bill a build
+    # that is still running.
+    gd_generation_stale_seconds: PositiveInt = 900
+    # Caps on what a user may supply (characters). These strings are printed
+    # into PDFs (some as link targets) and sit next to model prompts.
+    gd_fact_line_max_chars: PositiveInt = 300    # every one-line fact (contact, event, CTA label, price)
+    gd_fact_link_max_chars: PositiveInt = 500    # website and call-to-action link
+    gd_fact_quote_max_chars: PositiveInt = 600   # a testimonial quote
+    gd_copy_max_parts: PositiveInt = 40          # the user's own copy: parts …
+    gd_copy_part_max_chars: PositiveInt = 4000   # … characters per part …
+    gd_copy_max_chars: PositiveInt = 12000       # … and in all
+    gd_slot_max_chars: PositiveInt = 2000        # one edited text slot
+    gd_answer_max_chars: PositiveInt = 2000      # one answer to the planner's questions
+    gd_answers_max: PositiveInt = 20             # answers in one reply
+    gd_brief_max_chars: PositiveInt = 8000       # the brief (sent in full in every planner prompt)
+    # The brochure / flyer document spec (questions, limits, answer keys) as a
+    # JSON override deep-merged over the spec file; "" = the file as shipped.
+    # The one creative setting that IS overridable at runtime (Firestore
+    # app_config/global, via runtime_config.OVERRIDE_FIELDS).
+    gd_document_spec: str = ""
     # Sent as HTTP-Referer/X-Title to OpenRouter for attribution (optional).
     app_public_url: str = "http://localhost:3000"
     app_title: str = "AgentOS"

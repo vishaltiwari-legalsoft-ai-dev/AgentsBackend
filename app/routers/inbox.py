@@ -5,8 +5,8 @@ Mounted under ``/api/inbox``. Auth: every panel route is any signed-in user
 (``get_current_user``) acting on their own ``inbox_triage/{user id}`` — a12 is
 open to everyone with platform access. A GEO-only account is refused on all
 of them by the scope wall (``deny_outside_geo``, attached at include time).
-The cron endpoint carries no auth dependency and checks ``INBOX_CRON_KEY`` in
-the handler like the other crons. Every write answers with the same status shape as the GET, so the
+The cron endpoint sits behind ``require_cron_caller`` like the other crons:
+``INBOX_CRON_KEY`` or a Cloud Scheduler OIDC token bound to its URL. Every write answers with the same status shape as the GET, so the
 panel never composes two responses.
 
 Error contract: 503 when this deployment is not configured for the feature
@@ -19,18 +19,17 @@ contract is on :func:`cron_poll`.
 
 from __future__ import annotations
 
-import hmac
 import logging
 import os
 import time
 from contextlib import contextmanager
 from typing import Iterator
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
 from app.routers.auth import is_allowed_email
-from app.security import get_current_user, is_geo_only
+from app.security import get_current_user, is_geo_only, require_cron_caller
 from app.services import firestore_repo
 from app.services.run_tracking import CHANGE, CRON, JOB, Activity, ActivityTrail, silent
 from inbox_triage_agent import InboxOffline, gmail_oauth, pipeline, user_label
@@ -237,9 +236,8 @@ def _round_robin(items: list) -> list:
     return items[offset:] + items[:offset]
 
 
-@router.post("/inbox/cron/poll")
+@router.post("/inbox/cron/poll", dependencies=[Depends(require_cron_caller("INBOX_CRON_KEY"))])
 def cron_poll(
-    request: Request,
     response: Response,
     act: Activity = trail.records("cron_poll", "Scheduled inbox poll", unit=JOB, actor=CRON),
 ) -> dict:
@@ -282,15 +280,6 @@ def cron_poll(
     holding the lease, or every inbox paused by a breaker that is already
     open — records no trail row: 288 fires a day must not become 288 rows.
     """
-    expected = os.environ.get("INBOX_CRON_KEY", "")
-    if not expected:
-        raise HTTPException(status_code=503, detail="INBOX_CRON_KEY not configured")
-    # Bytes, not str: compare_digest raises TypeError on a non-ASCII str,
-    # and a header can carry anything — that must be a 403, not a 500.
-    presented = request.headers.get("x-cron-key", "")
-    if not hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8")):
-        raise HTTPException(status_code=403, detail="Bad cron key")
-
     budget = _cron_budget_seconds()
     deadline = _monotonic() + budget
 

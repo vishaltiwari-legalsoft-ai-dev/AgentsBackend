@@ -7,12 +7,20 @@ issue our own JWT that the SPA stores and sends as a Bearer token.
 
 from __future__ import annotations
 
+import hmac
 import logging
+import os
+import re
+import threading
 import time
+from collections.abc import Callable, Mapping
+from urllib.parse import urlsplit
 
 import jwt
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from google.auth import exceptions as google_auth_exceptions
+from google.auth import transport as google_transport
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
 
@@ -44,6 +52,87 @@ class _TimedRequest(google_requests.Request):
         return super().__call__(
             url, method=method, body=body, headers=headers, timeout=timeout, **kwargs
         )
+
+
+#: Bounds on how long a fetched certificate set is reused. Google's cert
+#: endpoint states its own lifetime in ``Cache-Control: max-age`` (hours); the
+#: floor keeps a ``max-age=0`` from turning every cron call into a fetch, the
+#: ceiling keeps a rotated-out key from being trusted for days, and the default
+#: covers a response that states no lifetime at all.
+_CERT_CACHE_DEFAULT_SECONDS = 300
+_CERT_CACHE_MIN_SECONDS = 60
+_CERT_CACHE_MAX_SECONDS = 24 * 3600
+_MAX_AGE = re.compile(r"max-age\s*=\s*(\d+)", re.IGNORECASE)
+
+
+def _cert_cache_seconds(headers: Mapping[str, str]) -> int:
+    """How long Google says this certificate response stays good."""
+    cache_control = next(
+        (str(v) for k, v in headers.items() if str(k).lower() == "cache-control"), ""
+    )
+    match = _MAX_AGE.search(cache_control)
+    if not match:
+        return _CERT_CACHE_DEFAULT_SECONDS
+    return max(_CERT_CACHE_MIN_SECONDS, min(int(match.group(1)), _CERT_CACHE_MAX_SECONDS))
+
+
+class _CachedResponse(google_transport.Response):
+    """A certificate response held in memory: status, headers, body — no socket."""
+
+    def __init__(self, status_code: int, headers: Mapping[str, str], data: bytes) -> None:
+        self._status = status_code
+        self._headers = dict(headers)
+        self._data = data
+
+    @property
+    def status(self) -> int:
+        return self._status
+
+    @property
+    def headers(self) -> Mapping[str, str]:
+        return self._headers
+
+    @property
+    def data(self) -> bytes:
+        return self._data
+
+
+class _CachingCertRequest(_TimedRequest):
+    """``_TimedRequest`` that reuses a good GET answer for its stated lifetime.
+
+    ``verify_oauth2_token`` fetches Google's signing certificates on EVERY call
+    and google-auth caches nothing, so without this each cron request — and,
+    worse, each forged bearer an anonymous caller sends — would be a round trip
+    to Google. Only 200s are kept; a failed fetch is retried next call. Two
+    threads that miss together may both fetch; that is cheaper than holding a
+    lock across a network call on a worker thread.
+    """
+
+    def __init__(self, session=None) -> None:
+        super().__init__(session=session)
+        self._lock = threading.Lock()
+        self._cache: dict[str, tuple[float, _CachedResponse]] = {}
+
+    def __call__(  # type: ignore[override]
+        self, url, method="GET", body=None, headers=None,
+        timeout=GOOGLE_CERT_FETCH_TIMEOUT_SECONDS, **kwargs,
+    ):
+        if method != "GET" or body is not None:
+            return super().__call__(
+                url, method=method, body=body, headers=headers, timeout=timeout, **kwargs
+            )
+        now = time.monotonic()
+        with self._lock:
+            hit = self._cache.get(url)
+        if hit is not None and hit[0] > now:
+            return hit[1]
+        response = super().__call__(url, method=method, headers=headers, timeout=timeout, **kwargs)
+        if response.status != 200:
+            return response
+        fresh = _CachedResponse(response.status, response.headers, response.data)
+        with self._lock:
+            self._cache[url] = (now + _cert_cache_seconds(fresh.headers), fresh)
+        return fresh
 
 
 def _require_config(field: str) -> str:
@@ -351,3 +440,178 @@ def require_geo_editor(
             status_code=status.HTTP_403_FORBIDDEN, detail="GEO editor only"
         )
     return user
+
+
+# --------------------------------------------------------------------------- #
+# Scheduled callers — the cron endpoints
+#
+# Cloud Run does not check callers here (``invoker-iam-disabled``; the org
+# policy bans ``allUsers``), so each cron handler is its own front door. Two
+# credentials open it, either one enough:
+#
+# * its OWN shared key in ``x-cron-key`` (constant-time compare) — the original
+#   door, unchanged, so jobs keep working while they move over;
+# * a Google-signed OIDC ID token in ``Authorization: Bearer`` — what Cloud
+#   Scheduler mints when a job names a service account — whose audience is THIS
+#   endpoint's URL on an allowed origin and whose verified email is allowlisted.
+#
+# The audience carries the endpoint's path on purpose. Cloud Scheduler's
+# default audience is the job's target URI, so a job needs no audience setting
+# at all, and a token minted for the inbox poll cannot drive the MR refresh —
+# the same "one leaked credential buys one cron" isolation the per-cron keys
+# give.
+# --------------------------------------------------------------------------- #
+
+#: Comma-separated origins (``https://host``, no path) the service answers on.
+#: A token's ``aud`` must be one of these followed by the called path.
+CRON_OIDC_AUDIENCES_ENV = "CRON_OIDC_AUDIENCES"
+#: Comma-separated service-account emails whose tokens may run scheduled jobs.
+CRON_OIDC_EMAILS_ENV = "CRON_OIDC_EMAILS"
+#: Scheduler mints a fresh token per attempt; a little drift is all it needs.
+CRON_OIDC_CLOCK_SKEW_SECONDS = 30
+#: Ceiling on a verification failure's reason in the log — a sentence, not a dump.
+_CRON_LOG_REASON_MAX_CHARS = 200
+
+#: One transport for every cron verification, so its certificate cache is shared
+#: process-wide. Building it opens no socket.
+_CRON_CERT_REQUEST = _CachingCertRequest()
+
+
+def _csv_env(name: str) -> list[str]:
+    return [part.strip() for part in os.environ.get(name, "").split(",") if part.strip()]
+
+
+def _cron_oidc_origins() -> list[str]:
+    """``CRON_OIDC_AUDIENCES`` as origins; an entry that is not one is dropped, loudly."""
+    origins: list[str] = []
+    for raw in _csv_env(CRON_OIDC_AUDIENCES_ENV):
+        parts = urlsplit(raw)
+        if (parts.scheme != "https" or not parts.netloc or parts.path not in ("", "/")
+                or parts.query or parts.fragment):
+            logger.error(
+                "%s entry ignored: %r is not an origin (https://host, no path)",
+                CRON_OIDC_AUDIENCES_ENV, raw,
+            )
+            continue
+        origins.append(f"https://{parts.netloc.lower()}")
+    return origins
+
+
+def _cron_oidc_emails() -> set[str]:
+    return {email.lower() for email in _csv_env(CRON_OIDC_EMAILS_ENV)}
+
+
+def _bearer_token(request: Request) -> str:
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    return token.strip() if scheme.lower() == "bearer" else ""
+
+
+def _log_reason(exc: Exception, token: str) -> str:
+    """The library's reason with the token taken out of it.
+
+    google-auth puts the raw token in some messages ("Wrong number of segments
+    in token: b'...'"), so the text is never logged as-is: the token and every
+    long segment of it are cut, the line is flattened and capped.
+    """
+    reason = " ".join(str(exc).split())
+    for piece in sorted({token, *token.split(".")}, key=len, reverse=True):
+        if len(piece) >= 8:
+            reason = reason.replace(piece, "<token>")
+    return f"{type(exc).__name__}: {reason}"[:_CRON_LOG_REASON_MAX_CHARS]
+
+
+def _verify_scheduler_token(token: str, path: str, origins: list[str],
+                            emails: set[str]) -> str:
+    """The allowlisted service account a valid token belongs to, or raise.
+
+    401 for a token that is not valid for this endpoint (signature, expiry,
+    issuer, audience); 403 for a valid token whose identity may not run jobs;
+    503 when Google's certificates cannot be fetched — that is not the
+    caller's fault, and Cloud Scheduler retries a 503.
+    """
+    audiences = [origin + path for origin in origins]
+    try:
+        claims = google_id_token.verify_oauth2_token(
+            token, _CRON_CERT_REQUEST, audiences,
+            clock_skew_in_seconds=CRON_OIDC_CLOCK_SKEW_SECONDS,
+        )
+    except google_auth_exceptions.TransportError as exc:
+        logger.error("cron OIDC: Google's signing certificates could not be fetched (%s): %s",
+                     path, _log_reason(exc, token))
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="The scheduler's identity could not be verified right now.",
+        ) from None
+    except (ValueError, google_auth_exceptions.GoogleAuthError, jwt.PyJWTError) as exc:
+        logger.warning("cron OIDC token refused on %s: %s", path, _log_reason(exc, token))
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid scheduler identity token",
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from None
+
+    email = str(claims.get("email") or "").strip().lower()
+    if claims.get("email_verified") not in (True, "true"):
+        logger.warning("cron OIDC token refused on %s: email %r is not verified", path, email)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="This identity may not run scheduled jobs")
+    if email not in emails:
+        logger.warning("cron OIDC token refused on %s: %r is not in %s",
+                       path, email, CRON_OIDC_EMAILS_ENV)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="This identity may not run scheduled jobs")
+    return email
+
+
+def verify_cron_caller(request: Request, key_env: str) -> str:
+    """Admit a scheduled caller of this endpoint, or raise. Returns how: ``"key"`` or the account.
+
+    Fails closed: with neither the key nor BOTH OIDC variables configured the
+    endpoint is inert (503), exactly as before OIDC existed. With OIDC unset the
+    key path is the old one: a missing, empty or wrong key is a 403. A bearer is
+    only looked at when OIDC is configured, so a stray ``Authorization`` header
+    changes nothing on a key-only deployment.
+    """
+    expected = os.environ.get(key_env, "")
+    origins, emails = _cron_oidc_origins(), _cron_oidc_emails()
+    if bool(origins) != bool(emails):
+        logger.error("cron OIDC is half-configured (%s and %s must both be set); "
+                     "only the key is accepted", CRON_OIDC_AUDIENCES_ENV, CRON_OIDC_EMAILS_ENV)
+    oidc_on = bool(origins and emails)
+    if not expected and not oidc_on:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail=f"{key_env} not configured")
+
+    presented = request.headers.get("x-cron-key")
+    # Bytes, not str: compare_digest raises TypeError on a non-ASCII str, and a
+    # header can carry anything — that must be a 403, not a 500.
+    if expected and presented is not None and hmac.compare_digest(
+            presented.encode("utf-8"), expected.encode("utf-8")):
+        return "key"
+
+    token = _bearer_token(request)
+    if oidc_on and token:
+        return _verify_scheduler_token(token, request.url.path, origins, emails)
+    if expected:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Bad cron key")
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="Scheduler identity token required",
+                        headers={"WWW-Authenticate": "Bearer"})
+
+
+def require_cron_caller(key_env: str) -> Callable[[Request], str]:
+    """The dependency every cron route sits behind, keyed to its OWN secret.
+
+    Attach it as a route-level dependency (``dependencies=[Depends(...)]``):
+    those resolve before the handler's own, so a refused caller never builds an
+    activity trail or touches a store. Sync on purpose — FastAPI runs it on a
+    worker thread, so the (cached, rare) certificate fetch never blocks the
+    event loop.
+    """
+    def dependency(request: Request) -> str:
+        return verify_cron_caller(request, key_env)
+
+    dependency.__name__ = f"require_cron_caller_{key_env.lower()}"
+    dependency.__doc__ = f"Scheduled-caller guard keyed to {key_env}."
+    dependency.cron_key_env = key_env  # type: ignore[attr-defined]  # read by the route conformance test
+    return dependency
