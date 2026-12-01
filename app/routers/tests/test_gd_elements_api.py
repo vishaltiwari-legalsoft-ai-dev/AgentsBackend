@@ -294,6 +294,27 @@ def test_create_brand_then_the_picker_lists_it_beside_the_built_ins(brand_store)
     assert all(row["id"] == row["brand_id"] for row in rows)  # pre-contract picker still reads it
 
 
+def test_the_picker_rows_carry_the_kits_website(brand_store):
+    """The brochure / flyer setup pre-fills contact details from the brand
+    kit's website, so the picker row carries it — for a self-serve brand and
+    for a built-in pack whose kit was ingested; ``None`` when the kit has none."""
+    from app.services import firestore_repo
+    from graphics_designer_agent import registry
+
+    assert _create().status_code == 201
+    kit_id = registry.get_pack("legalsoft").firestore_brand_id
+    firestore_repo._db().collection("brands").document(kit_id).set({
+        "id": kit_id, "brand_name": "Legal Soft",
+        "brand_metadata": {"enrichment": {"website": "https://legalsoft.com"}}})
+    firestore_repo._brands_cache = None
+    rows = client.get("/api/gd/brands").json()["brands"]
+    by_id = {row["brand_id"]: row for row in rows}
+    assert by_id["acme-co"]["website"] == "https://acme.example"
+    assert by_id["legalsoft"]["website"] == "https://legalsoft.com"
+    assert by_id["medvirtual"]["website"] is None
+    assert [r["brand_id"] for r in rows].count("legalsoft") == 1   # the kit doc is not listed twice
+
+
 def test_create_refuses_a_built_in_name_a_duplicate_and_bad_input(brand_store):
     r = _create(name="Legal Soft")
     assert r.status_code == 409 and r.json()["detail"] == "brand_exists"

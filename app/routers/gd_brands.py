@@ -24,7 +24,7 @@ an extension is a claim, not a fact.
 from __future__ import annotations
 
 import logging
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field, StringConstraints
@@ -276,11 +276,16 @@ def _summary_from_doc(doc: dict, *, reference_count: int) -> dict:
         "primary_colors": list(meta.get("primary_colors") or []),
         "has_kit": bool(has_kit),
         "reference_count": reference_count,
+        # The kit's website — the brochure / flyer setup pre-fills contact from it.
+        "website": enrichment.get("website"),
     }
 
 
-def _summary_from_pack(pack, *, reference_count: int) -> dict:
+def _summary_from_pack(pack, *, reference_count: int, doc: Optional[dict] = None) -> dict:
+    """Picker row for a built-in pack; ``doc`` is the pack's ingested kit doc,
+    when there is one (it supplies the website)."""
     rec = brand_logo_record(pack.firestore_brand_id)
+    enrichment = (((doc or {}).get("brand_metadata") or {}).get("enrichment") or {})
     return {
         "brand_id": pack.id,
         "id": pack.id,
@@ -292,6 +297,7 @@ def _summary_from_pack(pack, *, reference_count: int) -> dict:
         "primary_colors": [h for h in pack.locked_colors["gradient"] if h.upper() != "#FFFFFF"],
         "has_kit": True,
         "reference_count": reference_count,
+        "website": enrichment.get("website"),
     }
 
 
@@ -338,7 +344,7 @@ def _detail_from_pack(pack) -> dict:
     meta = (doc or {}).get("brand_metadata") or {}
     enrichment = meta.get("enrichment") or {}
     refs = _references_for(pack.id, _legacy_records())
-    summary = _summary_from_pack(pack, reference_count=len(refs))
+    summary = _summary_from_pack(pack, reference_count=len(refs), doc=doc)
     primary = list(meta.get("primary_colors") or []) or summary["primary_colors"]
     return {
         **summary,
@@ -452,8 +458,10 @@ def list_brands(_user: dict = Depends(get_current_user)) -> dict:
     index, whatever the number of brands."""
     packs = [registry.get_pack(pid) for pid in BUILTIN_GD_PACK_IDS]
     builtin_doc_ids = {p.firestore_brand_id for p in packs if p.firestore_brand_id}
+    all_docs = firestore_repo.list_brands()
+    builtin_docs = {d["id"]: d for d in all_docs if d.get("id") in builtin_doc_ids}
     docs = [
-        d for d in firestore_repo.list_brands()
+        d for d in all_docs
         if (d.get("brand_metadata") or {}).get("gd_spec")
         and d["id"] not in builtin_doc_ids and _pack_id(d) not in BUILTIN_GD_PACK_IDS
     ]
@@ -465,7 +473,8 @@ def list_brands(_user: dict = Depends(get_current_user)) -> dict:
         return counts.get(bid, 0) + _legacy_count(legacy, bid)
 
     brands = [_summary_from_doc(d, reference_count=total(_pack_id(d))) for d in docs]
-    brands += [_summary_from_pack(p, reference_count=total(p.id)) for p in packs]
+    brands += [_summary_from_pack(p, reference_count=total(p.id),
+                                  doc=builtin_docs.get(p.firestore_brand_id)) for p in packs]
     return {"brands": brands, "default": registry.DEFAULT_BRAND_ID}
 
 

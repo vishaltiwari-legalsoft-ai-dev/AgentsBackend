@@ -14,13 +14,44 @@ or ``cloud`` (Firestore ``creative_runs`` + GCS artifacts) selected by the same
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
+import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from .types import STEP_KEYS
+from .types import DOCUMENT_TYPES, STEP_KEYS
+
+logger = logging.getLogger("graphics_designer.creative.runs")
+
+
+# --------------------------------------------------------------------------- #
+# Operational settings — ``app.config.Settings`` (env-only; typed and parsed
+# once at startup, so a bad value stops the service with the field's name).
+# Paper sizes and their defaults are document rules: ``document_rules``.
+# Lazy import: the package still imports without the app.
+# --------------------------------------------------------------------------- #
+
+def _settings():
+    from app.config import settings
+
+    return settings
+
+
+def stale_after() -> timedelta:
+    """How long a generation's heartbeat may be silent before a new press may
+    reclaim the run (``gd_generation_stale_seconds``)."""
+    return timedelta(seconds=_settings().gd_generation_stale_seconds)
+
+
+def default_paper_size(creative_type: str) -> str:
+    """The paper size a ``creative_type`` run gets when the user picks none."""
+    from . import document_rules
+
+    return document_rules.paper_rules(creative_type)["default"]
 
 CREATIVE_RUNS_ROOT = Path(
     os.environ.get("GD_CREATIVE_RUNS_DIR")
@@ -38,7 +69,9 @@ STATE_FOR_STEP = {
     "layout": "LAYOUT",
     "output": "OUTPUT",
 }
-STATES = list(STATE_FOR_STEP.values()) + ["DONE"]
+#: ``AWAITING_ANSWERS``: the planner asked questions (``run["questions"]``) and
+#: waits for the user's answers before it plans (``pipeline.answer_questions``).
+STATES = list(STATE_FOR_STEP.values()) + ["AWAITING_ANSWERS", "DONE"]
 
 
 def now_iso() -> str:
@@ -63,7 +96,17 @@ def create_run(
     brief: str = "",
     autonomous: bool = False,
     text_mode: str = "text",
+    facts: Optional[dict] = None,
+    paper_size: Optional[str] = None,
+    page_count: Optional[int] = None,
+    brand_website: Optional[str] = None,
 ) -> dict:
+    """A new run. For a brochure / flyer the run also holds what the user
+    supplied beyond the brief — ``facts`` (``types.Facts``), ``paper_size``
+    (default :func:`default_paper_size`), ``page_count`` (total printed pages
+    incl. the cover; ``None`` = the agent decides) with ``count`` = the content
+    pages the planner is asked for — and the brand kit's
+    ``brand_website``, which the planner stamps into the contact details."""
     from .. import reference_library as rl
     from .. import registry
 
@@ -96,6 +139,13 @@ def create_run(
         "decision_log": [],
         "artifacts": [],
     }
+    if creative_type in DOCUMENT_TYPES:
+        set_document_inputs(run, facts=facts or {}, paper_size=paper_size, page_count=page_count)
+        run["brand_website"] = (brand_website or "").strip()
+        run.update({"previews": [], "page_rows": [], "photos": {}, "photo_sources": {},
+                    "photo_slots": [], "user_words": [],
+                    # the planner's open question round, if it asked instead of planning
+                    "questions": None, "question_round": 0})
     log_decision(run, "intent", "Run created",
                  f"User chose a {creative_type}"
                  + (" in autonomous mode." if autonomous else " in manual mode."),
@@ -135,6 +185,93 @@ def next_step(step: str) -> Optional[str]:
     if i < 0 or i + 1 >= len(STEP_KEYS):
         return None
     return STEP_KEYS[i + 1]
+
+
+# --------------------------------------------------------------------------- #
+# Brochure / flyer inputs
+# --------------------------------------------------------------------------- #
+
+def set_document_inputs(run: dict, *, facts: dict, paper_size: Optional[str],
+                        page_count: Optional[int]) -> None:
+    """Replace what a brochure/flyer run was asked for beyond the brief.
+    ``page_count`` counts every printed page including the cover, so the
+    planner's ``count`` (content pages) is that minus the kind's cover pages
+    (``document_rules``); a kind with a fixed page count (a flyer) has neither."""
+    from . import document_rules
+
+    kind = run.get("creative_type")
+    run["facts"] = dict(facts or {})
+    run["paper_size"] = paper_size or run.get("paper_size") or default_paper_size(kind)
+    lo, hi = document_rules.page_count_range(kind)
+    if page_count and lo < hi:          # a fixed page count (a flyer) is never chosen
+        run["page_count"] = int(page_count)
+        run["count"] = int(page_count) - document_rules.cover_pages(kind)
+    else:
+        run["page_count"] = None
+        run["count"] = None
+
+
+# --------------------------------------------------------------------------- #
+# Generation in flight — one at a time per run, reclaimable when it went quiet
+# --------------------------------------------------------------------------- #
+
+_FS_CLAIM_LOCK = threading.Lock()
+
+
+def _parse_iso(value: Any) -> Optional[datetime]:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def generation_in_flight(progress: Any, now: Optional[datetime] = None) -> bool:
+    """True while a generation holds the run: ``state == "generating"`` with a
+    heartbeat younger than :func:`stale_after`. A ``generating`` run with no
+    readable heartbeat (written before heartbeats existed) is stale — the
+    request that wrote it, and its instance, are long gone."""
+    if not isinstance(progress, dict) or progress.get("state") != "generating":
+        return False
+    beat = _parse_iso(progress.get("updated_at"))
+    if beat is None:
+        return False
+    return (now or datetime.now(timezone.utc)) - beat < stale_after()
+
+
+def claim_generation(run_id: str, *, user_id: str, progress: dict) -> tuple[bool, Optional[dict]]:
+    """Atomically start a generation on a run: read it, refuse when one is in
+    flight (:func:`generation_in_flight`), else write ``progress`` — in ONE
+    transaction (Firestore) or under one process lock (the local-disk store).
+
+    Returns ``(True, run as stored with the new progress)`` when claimed;
+    ``(False, run as read)`` when another generation holds it; ``(False,
+    None)`` when the run is gone or is not ``user_id``'s."""
+    progress = dict(progress)
+
+    def may_claim(doc: dict) -> bool:
+        return not generation_in_flight(doc.get("progress"))
+
+    if _use_cloud():
+        from app.services import firestore_repo
+
+        claimed, doc = firestore_repo.claim_creative_run(
+            run_id, user_id=user_id, may_claim=may_claim,
+            patch={"progress": progress, "updated_at": now_iso()})
+        if doc is not None:
+            doc = {**doc, "id": doc.get("id") or run_id}
+        return claimed, doc
+    with _FS_CLAIM_LOCK:
+        run = get_run(run_id)
+        if not run or run.get("user_id") != user_id:
+            return False, None
+        if not may_claim(run):
+            return False, run
+        run["progress"] = progress
+        save_run(run)
+        return True, run
 
 
 # --------------------------------------------------------------------------- #
@@ -198,21 +335,61 @@ def save_artifact(run_id: str, name: str, data: bytes, content_type: str) -> str
     return rel
 
 
+def _own_object_path(run_id: str, ref: str) -> str:
+    # Only this run's own partition in the configured bucket — refs are
+    # server-written today, and this keeps it that way if one is ever echoed
+    # back from a client.
+    from app.config import settings
+
+    bucket, _, object_path = ref[len("gs://"):].partition("/")
+    if not settings.gcs_bucket_name or bucket != settings.gcs_bucket_name:
+        raise ValueError(f"artifact ref is not in this service's bucket (run {run_id!r})")
+    parts = object_path.split("/")
+    if ".." in parts or not object_path.startswith(f"generated/{_GCS_PARTITION}/{run_id}/"):
+        raise ValueError(f"artifact ref does not belong to run {run_id!r}")
+    return object_path
+
+
+def _own_local_path(run_id: str, ref: str) -> Path:
+    base = run_dir(run_id).resolve()
+    target = (run_dir(run_id) / ref).resolve()
+    # A path comparison, not a string prefix: ``…/abc123-x`` must not pass as
+    # inside ``…/abc123``.
+    if not target.is_relative_to(base):
+        raise ValueError("invalid artifact path")
+    return target
+
+
 def read_artifact(run_id: str, ref: str) -> bytes:
     if ref.startswith("gs://"):
         from app.services import storage
 
-        # Only this run's own partition — refs are server-written today, and
-        # this keeps it that way if one is ever echoed back from a client.
-        object_path = ref[len("gs://"):].partition("/")[2]
-        if not object_path.startswith(f"generated/{_GCS_PARTITION}/{run_id}/"):
-            raise ValueError(f"artifact ref does not belong to run {run_id!r}")
+        _own_object_path(run_id, ref)
         return storage.download_bytes(ref)
-    base = run_dir(run_id).resolve()
-    target = (run_dir(run_id) / ref).resolve()
-    if not str(target).startswith(str(base)):
-        raise ValueError("invalid artifact path")
-    return target.read_bytes()
+    return _own_local_path(run_id, ref).read_bytes()
+
+
+def delete_artifact(run_id: str, ref: str) -> None:
+    """Best-effort removal of a superseded file (a regeneration replaced it).
+    Never raises: a leftover file is a storage cost, never a failed request."""
+    try:
+        if ref.startswith("gs://"):
+            from app.services import storage
+
+            storage.delete_object(_own_object_path(run_id, ref))
+        else:
+            _own_local_path(run_id, ref).unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001
+        logger.warning("creative run %s: could not delete superseded file", run_id, exc_info=True)
+
+
+_STORED_NAME = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def stored_name(generation: str, name: str) -> str:
+    """The storage file name for one generation's file. Unique per generation,
+    so writing a new attempt never overwrites the last good one in storage."""
+    return _STORED_NAME.sub("_", f"g{generation}-{name}")[:180]
 
 
 def _artifact_meta(name: str, mime: str, ref: str, data: bytes,
@@ -251,3 +428,13 @@ def append_artifact(run: dict, run_id: str, name: str, data: bytes, mime: str,
     meta = _artifact_meta(name, mime, ref, data, provenance)
     run.setdefault("artifacts", []).append(meta)
     return meta
+
+
+def store_generation_file(run_id: str, generation: str, name: str, data: bytes, mime: str,
+                          *, provenance: Optional[dict] = None) -> dict:
+    """Persist one file of a brochure/flyer generation under a generation-
+    unique storage name and return its manifest entry (served by ``name``).
+    Nothing is attached to the run here — the caller swaps the whole set in
+    only once every file has landed."""
+    ref = save_artifact(run_id, stored_name(generation, name), data, mime)
+    return _artifact_meta(name, mime, ref, data, provenance)

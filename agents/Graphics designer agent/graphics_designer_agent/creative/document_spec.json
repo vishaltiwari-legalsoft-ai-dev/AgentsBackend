@@ -1,0 +1,610 @@
+{
+  "_about": "What a brochure / flyer needs before any copy is written, how the planner asks for it, how strictly copy must be grounded, and the planner's prompt and message text. Loaded at runtime by creative/planner.py and validated (planner.validate_spec). An override may be set in runtime config under 'gd_document_spec' (a JSON string); it is DEEP-MERGED over this file: objects merge key by key, while lists and plain values in the override REPLACE the file's value whole. An override that fails validation is refused with an error log and the file is used. Every 'example' is an EXAMPLE shown to the user, never used as copy. Prompts use ${name} placeholders.",
+  "version": 1,
+  "shapes": {
+    "_about": "THE list sizes and page counts of a brochure / flyer plan — the planner validates against them, the slot editor offers spare slots within them, the API bounds page counts by them. Read ONLY through creative/document_rules.py (validated at import; this section is not overridable at runtime). Each range is [min, max]. content_pages = pages after the cover (a flyer's one page is its content); cover_pages = pages before the content.",
+    "documents": {
+      "brochure": {
+        "content_pages": [
+          2,
+          8
+        ],
+        "default_content_pages": 4,
+        "cover_pages": 1
+      },
+      "flyer": {
+        "content_pages": [
+          1,
+          1
+        ],
+        "default_content_pages": 1,
+        "cover_pages": 0
+      }
+    },
+    "lists": {
+      "cards": [
+        1,
+        6
+      ],
+      "card_bullets": [
+        0,
+        4
+      ],
+      "steps": [
+        1,
+        3
+      ],
+      "flyer_details": [
+        0,
+        6
+      ],
+      "flyer_bullets": [
+        0,
+        5
+      ]
+    }
+  },
+  "limits": {
+    "max_questions": 5,
+    "max_question_rounds": 2,
+    "max_repair_errors": 20,
+    "max_initials": 3
+  },
+  "budgets": {
+    "_about": "Output-token ceilings per call. A full brochure page (six cards of four cited bullets, heading, scene) is about 600 tokens of JSON with its sources, so plan_per_page_tokens leaves ~1.5x headroom; without a ceiling the request asked for 65,536 tokens and a low balance became a hard failure.",
+    "extract_tokens": 1500,
+    "plan_base_tokens": 1500,
+    "plan_per_page_tokens": 900,
+    "flyer_tokens": 2000,
+    "legacy_tokens": 4000,
+    "repair_echo_chars": 12000
+  },
+  "temperatures": {
+    "_about": "Extraction is a precision step (copy what was said), so it runs cold; the plan writes copy.",
+    "extract": 0.1,
+    "plan": 0.7
+  },
+  "grounding": {
+    "_about": "A content line is supported when it is the user's words verbatim, or when it cites material/snippets that exist in the inputs and at least 'threshold' of its content words appear in what it cites. Words match when equal, or when both are at least 'stem_length' letters and share that many leading letters. 'ignore_words' never count as content words. The planner refuses a threshold below its safety floor (0.5).",
+    "threshold": 0.6,
+    "min_word_length": 3,
+    "stem_length": 5,
+    "min_snippet_length": 3,
+    "ignore_words": [
+      "the",
+      "a",
+      "an",
+      "and",
+      "or",
+      "of",
+      "for",
+      "to",
+      "with",
+      "in",
+      "on",
+      "at",
+      "our",
+      "your",
+      "we",
+      "us",
+      "is",
+      "are",
+      "be",
+      "this",
+      "that",
+      "from",
+      "into",
+      "about",
+      "you",
+      "they",
+      "their",
+      "them",
+      "its",
+      "will",
+      "can",
+      "more",
+      "all",
+      "any",
+      "each",
+      "every",
+      "here",
+      "now",
+      "today",
+      "who",
+      "what",
+      "how",
+      "why",
+      "when",
+      "where",
+      "which",
+      "via",
+      "also",
+      "just",
+      "than",
+      "then",
+      "over",
+      "per",
+      "has",
+      "have",
+      "had",
+      "was",
+      "were",
+      "been",
+      "being",
+      "book",
+      "call",
+      "contact",
+      "learn",
+      "join",
+      "reserve",
+      "visit",
+      "talk",
+      "start",
+      "get",
+      "find",
+      "see",
+      "ask",
+      "reach",
+      "let",
+      "help",
+      "helps",
+      "new",
+      "make",
+      "need"
+    ]
+  },
+  "structural": {
+    "_about": "Neutral headings and call-to-action labels that carry no claim. A heading or CTA label must either restate the user's inputs or be one of these; otherwise it is repaired once and then replaced by the fallback for its template.",
+    "headings": [
+      "What we offer",
+      "Our services",
+      "Services",
+      "At a glance",
+      "How it works",
+      "The process",
+      "Details",
+      "About",
+      "About us",
+      "Who it's for",
+      "Get in touch",
+      "Contact",
+      "Contact us",
+      "Next steps",
+      "Join us",
+      "Event details",
+      "The offer"
+    ],
+    "cta_labels": [
+      "Get in touch",
+      "Contact us",
+      "Learn more",
+      "Sign up",
+      "Register",
+      "Join us",
+      "Book now",
+      "Reserve your spot",
+      "Call us",
+      "Email us",
+      "Visit us"
+    ],
+    "fallbacks": {
+      "card_grid": "At a glance",
+      "steps": "How it works",
+      "cta_contact": "Get in touch",
+      "cta_label": "Get in touch"
+    }
+  },
+  "material_kinds": {
+    "message": "What this piece is about: the main thing being offered or announced, and to whom, in one sentence.",
+    "points": "Each concrete service, feature, benefit or item the user named — one per item, never split or extended.",
+    "steps": "A process the user described, in order.",
+    "cta": "What the user wants the reader to do.",
+    "audience": "Who the piece is for.",
+    "offer": "A promotion the user described.",
+    "terms": "The conditions of a promotion (end date, who qualifies)."
+  },
+  "promotable_facts": [
+    "event.date",
+    "event.time",
+    "event.venue",
+    "event.speaker",
+    "cta.label",
+    "cta.url",
+    "price_line"
+  ],
+  "fact_labels": {
+    "contact.name": "Contact name",
+    "contact.phone": "Contact phone",
+    "contact.email": "Contact email",
+    "contact.website": "Website",
+    "contact.address": "Address",
+    "event.date": "Event date",
+    "event.time": "Event time",
+    "event.venue": "Event location",
+    "event.speaker": "Speaker",
+    "cta.label": "Call-to-action wording",
+    "cta.url": "Sign-up link",
+    "price_line": "Price line",
+    "testimonial": "Client testimonial",
+    "final_copy": "Your own copy"
+  },
+  "event_detail_labels": {
+    "date": "Date",
+    "time": "Time",
+    "venue": "Where",
+    "speaker": "Speaker"
+  },
+  "event_detail_aliases": [
+    "date",
+    "time",
+    "when",
+    "where",
+    "venue",
+    "location",
+    "speaker",
+    "host"
+  ],
+  "answer_keys": {
+    "message": {
+      "material": "message",
+      "split": "line"
+    },
+    "points": {
+      "material": "points",
+      "split": "list"
+    },
+    "steps": {
+      "material": "steps",
+      "split": "list"
+    },
+    "audience": {
+      "material": "audience",
+      "split": "line"
+    },
+    "offer": {
+      "material": "offer",
+      "split": "line"
+    },
+    "terms": {
+      "material": "terms",
+      "split": "line"
+    },
+    "page_count": {
+      "role": "page_count",
+      "overflow_to": "points"
+    },
+    "flyer_kind": {
+      "role": "flyer_kind"
+    }
+  },
+  "flyer_kind_question": {
+    "key": "flyer_kind",
+    "label": "Kind of flyer",
+    "kind": "choice",
+    "choices": [
+      {
+        "value": "event",
+        "label": "An event"
+      },
+      {
+        "value": "service",
+        "label": "A service"
+      },
+      {
+        "value": "promo",
+        "label": "A promotion"
+      }
+    ],
+    "question": "Is this flyer for an event, a service, or a promotion?",
+    "why": "Each kind needs different details.",
+    "example": "An event"
+  },
+  "page_count_question": {
+    "key": "page_count",
+    "label": "Pages",
+    "kind": "line",
+    "question": "You asked for ${requested} pages but gave material for ${supported}. Add more points (one per line), or reply with a number of pages, e.g. ${supported}.",
+    "why": "Each page needs real content; nothing is made up to fill pages.",
+    "example": "${supported}"
+  },
+  "pieces": {
+    "brochure": {
+      "capacity": {
+        "material:points": 1,
+        "material:steps": 2,
+        "facts:testimonial": 1
+      },
+      "requirements": [
+        {
+          "key": "message",
+          "description": "The main message: what is offered and to whom.",
+          "material": "message",
+          "min_items": 1,
+          "minimal": true,
+          "label": "Main message",
+          "kind": "line",
+          "question": "What is this brochure about, in one sentence — what do you offer, and to whom?",
+          "why": "Everything in the brochure is built around this; it will not be guessed.",
+          "example": "Northwind repairs and services office printers across the city."
+        },
+        {
+          "key": "points",
+          "description": "At least two concrete services, benefits or steps the user stated.",
+          "material": [
+            "points",
+            "steps"
+          ],
+          "min_items": 2,
+          "minimal": true,
+          "minimal_min_items": 1,
+          "label": "Points to list",
+          "kind": "list",
+          "question": "What services or benefits should the brochure list? One per line.",
+          "why": "A brochure needs your real points; they will not be made up.",
+          "example": "Same-day repairs\nService contracts\nToner delivery"
+        },
+        {
+          "key": "cta.label",
+          "description": "What the reader should do next (a call to action).",
+          "material": "cta",
+          "facts": [
+            "cta.label"
+          ],
+          "min_items": 1,
+          "label": "Next step for the reader",
+          "kind": "line",
+          "question": "What should the reader do next?",
+          "why": "A brochure needs a clear next step; it will not be invented.",
+          "example": "Book a free assessment"
+        }
+      ],
+      "capacity_requirement": "points"
+    },
+    "flyer.event": {
+      "requirements": [
+        {
+          "key": "message",
+          "description": "What the event is and what attendees get.",
+          "material": "message",
+          "min_items": 1,
+          "minimal": true,
+          "label": "The event",
+          "kind": "line",
+          "question": "What is the event? Its name and one line on what people get from it.",
+          "why": "The flyer is built around the event; it will not be guessed.",
+          "example": "Open house: see the new workshop and meet the team"
+        },
+        {
+          "key": "event.date",
+          "description": "The date of the event.",
+          "facts": [
+            "event.date"
+          ],
+          "minimal": true,
+          "label": "Date",
+          "kind": "line",
+          "question": "What is the date of the event?",
+          "why": "An event flyer needs the date.",
+          "example": "Saturday, March 6, 2027"
+        },
+        {
+          "key": "event.time",
+          "description": "The start (and end) time.",
+          "facts": [
+            "event.time"
+          ],
+          "label": "Time",
+          "kind": "line",
+          "question": "What time does it start (and end), with the time zone?",
+          "why": "An event flyer needs the time.",
+          "example": "10:00 AM – 1:00 PM local time"
+        },
+        {
+          "key": "event.venue",
+          "description": "Where it takes place, or that it is online.",
+          "facts": [
+            "event.venue"
+          ],
+          "model_judged": true,
+          "label": "Where",
+          "kind": "line",
+          "question": "Where does it take place — an address, or \"Online\"?",
+          "why": "People need to know where to go.",
+          "example": "Online"
+        },
+        {
+          "key": "cta.url",
+          "description": "How people sign up or join: a link, phone or email.",
+          "facts": [
+            "cta.url",
+            "contact.phone",
+            "contact.email",
+            "contact.website",
+            "brand:website"
+          ],
+          "label": "How to sign up",
+          "kind": "line",
+          "question": "How do people sign up or join? A link, phone number or email.",
+          "why": "Readers need a way to respond.",
+          "example": "example.com/open-house"
+        }
+      ]
+    },
+    "flyer.service": {
+      "requirements": [
+        {
+          "key": "message",
+          "description": "Which service the flyer is for.",
+          "material": "message",
+          "min_items": 1,
+          "minimal": true,
+          "label": "The service",
+          "kind": "line",
+          "question": "Which service is this flyer for, in one sentence?",
+          "why": "The flyer is built around the service; it will not be guessed.",
+          "example": "Same-day printer repair for small offices"
+        },
+        {
+          "key": "points",
+          "description": "At least two points the user stated about the service.",
+          "material": "points",
+          "min_items": 2,
+          "label": "Points about the service",
+          "kind": "list",
+          "question": "What are the main points about this service? One per line (two to five).",
+          "why": "The flyer needs your real points; they will not be made up.",
+          "example": "Technician on site within four hours\nAll major brands\nNo call-out fee"
+        }
+      ]
+    },
+    "flyer.promo": {
+      "requirements": [
+        {
+          "key": "offer",
+          "description": "The offer, exactly.",
+          "material": "offer",
+          "facts": [
+            "price_line"
+          ],
+          "min_items": 1,
+          "minimal": true,
+          "label": "The offer",
+          "kind": "line",
+          "question": "What is the offer, exactly?",
+          "why": "A promotion flyer is built around the offer; it will not be made up.",
+          "example": "20% off your first service visit"
+        },
+        {
+          "key": "terms",
+          "description": "The offer's conditions: when it ends and who qualifies.",
+          "material": "terms",
+          "min_items": 1,
+          "label": "Terms",
+          "kind": "line",
+          "question": "What are the offer's terms — when does it end, and who qualifies?",
+          "why": "Offers need their conditions stated; they will not be invented.",
+          "example": "Until April 30, 2027; new customers only"
+        }
+      ]
+    }
+  },
+  "messages": {
+    "rationale_exact": "Placed your own words on a ${n}-${unit} ${creative_type}; the AI chose only where each part goes and wrote no copy of its own.",
+    "rationale_manual": "Built an empty ${n}-${unit} ${creative_type} skeleton: every copy slot is blank for you to fill — nothing was written by the AI.",
+    "rationale_template": "Used the fixed ${n}-${unit} ${creative_type} template — its copy is a generic starting point, not written for this brief.",
+    "rationale_llm": "Planned a ${n}-${unit} ${creative_type} for '${brief}'${grounded}",
+    "rationale_grounded": ", grounded in retrieved brand precedent.",
+    "rationale_ungrounded": ", no prior references found.",
+    "decision_strategy": "Requested/default ${unit} count for a ${creative_type}.",
+    "not_enough_material": "Not enough to make even a short ${creative_type}: ${label} is missing.",
+    "manual_need": "All the copy — nothing on these pages was written by the AI"
+  },
+  "prompts": {
+    "extract": "You read a request for a ${creative_type} for the brand ${brand_name} and list ONLY what the user actually stated. You do not write marketing copy and you never add anything: if the user did not say it, leave it out.\n\nINPUTS (the user's own words):\n<<<\n${inputs}\n>>>\n\nFor every item give \"text\" (the point, shortened if needed, no new words of substance) and \"source\" (the exact words from the inputs it comes from, copied character for character).\nMATERIAL KINDS:\n${kinds}\nFACTS (copy each value exactly as written, only if stated): ${facts}\n${variant_line}REQUIREMENTS to judge (\"met\" only if the inputs state it; cite the exact words):\n${requirements}\n\nReturn ONLY one JSON object with this shape: ${shape}",
+    "extract_variant_line": "- variant: one of ${variants} if the inputs make it clear, else \"unclear\".\n",
+    "brochure": "You are a senior creative director laying out a brochure for the brand ${brand_name}: one cover plus exactly ${n} content pages, using ONLY the user's material.\n\nMATERIAL (what the user stated — the only source of content):\n${material}\n\nBRIEF (for tone and context; quote it only word for word):\n<<<\n${brief}\n>>>\n\nINTAKE ANSWERS:\n${answers}\n\nFACTS THE USER SUPPLIED:\n${facts}\n\n${copy_block}\n\nPAGE RULES\n- \"pages\" has exactly ${n} entries. The LAST page is the \"cta_contact\" closing page; there is exactly one.\n- Templates: ${templates} A template may repeat.\n- ${testimonial_rule}\n\nCOPY RULES\n${rules}\n\nBrand precedent to take reference from (match its style/layout):\n${grounding}\n\nReturn ONLY one JSON object with exactly this shape: ${shape}",
+    "brochure_templates": "\"card_grid\" (${cards_min}-${cards_max} cards; a card is one point from the material, with ${bullets_min}-${bullets_max} short bullets that restate that point's own words), \"steps\" (${steps_min}-${steps_max} steps the user described), \"cta_contact\" (heading + \"body\": one or two sentences built from the user's call to action and message).",
+    "testimonial_supplied": "A client testimonial WAS supplied: include exactly one page {\"template\":\"testimonial\",\"bg\":\"...\"} — the system fills in the quote, author and role.",
+    "testimonial_absent": "No testimonial was supplied: do NOT include a testimonial page or any quote.",
+    "flyer": "You are a senior creative director laying out a ONE-PAGE flyer for the brand ${brand_name}, using ONLY the user's material.\n\nMATERIAL (what the user stated — the only source of content):\n${material}\n\nBRIEF (for tone and context; quote it only word for word):\n<<<\n${brief}\n>>>\n\nINTAKE ANSWERS:\n${answers}\n\nFACTS THE USER SUPPLIED:\n${facts}\n\n${copy_block}\n\nFLYER RULES\n- \"variant\": ${variants}.\n${kind_line}- The system places the event date, time, venue and speaker, the price line, the call-to-action link and the contact details in their own slots — do not repeat them in \"details\". \"details\": at most ${details_max} other label/value pairs from the material; \"bullets\": at most ${bullets_max}, each one restating a point from the material.\n- \"cta.label\": a short call to action.\n\nCOPY RULES\n${rules}\n\nBrand precedent to take reference from (match its style):\n${grounding}\n\nReturn ONLY one JSON object with exactly this shape: ${shape}",
+    "flyer_kind_fixed": "- The kind is fixed: use \"variant\": \"${kind}\".\n",
+    "rules": "GROUNDED COPY — THE MOST IMPORTANT RULE. Every content line (titles, subtitles, card titles, bullets, step text, body, flyer headline/subhead/details/bullets) may only restate, shorten, combine or arrange the MATERIAL above. Put the ids it restates in \"sources\" (or exact snippets copied from the brief). Never add a service, feature, benefit, outcome, guarantee, client, number or price the material does not contain. If a slot has nothing to restate, leave it out — fewer cards and shorter pages are right; filler is wrong.\nHEADINGS and the call-to-action label carry no claims: restate the material (with \"sources\"), or use one of these neutral headings: ${headings}; or one of these call-to-action labels: ${cta_labels}.\nFACTS: the user's facts are listed above by name only. Wherever one belongs in the copy, write its token exactly as shown (for example \"${token_example}\"); the system puts the real value in. Never type a fact's value yourself, and never use a token that is not listed. Contact details and a supplied testimonial are placed by the system — do not write them.\nNumbers, prices, dates, percentages, names, phone numbers, emails and web addresses may appear ONLY through a token or in the material. If the piece would be stronger with something the user has not given, add it to \"needs\" as {\"key\", \"label\"}, using one of these keys: ${need_keys}.\n\"highlight\" is a phrase copied exactly from its title/heading/headline, or \"\".\n\"bg\" is a short photographic scene for the background: no text, no logos, no names.\nEvery value is plain text or a {\"text\",\"sources\"} slot exactly as shown.",
+    "token_example": "Join us on {{event.date}}",
+    "copy_assist": "THE USER'S WORDS — copy each of these word for word (identical spelling, capitalisation, numbers and punctuation) into the most fitting field, e.g. a headline as the cover title, a call to action as the closing heading:\n${listed}",
+    "copy_exact": "THE USER'S WORDS — EXACT-ONLY MODE. Every text value you write (titles, headings, subtitles, bullets, step text, body, labels) must be copied character for character from these parts; you only decide which page and field each part goes in. Leave a field empty rather than write words of your own. Tokens are allowed.\n${listed}",
+    "facts_token_line": "- {{${key}}} = the user's ${label}",
+    "facts_testimonial_line": "- a client testimonial (quote, author, role)",
+    "none": "(none)",
+    "repair": "${prompt}\n\nYOUR PREVIOUS ANSWER:\n${previous}\n\nIt was rejected for these reasons:\n- ${errors}\n\nFix every point and return the corrected JSON object only.",
+    "repair_errors": {
+      "not_json": "the answer was not a single JSON object",
+      "invented": "${value} does not appear in the brief, the intake answers or a token — remove it, or add what is missing to needs",
+      "unsupported": "${value} is not supported by the material — restate only what the user said and cite the material ids in sources, or remove it",
+      "unsupported_heading": "the heading ${value} makes a claim the user did not make — restate the material (with sources) or use one of the neutral headings",
+      "missing_verbatim": "this text must appear exactly, character for character: ${value}",
+      "exact_only": "exact-only mode: ${value} is not taken from the user's words — copy a part exactly or leave the field empty",
+      "unknown_token": "{{${value}}} is not a fact the user supplied — remove it"
+    },
+    "output_shapes": {
+      "slot": {
+        "text": "...",
+        "sources": [
+          "M1"
+        ]
+      },
+      "need": {
+        "key": "<one of the need keys>",
+        "label": "<short wording>"
+      },
+      "brochure": {
+        "cover": {
+          "title": "$slot",
+          "highlight": "<phrase copied exactly from title, or empty>",
+          "subtitle": "$slot",
+          "bg": "<short photographic scene — no text, no logos>"
+        },
+        "pages": [
+          {
+            "template": "card_grid",
+            "heading": "$slot",
+            "highlight": "<phrase from heading or empty>",
+            "bg": "...",
+            "cards": [
+              {
+                "title": "$slot",
+                "bullets": [
+                  "$slot"
+                ],
+                "initials": "AB"
+              }
+            ]
+          },
+          {
+            "template": "steps",
+            "heading": "$slot",
+            "highlight": "",
+            "bg": "...",
+            "steps": [
+              {
+                "title": "$slot",
+                "desc": "$slot"
+              }
+            ]
+          },
+          {
+            "template": "cta_contact",
+            "heading": "$slot",
+            "highlight": "",
+            "body": "$slot",
+            "bg": "..."
+          }
+        ],
+        "needs": [
+          "$need"
+        ]
+      },
+      "flyer": {
+        "variant": "<one of the variants>",
+        "headline": "$slot",
+        "highlight": "<phrase copied exactly from headline, or empty>",
+        "subhead": "$slot",
+        "details": [
+          {
+            "label": "...",
+            "value": "$slot"
+          }
+        ],
+        "bullets": [
+          "$slot"
+        ],
+        "cta": {
+          "label": "$slot"
+        },
+        "bg": "<short photographic scene — no text, no logos>",
+        "needs": [
+          "$need"
+        ]
+      }
+    }
+  }
+}

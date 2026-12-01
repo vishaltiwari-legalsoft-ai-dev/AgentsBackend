@@ -70,11 +70,14 @@ def test_self_serve_summary_row(monkeypatch):
         "source": "user", "editable": True,
         "logo_url": "signed:gs://b/brands/acme-co/logos/0123456789abcdef.png",
         "primary_colors": ["#1746A2"], "has_kit": True, "reference_count": 3,
+        "website": None,                    # the kit has none — nothing to pre-fill
     }
     bare = _user_doc(logo_uri=None, archived_at="2026-09-25T00:00:00+00:00",
-                     brand_metadata={"primary_colors": [], "enrichment": {}})
+                     brand_metadata={"primary_colors": [],
+                                     "enrichment": {"website": "https://acme.example"}})
     row = gd_brands._summary_from_doc(bare, reference_count=0)
     assert row["editable"] is False and row["has_kit"] is False and row["logo_url"] is None
+    assert row["website"] == "https://acme.example"     # the brochure / flyer setup pre-fills it
 
 
 def test_reference_url_is_always_a_string(monkeypatch):

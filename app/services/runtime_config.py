@@ -35,6 +35,9 @@ OVERRIDE_FIELDS: tuple[str, ...] = (
     # credential, overridable so it can be rotated without a redeploy.
     "dataforseo_login",
     "dataforseo_password",
+    # Graphics Designer brochure / flyer document spec (JSON, deep-merged over
+    # the shipped spec file by the creative planner).
+    "gd_document_spec",
 )
 
 # Model fields that may additionally be overridden *per agent* in the creator's

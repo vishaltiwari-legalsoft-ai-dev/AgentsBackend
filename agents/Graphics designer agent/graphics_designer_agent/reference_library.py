@@ -92,18 +92,21 @@ CREATIVE_TYPES: dict[str, dict[str, Any]] = {
             "(type, colour, layout) across every slide."
         ),
     },
+    # Brochure / flyer: page sizes, default size, dimensions, orientation and
+    # notes are DERIVED from ``creative.document_rules.paper_rules`` at the end
+    # of this module (``_apply_paper_rows``) — what this table says about paper
+    # is what the API offers and the renderer makes.
     "brochure": {
         "label": "Brochure",
-        "aspect_ratio": "3:4",
-        "target_dims": (1240, 1754),
-        "orientation": "portrait",
         "multi_frame": False,
         "output_format": "pdf",
         "routes_to": "creative_agent",
-        "notes": (
-            "Print-oriented, copy-dense. Multi-column layout, generous margins, "
-            "typography-led rather than image-led."
-        ),
+    },
+    "flyer": {
+        "label": "Flyer",
+        "multi_frame": False,
+        "output_format": "pdf",
+        "routes_to": "creative_agent",
     },
     "presentation": {
         "label": "Presentation",
@@ -978,3 +981,54 @@ def summarize_for_prompt(retrieved: list[dict[str, Any]]) -> str:
             f"Palette: {palette}. Themes: {tags}."
         )
     return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# Brochure / flyer rows — derived from the document rules, never typed here
+# --------------------------------------------------------------------------- #
+
+#: How a page size is named to a reader (the renderer names sizes by key).
+_PAPER_NAMES = {"letter": "US Letter", "a4": "A4", "legacy": "the 4:5 page"}
+
+_PAPER_NOTES = {
+    "brochure": ("Portrait PDF of up to {max_pages} pages on {sizes} ({default} unless you pick "
+                 "another). Pages are raster images at {dpi} DPI, not vector type. Up to "
+                 "{image_calls} generated images per piece; inner pages are cards on the brand's "
+                 "own background."),
+    "flyer": ("A one-page PDF on {sizes} ({default} unless you pick another): an event, a single "
+              "service or a time-bound offer. Up to {image_calls} generated images; the details "
+              "you supply (date, venue, price, link, contact) are printed exactly as you typed "
+              "them."),
+}
+
+
+def _paper_row(kind: str) -> dict[str, Any]:
+    """The paper facts of a brochure / flyer row, from
+    ``creative.document_rules.paper_rules`` and the renderer's page sizes."""
+    from .creative import brochure_render, document_rules
+
+    rules = document_rules.paper_rules(kind)
+    w_pt, h_pt = brochure_render.SPEC["page_sizes"][rules["default"]]
+    width = round(float(w_pt) * brochure_render.PRINT_DPI / 72.0)
+    height = round(float(h_pt) * brochure_render.PRINT_DPI / 72.0)
+    names = [_PAPER_NAMES.get(s, s) for s in rules["offered"]]
+    sizes = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " or " + names[-1]
+    return {
+        "aspect_ratio": aspect_ratio_str(width, height),
+        "target_dims": (width, height),
+        "page_sizes": list(rules["offered"]),
+        "default_page_size": rules["default"],
+        "orientation": orientation_of(width, height),
+        "notes": _PAPER_NOTES[kind].format(
+            max_pages=rules["max_pages"], sizes=sizes,
+            default=_PAPER_NAMES.get(rules["default"], rules["default"]),
+            dpi=brochure_render.PRINT_DPI, image_calls=rules["image_calls"]),
+    }
+
+
+def _apply_paper_rows() -> None:
+    for kind in ("brochure", "flyer"):
+        CREATIVE_TYPES[kind].update(_paper_row(kind))
+
+
+_apply_paper_rows()

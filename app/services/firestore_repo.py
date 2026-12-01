@@ -8,6 +8,7 @@ Collections:
 - users                application accounts
 - brand_cards          PR Writer (a13) brand cards, keyed by the seo_geo brand id
 - pr_runs              PR Writer runs (+ versions / events / steps subcollections)
+- creative_runs        Creative Agent runs — only the generation claim is here
 
 The client is created lazily so the server can boot before GCP is configured.
 """
@@ -1904,6 +1905,50 @@ def delete_gsc_grant(brand_id: str) -> None:
     batch.delete(_db().collection(SEO_GSC_GRANTS).document(brand_id))
     batch.delete(_legacy_gsc_ref(brand_id))
     batch.commit(timeout=_GSC_GRANTS_TIMEOUT_S)
+
+
+# --------------------------------------------------------------------------- #
+# Creative Agent runs (a1) — the generation claim
+# --------------------------------------------------------------------------- #
+# ``creative_runs/{run_id}`` is otherwise read and written whole by the agent's
+# own store (``graphics_designer_agent.creative.runs``). The one write that
+# must not race is STARTING a generation: two presses read "idle" and both pay
+# for the images. That read-then-write happens here, in one transaction.
+
+CREATIVE_RUNS = "creative_runs"
+
+
+def claim_creative_run(
+    run_id: str, *, user_id: str, may_claim: Callable[[dict[str, Any]], bool],
+    patch: dict[str, Any],
+) -> tuple[bool, Optional[dict[str, Any]]]:
+    """Atomically claim ``creative_runs/{run_id}`` for one generation: read it
+    and write ``patch`` inside ONE transaction, only when it is ``user_id``'s
+    and ``may_claim(doc)`` says no other generation holds it (the freshness
+    rule lives with the run store, ``creative.runs.generation_in_flight``).
+
+    Returns ``(True, doc with patch applied)`` when claimed, ``(False, doc as
+    read)`` when another generation holds it, ``(False, None)`` when the run is
+    missing or not the caller's (indistinguishable on purpose). Firestore
+    retries the function on contention; the loser re-reads and sees the
+    winner's claim. Same transaction shape as :func:`take_inbox_lease`, with
+    the same caveat: not emulator-tested; the offline tests pin the rule
+    through the local-disk store."""
+    ref = _db().collection(CREATIVE_RUNS).document(run_id)
+
+    def _apply(txn) -> tuple[bool, Optional[dict[str, Any]]]:
+        snap = ref.get(transaction=txn)
+        if not snap.exists:
+            return False, None
+        current = snap.to_dict() or {}
+        if str(current.get("user_id") or "") != str(user_id or "") or not user_id:
+            return False, None
+        if not may_claim(current):
+            return False, current
+        txn.update(ref, patch)
+        return True, {**current, **patch}
+
+    return _transact(_apply)
 
 
 # --------------------------------------------------------------------------- #
