@@ -14,10 +14,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-try:
-    import pymupdf as fitz  # PyMuPDF — `fitz` is its deprecated alias (FutureWarning since 2.0)
-except ImportError:  # pragma: no cover - PyMuPDF < 1.24.3 only exposes `fitz`
-    import fitz
 from PIL import Image  # Pillow — existing backend dependency
 
 _HEX_RE = re.compile(r"#([0-9A-Fa-f]{6})\b")
@@ -26,6 +22,35 @@ _HEX_WORD_RE = re.compile(r"\bhex\b", re.I)
 _RGB_RE = re.compile(
     r"\bR\s*:?\s*(\d{1,3})\s*[,/ ]\s*G\s*:?\s*(\d{1,3})\s*[,/ ]\s*B\s*:?\s*(\d{1,3})", re.I
 )
+
+
+class PdfSupportUnavailable(RuntimeError):
+    """PyMuPDF cannot be loaded on this host, so a brand-kit PDF cannot be
+    read. Raised instead of returning empty hits, so a kit is never profiled
+    as if its PDF held no colors or fonts."""
+
+
+def _fitz():
+    """Import PyMuPDF on first use. A module-level import made ``app.main``
+    unimportable wherever its native extension cannot load (Windows
+    Application Control blocks ``_mupdf.pyd`` on the dev box), and every
+    app-level test went down with it. Only the PDF readers need it."""
+    try:
+        import pymupdf  # `fitz` is its deprecated alias (FutureWarning since 2.0)
+    except ImportError as exc:
+        raise PdfSupportUnavailable(
+            f"PyMuPDF could not be loaded ({exc}); brand-kit PDF extraction is "
+            "unavailable on this host") from exc
+    return pymupdf
+
+
+def pdf_support_error() -> str | None:
+    """None when PDFs can be read on this host, else the reason they cannot."""
+    try:
+        _fitz()
+    except PdfSupportUnavailable as exc:
+        return str(exc)
+    return None
 
 
 @dataclass
@@ -38,7 +63,7 @@ class ColorHit:
 def extract_colors(pdf_path: Path) -> list[ColorHit]:
     hits: list[ColorHit] = []
     seen: set[str] = set()
-    with fitz.open(pdf_path) as doc:
+    with _fitz().open(pdf_path) as doc:
         for page_no, page in enumerate(doc, start=1):
             for line in page.get_text("text").splitlines():
                 for m in _HEX_RE.finditer(line):
@@ -98,7 +123,7 @@ def _clean_basefont(basefont: str) -> tuple[str, str]:
 
 def extract_fonts(pdf_path: Path) -> list[FontHit]:
     found: dict[tuple[str, str], FontHit] = {}
-    with fitz.open(pdf_path) as doc:
+    with _fitz().open(pdf_path) as doc:
         for page_no, page in enumerate(doc, start=1):
             # page.get_fonts() tuples: (xref, ext, type, basefont, name, encoding)
             for f in page.get_fonts(full=False):
@@ -379,5 +404,5 @@ def build_profile(brand_name: str, sources: KitSources,
 
 
 def _page_count(pdf_path: Path) -> int:
-    with fitz.open(pdf_path) as doc:
+    with _fitz().open(pdf_path) as doc:
         return doc.page_count

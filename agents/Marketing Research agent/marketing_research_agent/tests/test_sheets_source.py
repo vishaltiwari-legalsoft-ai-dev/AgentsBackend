@@ -214,6 +214,60 @@ def test_hidden_tabs_are_never_ingested():
     assert [f["tab"] for f in found] == ["Meta 360 RA"]
 
 
+def test_the_template_tab_is_never_ingested():
+    """The workbook's TEMPLATE tab (gid 504821989) is what new vendor tabs are
+    copied from. On 2026-12-01 it carried Meta 360 RA's figures verbatim
+    ($125,907.82 spend, 803 leads for Jan-Nov), so ingesting it double-counted
+    that vendor in every vendor-tab total. Snapshot capture skips it by the same
+    rule (``is_template_title``), so the two paths agree on what a vendor is."""
+    from marketing_research_agent.sources.sheets_source import fetch_all_trackers
+
+    tabs = [{"gid": 504821989, "title": "TEMPLATE"}, {"gid": 2, "title": "Meta 360 RA"}]
+    fetched: list[str] = []
+
+    class _Recording(_FakeValues):
+        def get(self, spreadsheetId, range, valueRenderOption=None):
+            fetched.append(range.strip("'"))
+            return super().get(spreadsheetId, range, valueRenderOption)
+
+    svc = _FakeService(tabs, {"TEMPLATE": _rows(), "Meta 360 RA": _rows()})
+    svc._s._values = _Recording({"TEMPLATE": _rows(), "Meta 360 RA": _rows()})
+    found = fetch_all_trackers("sheet1", 2026, service=svc)
+    assert [f["tab"] for f in found] == ["Meta 360 RA"]
+    assert "TEMPLATE" not in fetched  # skipped before its values are even read
+
+
+def test_the_xlsx_fallback_skips_the_template_tab_too():
+    import io as _io
+
+    import openpyxl
+
+    from marketing_research_agent.sources.sheets_source import _fetch_all_trackers_xlsx
+
+    wb = openpyxl.Workbook()
+    wb.active.title = "Template"
+    for r in _rows():
+        wb.active.append(r)
+    vendor = wb.create_sheet("Meta 360 RA")
+    for r in _rows():
+        vendor.append(r)
+    buf = _io.BytesIO()
+    wb.save(buf)
+    data = buf.getvalue()
+    found = _fetch_all_trackers_xlsx("sheet1", 2026, xlsx_fetcher=lambda sid: data)
+    assert [f["tab"] for f in found] == ["Meta 360 RA"]
+
+
+def test_one_template_rule_for_every_path():
+    from marketing_research_agent import snapshots
+    from marketing_research_agent.sources.sheets_source import is_template_title
+
+    for title in ("TEMPLATE", "Template", " template "):
+        assert is_template_title(title) and snapshots.slugify(title) == "template"
+    for title in ("Meta 360 RA", "Template Agency LS", "Copy of TEMPLATE"):
+        assert not is_template_title(title), title
+
+
 def test_repeated_month_band_reads_the_leftmost_grid_and_says_so():
     """Regression, 2026-08: a second month-column band added to the right of the
     grid silently re-pointed every figure — the same Overall tab that read July

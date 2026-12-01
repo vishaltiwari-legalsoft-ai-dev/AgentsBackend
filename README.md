@@ -14,8 +14,7 @@ app/
     openrouter.py      LLM (via OpenRouter) + image generation
     firestore_repo.py  Firestore data access
     storage.py         Cloud Storage upload + signed URLs
-    canva.py           Canva Connect OAuth + asset import
-  routers/             health, auth, brands, library, admin, canva,
+  routers/             health, auth, brands, library, admin,
                        graphics_designer, creative_agent, marketing_research,
                        seo_geo, blog_writer, reference_library
   ingest.py            Brand Kits ingestion (python -m app.ingest)

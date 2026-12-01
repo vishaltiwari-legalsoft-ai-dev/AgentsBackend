@@ -63,13 +63,12 @@ import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from contextlib import contextmanager
-from contextvars import ContextVar
-from typing import Iterator, Protocol
+from typing import Protocol
 
 from app.services.google_http import (
     _RETRY_ATTEMPTS, _RETRY_BACKOFF_SECONDS, _is_transient, cached_credentials,
-    execute_with_retry, refresh_if_stale, timed_http,
+    current_deadline, execute_with_retry, refresh_if_stale, timed_http,
+    within_deadline,  # noqa: F401 — re-exported: pipeline.fire enters it
 )
 
 from . import offline, refuse_if_offline, sheet_style
@@ -151,29 +150,12 @@ class SheetsUnreachable(SheetsUnavailable):
     (``pipeline``) counts exactly this class, and nothing else."""
 
 
-#: The fire's absolute deadline (a ``time.monotonic()`` value) for every Sheets
-#: and Drive call made under :func:`within_deadline`. ``None`` — the default,
-#: and what every caller outside a fire sees — means the shared retry behaves
-#: as it always has. A context variable rather than a parameter on the eight
-#: public functions and their test fakes: the fire is one synchronous call
-#: chain on one worker thread, and the deadline belongs to the whole chain.
-_fire_deadline: ContextVar[float | None] = ContextVar("inbox_fire_deadline", default=None)
-
-
-@contextmanager
-def within_deadline(deadline: float | None) -> Iterator[None]:
-    """Run the block with every Sheets/Drive retry bounded by ``deadline``:
-    no attempt is started that could not finish before it."""
-    token = _fire_deadline.set(deadline)
-    try:
-        yield
-    finally:
-        _fire_deadline.reset(token)
-
-
-def current_deadline() -> float | None:
-    """The deadline the enclosing :func:`within_deadline` set, or ``None``."""
-    return _fire_deadline.get()
+# The fire's absolute deadline (a ``time.monotonic()`` value) for every Sheets
+# and Drive call is ``within_deadline`` / ``current_deadline``, imported above
+# from ``app.services.google_http`` (moved there 2026-12-01 so the Gmail reads
+# honour the same one) and re-exported here under the names the pipeline and
+# the tests have always used. ``None`` outside a fire: the shared retry
+# behaves as it always has.
 
 
 class Hold(Protocol):
@@ -367,7 +349,7 @@ def _run(request, *, what: str, service: str = "Sheets"):
     try:
         return execute_with_retry(
             request, what=f"{service} {what}", unavailable=SheetsUnreachable,
-            deadline=_fire_deadline.get(),
+            deadline=current_deadline(),
             attempt_seconds=DRIVE_TIMEOUT_SECONDS if service == "Drive" else SHEETS_TIMEOUT_SECONDS,
         )
     except HttpError as exc:

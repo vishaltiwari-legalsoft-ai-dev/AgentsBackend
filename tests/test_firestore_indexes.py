@@ -96,3 +96,15 @@ def test_the_mr_read_path_queries_stayed_index_free():
     cloud_list = snaps_src.split("def _cloud_list")[1].split(chr(10) + "def ")[0]
     assert ".order_by(" not in cloud_list and ".limit(" not in cloud_list, (
         "mr_snapshots query now orders/limits server-side - it needs a composite")
+
+
+def test_the_live_single_field_exemptions_are_recorded(spec):
+    """Four single-field index exemptions are live in production (2026-12-01).
+    Recorded here so a restored or recreated database comes back without those
+    indexes instead of silently re-indexing every nested leaf on each write."""
+    exempt = {(o["collectionGroup"], o["fieldPath"]): o for o in spec["fieldOverrides"]}
+    assert set(exempt) == {("mr_snapshots", "raw"), ("mr_snapshots", "prev_month_raw"),
+                           ("mr_snapshots", "canonical"), ("seo_geo", "answers")}
+    for key, override in exempt.items():
+        assert override["indexes"] == [], f"{key} must have its indexes disabled"
+        assert override.get("_why"), f"undocumented exemption: {key}"

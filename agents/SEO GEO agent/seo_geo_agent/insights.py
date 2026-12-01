@@ -20,6 +20,7 @@ from .sources import (
     ga_fetch_overview,
     ga_fetch_pages,
     gsc_fetch,
+    model_unavailable,
     plain_note,
 )
 
@@ -611,6 +612,13 @@ def _competitor_topic_pool(brand_id: str) -> list[str]:
     return pool
 
 
+#: A run's health. ``degraded`` is narrower than "has notes": a brand without
+#: Search Console always carries a note and is a normal, complete run. Only a
+#: failure that removed part of the run's output degrades it.
+RUN_OK, RUN_DEGRADED = "ok", "degraded"
+RUN_REASON_MODEL_UNAVAILABLE = "ai_model_unavailable"
+
+
 def run_brand(brand: dict, trigger: str, today: date | None = None) -> dict:
     """Pull data, build insights + to-dos + blog topics for one brand, persist."""
     end = today or date.today()
@@ -703,10 +711,18 @@ def run_brand(brand: dict, trigger: str, today: date | None = None) -> dict:
     )
     degraded.extend(plain_note(n) for n in topic_notes)
 
+    # A run whose model calls failed still saves its data-driven parts, but it
+    # is not an ok run: the ideas and plain-language summaries are missing.
+    # During the OpenRouter outage (11-24 → 11-30) 72 such notes were written
+    # on runs that read as healthy everywhere a status was shown.
+    reasons = [RUN_REASON_MODEL_UNAVAILABLE] if model_unavailable(degraded) else []
+
     run = {
         "brand_id": brand["id"],
         "at": end.isoformat(),
         "trigger": trigger,
+        "status": RUN_DEGRADED if reasons else RUN_OK,
+        "degraded_reasons": reasons,
         "degraded": degraded,
         "summary": summary,
         "insights": bullets,

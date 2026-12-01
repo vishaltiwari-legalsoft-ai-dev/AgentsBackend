@@ -756,3 +756,55 @@ def test_revoke_offline_or_without_a_token_calls_nobody_and_says_false(monkeypat
     monkeypatch.delenv("INBOX_OFFLINE", raising=False)
     assert gmail_oauth.revoke("") is False
     assert "secret-refresh" not in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# Pinned 2026-12-01: Gmail retries honour the fire's deadline, as Sheets'
+# have since 10-19; and no retry log line or failure sentence carries the
+# request URL (it names the message, the spreadsheet or the mailbox).
+# --------------------------------------------------------------------------- #
+
+def test_gmail_retries_inside_a_fire_never_start_an_attempt_the_fire_cannot_pay_for(monkeypatch):
+    from app.services import google_http
+
+    clock = {"t": 0.0}
+    monkeypatch.setattr(google_http.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(google_http.time, "sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
+    gmail = FakeGmail()
+    gmail.history_error = _http_error(503)
+    # 20s left: not enough for the 1s wait plus another 30s Gmail attempt.
+    with google_http.within_deadline(20.0):
+        with pytest.raises(GmailUnavailable, match=r"after 1 attempt \(stopped before the deadline\): HTTP 503"):
+            gmail_client.history_since(gmail, "1")
+    assert gmail.executions.count("history.list") == 1
+
+    gmail.executions.clear()
+    with pytest.raises(GmailUnavailable, match="after 3 attempts"):
+        gmail_client.history_since(gmail, "1")  # outside a fire: exactly as before
+    assert gmail.executions.count("history.list") == 3
+
+
+def test_no_retry_log_line_or_failure_sentence_carries_the_request_url(caplog):
+    import logging
+
+    from app.services import google_http
+
+    url = "https://gmail.googleapis.com/gmail/v1/users/me/messages/18c0ffee1234abcd?format=full&alt=json"
+    error = HttpError(SimpleNamespace(status=503, reason="unavailable"), b"body", uri=url)
+    assert "18c0ffee" in str(error), "the leak this guards against"
+
+    class _Get:
+        method = "GET"
+        uri = url
+
+        def execute(self):
+            raise error
+
+    with caplog.at_level(logging.WARNING, logger="agentos.google_http"):
+        with pytest.raises(_Down) as caught:
+            google_http.execute_with_retry(_Get(), what="Gmail message fetch", unavailable=_Down)
+    assert str(caught.value) == "Gmail message fetch failed after 3 attempts: HTTP 503 (GET)"
+    retries = [r.getMessage() for r in caplog.records]
+    assert len(retries) == 2 and all("(HTTP 503 (GET))" in line for line in retries)
+    for leak in ("18c0ffee", "googleapis", "users/me"):
+        assert leak not in caplog.text and leak not in str(caught.value)

@@ -100,7 +100,7 @@ _REASONS = (
     (re.compile(r"invalid_grant|expired or revoked|token has been expired|revoked", re.I),
      lambda thing: "the saved connection was revoked or expired — reconnect it."),
     (re.compile(r"llm unavailable|ai model", re.I),
-     lambda thing: "the AI model wasn't available."),
+     lambda thing: MODEL_UNAVAILABLE_REASON),
     (re.compile(r"key missing|not set\b|no api key", re.I),
      lambda thing: "the API key is not set on this server."),
     (re.compile(r"auth unavailable|credentials", re.I),
@@ -120,6 +120,9 @@ _REASONS = (
      lambda thing: "the service couldn't be reached."),
 )
 GENERIC_NOTE_REASON = "it couldn't be read on this run."
+#: The plain sentence every "LLM unavailable: …" failure becomes. Named so the
+#: run status can key off it instead of re-matching prose in two places.
+MODEL_UNAVAILABLE_REASON = "the AI model wasn't available."
 
 
 def plain_reason(detail, *, log: bool = False) -> str:
@@ -156,6 +159,17 @@ def plain_note(note, *, log: bool = True) -> str:
     if log and plain != text:
         _log.warning("SEO degraded note made plain; raw: %s", text[:2000])
     return plain
+
+
+def model_unavailable(notes) -> bool:
+    """Did any of a run's degraded notes record the AI model being down?
+
+    Notes are stored plain, so the plain sentence is what is matched; a raw
+    "LLM unavailable: …" (a note not yet made plain) counts too."""
+    return any(
+        MODEL_UNAVAILABLE_REASON in str(n) or "llm unavailable" in str(n).lower()
+        for n in notes or []
+    )
 
 
 @dataclass
@@ -495,7 +509,8 @@ def llm_text(system: str, prompt: str, *, agent_id: str | None = None) -> str:
     try:
         from app.services.openrouter import get_llm
 
-        raw = get_llm(temperature=0.3, fast=True, agent_id=agent_id).invoke(
+        raw = get_llm(temperature=0.3, fast=True, agent_id=agent_id,
+                      caller=agent_id or "a2").invoke(
             [("system", system), ("user", prompt)]
         ).content
         return str(raw).strip()
@@ -512,7 +527,8 @@ def llm_json(system: str, prompt: str, *, agent_id: str | None = None):
     try:
         from app.services.openrouter import get_llm
 
-        raw = get_llm(temperature=0.2, fast=True, agent_id=agent_id).invoke(
+        raw = get_llm(temperature=0.2, fast=True, agent_id=agent_id,
+                      caller=agent_id or "a2").invoke(
             [("system", system), ("user", prompt)]
         ).content
         text = str(raw).strip()
@@ -1100,9 +1116,8 @@ def parse_page(url: str, html_text: str, status: int = 200) -> PageFacts:
 # those can be attacker-influenced. Unrestricted that is
 # an arbitrary GET from inside the VPC: 169.254.169.254 for metadata, a Redis
 # or admin port for a scan oracle, and the response reflected to whoever asked.
-# app/routers/canva.py::_fetch_bytes is the same idea with a fixed allowlist;
-# here the whole public web is legitimate, so the check is on the address the
-# name resolves to instead.
+# A fixed host allowlist cannot work here — the whole public web is
+# legitimate — so the check is on the address the name resolves to instead.
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 MAX_REDIRECT_HOPS = 4
 

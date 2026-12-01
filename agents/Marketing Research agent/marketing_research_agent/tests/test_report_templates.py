@@ -777,10 +777,11 @@ def test_a_report_from_another_generator_is_not_blamed_on_the_template(golden):
 
 # --- the console's view of a workspace's templates ---------------------------------------
 
-def test_the_switch_is_off_unless_it_says_on(monkeypatch):
+def test_the_switch_is_on_unless_it_says_off(monkeypatch):
     monkeypatch.delenv("MR_REPORT_TEMPLATES", raising=False)
-    assert rt.enabled() is False
-    for value, on in (("1", True), ("on", True), ("TRUE", True), ("0", False), ("yes", False)):
+    assert rt.enabled() is True
+    for value, on in (("1", True), ("on", True), ("TRUE", True), ("yes", True),
+                      ("0", False), ("false", False), ("OFF", False)):
         monkeypatch.setenv("MR_REPORT_TEMPLATES", value)
         assert rt.enabled() is on, value
 

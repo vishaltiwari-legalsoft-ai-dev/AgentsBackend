@@ -5,31 +5,31 @@ Mounted under ``/api/inbox``. Auth: every panel route is any signed-in user
 (``get_current_user``) acting on their own ``inbox_triage/{user id}`` — a12 is
 open to everyone with platform access. A GEO-only account is refused on all
 of them by the scope wall (``deny_outside_geo``, attached at include time).
-The cron endpoint carries no auth dependency and checks ``INBOX_CRON_KEY`` in
-the handler like the other crons. Every write answers with the same status shape as the GET, so the
+The cron endpoint sits behind ``require_cron_caller`` like the other crons:
+``INBOX_CRON_KEY`` or a Cloud Scheduler OIDC token bound to its URL. Every write answers with the same status shape as the GET, so the
 panel never composes two responses.
 
 Error contract: 503 when this deployment is not configured for the feature
 (OAuth client, token key, offline) — a sentence, never a stack; 400 for a
 bad state or an unparseable sheet reference; 502 when Google or the model
 refused; 409 when the stored grant is no longer honoured. No route ever
-returns a token, and no body carries mail content.
+returns a token, and no body carries mail content. The cron's own status
+contract is on :func:`cron_poll`.
 """
 
 from __future__ import annotations
 
-import hmac
 import logging
 import os
 import time
 from contextlib import contextmanager
 from typing import Iterator
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
 from app.routers.auth import is_allowed_email
-from app.security import get_current_user, is_geo_only
+from app.security import get_current_user, is_geo_only, require_cron_caller
 from app.services import firestore_repo
 from app.services.run_tracking import CHANGE, CRON, JOB, Activity, ActivityTrail, silent
 from inbox_triage_agent import InboxOffline, gmail_oauth, pipeline, user_label
@@ -53,14 +53,13 @@ trail = ActivityTrail(agent_id=INBOX_AGENT_ID, agent_name=INBOX_AGENT_NAME, cate
 #: deadline is 300s; staying under it keeps a slow fire from being counted
 #: as a failed one and re-fired on top of itself.
 CRON_BUDGET_DEFAULT_SECONDS = 270.0
-#: Below this a user's fire cannot finish even one message; leave it for the
-#: next fire rather than charge a partial one.
-MIN_USER_SECONDS = 30.0
-#: The least a reached user's fire is given when the budget is split. With
-#: many backlogged users this caps how many one fire reaches; the rotation in
+#: The least WORK time a reached user's fire is given, on top of the reserves
+#: (``pipeline.RESERVE_PLAN_SECONDS``) every share covers first. With many
+#: backlogged users this caps how many one fire reaches; the rotation in
 #: :func:`_round_robin` is what makes sure the ones it did not reach go first
-#: on a later fire.
-FAIR_SHARE_FLOOR_SECONDS = 60.0
+#: on a later fire. Until 2026-12-01 the floor was a 60s share with the 65s of
+#: reserves taken out of it inside the fire — a share with no work time in it.
+FAIR_WORK_FLOOR_SECONDS = 30.0
 #: Wall clock the disconnect of users who lost access may take, before any
 #: polling. Each is a Google revoke call; they must not eat the poll.
 PURGE_BUDGET_SECONDS = 30.0
@@ -212,6 +211,16 @@ def _has_access(email: str) -> bool:
     return is_allowed_email(email) and not is_geo_only(email)
 
 
+def _breaker_opened_this_fire() -> dict:
+    """The model breaker a fire in this sweep just opened, for the envelope.
+    A failed read must not turn the 503 into a 500: the open state is known."""
+    try:
+        return pipeline.model_breaker_view(firestore_repo.get_inbox_model_breaker())
+    except Exception:  # noqa: BLE001 — the status code already says it
+        logger.exception("a12 cron could not re-read the model breaker it opened")
+        return {**pipeline.model_breaker_view(None), "open": True}
+
+
 def _rotation_offset(count: int, now: float | None = None) -> int:
     """Which connected user goes first this fire. Advances by one every poll
     interval, so over ``count`` fires every user leads once — no user is
@@ -227,9 +236,8 @@ def _round_robin(items: list) -> list:
     return items[offset:] + items[:offset]
 
 
-@router.post("/inbox/cron/poll")
+@router.post("/inbox/cron/poll", dependencies=[Depends(require_cron_caller("INBOX_CRON_KEY"))])
 def cron_poll(
-    request: Request,
     response: Response,
     act: Activity = trail.records("cron_poll", "Scheduled inbox poll", unit=JOB, actor=CRON),
 ) -> dict:
@@ -241,27 +249,37 @@ def cron_poll(
     at sign-in, or is confined to GEO is disconnected — revoked and cleared,
     as a disconnect — and never polled.
 
-    Fairness: the budget is split, not first-come. Each user's fire gets an
-    equal share of what is left (at least ``FAIR_SHARE_FLOOR_SECONDS``), so a
-    huge backfill cannot take the whole fire; what an idle user leaves is
-    re-split among the rest; and the starting user rotates every fire, so the
-    ones a crowded fire could not reach lead later ones.
+    The model first: :func:`pipeline.model_gate` reads the global model
+    breaker once. Open (the provider refused the a12 account on an earlier
+    fire) → no user is fired, every checkpoint stays put, and at most one
+    probe call is made per cool-off. A fire that is refused mid-sweep opens
+    it, and the users after it are not fired either.
 
-    Status is honest, because Cloud Scheduler only reads the code: 200 every
-    fire ok, 207 some failed, 502 every one failed, 503 when who-is-connected
-    could not be read at all. An idle fire — nothing connected, nothing new,
-    or the previous fire still holding the lease — records no trail row: 288
-    fires a day must not become 288 rows a day.
+    Fairness: the budget is split, not first-come. Every share first covers
+    the reserves a fire keeps back (``pipeline.RESERVE_PLAN_SECONDS``) and
+    then an equal part of the work time left after every remaining user's
+    reserves (at least ``FAIR_WORK_FLOOR_SECONDS``), so a huge backfill cannot
+    take the whole fire and no share is all reserve; what an idle user leaves
+    is re-split among the rest; and the starting user rotates every fire, so
+    the ones a crowded fire could not reach lead later ones. A user left with
+    less than ``pipeline.MIN_FIRE_SECONDS`` — or whose fire finds its share
+    cannot cover its own reserves — is ``deferred``: not ok, recorded on their
+    panel, never reported as a success.
+
+    Status is honest, because Cloud Scheduler only reads the code:
+
+    * 200 — every fire that ran was ok (skips, e.g. an open Sheets breaker or
+      a held lease, are neither failures nor work).
+    * 207 — some fires failed or were deferred, and at least one worked.
+    * 502 — fires ran and none worked, at least one failed.
+    * 503 — the model breaker is open (``status: model_unavailable``); or
+      every fire was deferred for want of budget (``status: deferred``); or
+      who-is-connected / the breaker could not be read at all.
+
+    An idle fire — nothing connected, nothing new, the previous fire still
+    holding the lease, or every inbox paused by a breaker that is already
+    open — records no trail row: 288 fires a day must not become 288 rows.
     """
-    expected = os.environ.get("INBOX_CRON_KEY", "")
-    if not expected:
-        raise HTTPException(status_code=503, detail="INBOX_CRON_KEY not configured")
-    # Bytes, not str: compare_digest raises TypeError on a non-ASCII str,
-    # and a header can carry anything — that must be a 403, not a 500.
-    presented = request.headers.get("x-cron-key", "")
-    if not hmac.compare_digest(presented.encode("utf-8"), expected.encode("utf-8")):
-        raise HTTPException(status_code=403, detail="Bad cron key")
-
     budget = _cron_budget_seconds()
     deadline = _monotonic() + budget
 
@@ -299,53 +317,102 @@ def cron_poll(
         except Exception:  # noqa: BLE001 — retried on the next fire; logged loudly
             logger.exception("a12 cron could not disconnect users who lost access")
 
+    order = _round_robin(eligible)
+    try:
+        # Nobody to poll is nobody to probe for: no read, no model call.
+        gate = pipeline.model_gate() if order else pipeline.ModelGate(open=False)
+    except Exception as exc:  # noqa: BLE001 — reported as a failed fire, not a crash
+        logger.exception("a12 cron could not read the model breaker")
+        raise HTTPException(
+            status_code=503,
+            detail="Inbox Triage could not read the model breaker; nothing was polled.",
+        ) from exc
+
     users: list[dict] = []
     unreached = 0
-    order = _round_robin(eligible)
+    model_open = gate.open
     for index, (user_id, email) in enumerate(order):
+        if model_open:
+            # The provider refuses the account: no fire, no lease, nothing of
+            # Gmail or Sheets asked. Mail waits behind a held checkpoint.
+            users.append({"user": _label(user_id), **pipeline.FireReport(
+                user_id=user_id, skipped=pipeline.SKIPPED_MODEL_BREAKER).as_dict()})
+            continue
         remaining = deadline - _monotonic()
-        if remaining < MIN_USER_SECONDS:
+        if remaining < pipeline.MIN_FIRE_SECONDS:
             unreached = len(order) - index
+            reason = (
+                "This poll was postponed: the scheduled run had no time left for this inbox. "
+                "It goes earlier on a later run. Mail is delayed, not lost."
+            )
+            for later_id, _later_email in order[index:]:
+                deferral = pipeline.defer(later_id, reason=reason)
+                users.append({"user": _label(later_id), **deferral.as_dict()})
             break
-        share = max(FAIR_SHARE_FLOOR_SECONDS, remaining / (len(order) - index))
+        left = len(order) - index
+        # Every user still to go keeps its reserves; the work time that is
+        # left after them is what gets split.
+        work = max(FAIR_WORK_FLOOR_SECONDS, (remaining - left * pipeline.RESERVE_PLAN_SECONDS) / left)
         try:
             report = pipeline.fire(
                 user_id, email=email,
-                budget_seconds=min(share, remaining, pipeline.FIRE_BUDGET_SECONDS),
+                budget_seconds=min(pipeline.RESERVE_PLAN_SECONDS + work, remaining,
+                                   pipeline.FIRE_BUDGET_SECONDS),
             )
         except Exception as exc:  # noqa: BLE001 — one user must not kill the sweep
             logger.exception("a12 cron fire failed for user %s", _label(user_id))
             users.append({"user": _label(user_id), "ok": False, "error": str(exc), "skipped": None})
             continue
         users.append({"user": _label(user_id), **report.as_dict()})
+        if report.model_refused:
+            model_open = True  # the users after this one wait for the probe
 
-    failed = sum(1 for u in users if not u.get("ok", True))
+    deferred = sum(1 for u in users if u.get("deferred"))
+    failed = sum(1 for u in users if not u.get("ok", True) and not u.get("deferred"))
     skipped = sum(1 for u in users if u.get("skipped"))
-    worked = len(users) - failed - skipped
+    worked = len(users) - failed - deferred - skipped
     out: dict = {
-        "status": "ok", "ok": worked, "failed": failed, "skipped": skipped,
+        "status": "ok", "ok": worked, "failed": failed, "deferred": deferred, "skipped": skipped,
         "unreached": unreached, "no_access": len(lost), "disconnected": disconnected,
         "budget_seconds": budget, "users": users,
     }
-    if users and failed == len(users):
+    if model_open:
+        out["status"] = "model_unavailable"
+        out["model_breaker"] = gate.view if gate.open else _breaker_opened_this_fire()
+        response.status_code = 503
+        logger.error(
+            "a12 cron poll: the model breaker is open (status=%s); no inbox was summarised",
+            out["model_breaker"].get("status"),
+        )
+    elif failed and not worked:
         out["status"] = "failed"
         response.status_code = 502
-        logger.error("a12 cron poll FAILED for every user")
-    elif failed:
+        logger.error("a12 cron poll FAILED: %d user(s) failed and none worked", failed)
+    elif deferred and not worked:
+        out["status"] = "deferred"
+        response.status_code = 503
+        logger.error("a12 cron poll did no work: all %d user(s) deferred for want of budget", deferred)
+    elif failed or deferred:
         out["status"] = "partial"
         response.status_code = 207
-        logger.warning("a12 cron poll degraded: %d/%d users failed", failed, len(users))
+        logger.warning(
+            "a12 cron poll degraded: %d failed, %d deferred of %d", failed, deferred, len(users)
+        )
     if unreached:
         logger.warning("a12 cron ran out of budget before %d user(s); they lead a later fire", unreached)
 
     rows = sum(int(u.get("new_rows") or 0) for u in users)
     retried = sum(int(u.get("retried_rows") or 0) for u in users)
     read = sum(int(u.get("messages_read") or 0) for u in users)
-    if not failed and not rows and not retried and not read and not disconnected:
+    if not failed and not deferred and not rows and not retried and not read and not disconnected:
         reasons = {u.get("skipped") for u in users if u.get("skipped")}
         paused = sum(1 for u in users if u.get("skipped") == pipeline.SKIPPED_SHEET_UNREACHABLE)
         if reasons == {"previous fire still running"}:
             act.skip("previous fire still running")
+        elif pipeline.SKIPPED_MODEL_BREAKER in reasons:
+            # Already open before this fire: the refusal that opened it was
+            # recorded then. The 503 is what pages; a row per fire is noise.
+            act.skip("model unavailable: polling paused for every inbox")
         elif paused:
             # An open Sheets breaker: not a failure (those were reported when
             # the breaker opened), so no 207 and no trail row — but not "idle".
@@ -355,7 +422,7 @@ def cron_poll(
     else:
         act.note(
             f"Scheduled inbox poll — {rows} rows added, {retried} re-checked, "
-            f"{read} messages read, {failed} failed, "
+            f"{read} messages read, {failed} failed, {deferred} deferred, "
             f"{disconnected} disconnected for lost access",
             status=out["status"],
         )

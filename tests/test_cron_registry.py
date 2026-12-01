@@ -5,18 +5,29 @@ socket (the repo-root conftest guards hold untouched).
 """
 from __future__ import annotations
 
+import datetime as _dt
+import json
+import logging
+import time
 from datetime import datetime
 from typing import Any, Callable
 
 import app  # noqa: F401 - side effect: registers agent roots on sys.path
+import httpx as _httpx
 import pytest
+import requests
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+from google.auth import crypt as google_crypt
+from google.auth import jwt as google_jwt
 
+from app import security
 from app.main import app as fastapi_app
 from app.route_inventory import iter_api_routes
 from app.security import get_current_user
-from app.services import cron_registry
+from app.services import cron_registry, provider_balance, runtime_config
 from app.services.agent_config import AGENT_LABELS
 
 client = TestClient(fastapi_app)
@@ -505,3 +516,488 @@ def test_the_outage_sentence_is_bounded(monkeypatch, as_user):
     error = client.get("/api/cron/jobs").json()["scheduler_error"]
     assert "\n" not in error
     assert len(error) < 300
+
+
+# --------------------------------------------------------------------------- #
+# The provider spend guard — POST /api/cron/provider-balance
+#
+# One uncapped OpenRouter key, no management key: the balance is not visible,
+# and that configured state must not page (the 402 lines do). Fully offline:
+# httpx is stubbed at the provider_balance seam and nothing here can reach
+# OpenRouter, Google or Serper.
+# --------------------------------------------------------------------------- #
+
+BALANCE_CRON_KEY = "test-provider-balance-cron-key"
+FAKE_OR_KEY = "sk-or-test-not-a-real-key"
+ENV_OR_KEY = "sk-or-env-test-not-a-real-key"
+# A Wednesday, 12:00 UTC on the 16th: 2.5 days into the week, 15.5 into the month.
+NOON_WED = _dt.datetime(2026, 12, 16, 12, 0, tzinfo=_dt.timezone.utc)
+KEY_USAGE = {"limit": None, "limit_remaining": None,
+             "usage_daily": 4.0, "usage_weekly": 10.0, "usage_monthly": 29.0}
+
+
+class _Resp:
+    def __init__(self, status: int, body: Any = None) -> None:
+        self.status_code = status
+        self._body = body
+
+    def json(self) -> Any:
+        if self._body is None:
+            raise ValueError("no body")
+        return self._body
+
+
+@pytest.fixture()
+def providers(monkeypatch):
+    """Stub every provider endpoint; tests edit ``routes`` to script answers.
+    Records each request (url, headers) so key handling can be asserted."""
+    routes: dict[str, Any] = {
+        provider_balance.OPENROUTER_KEY_URL: _Resp(200, {"data": dict(KEY_USAGE)}),
+        provider_balance.SERPER_ACCOUNT_URL: _Resp(200, {"balance": 2500, "rateLimit": 50}),
+        "generativelanguage": _Resp(200, {"candidates": []}),
+    }
+    seen: list[tuple[str, dict]] = []
+
+    def answer(url, headers=None, **kwargs):
+        seen.append((url, dict(headers or {})))
+        hit = next((r for key, r in routes.items() if key in url), None)
+        if isinstance(hit, Exception):
+            raise hit
+        return hit or _Resp(404)
+
+    monkeypatch.setattr(provider_balance.httpx, "get", answer)
+    monkeypatch.setattr(provider_balance.httpx, "post", answer)
+    # The REAL resolver runs; only its two data layers are faked — the
+    # app_config/global override (Firestore) and the environment (settings).
+    keys = {"openrouter_api_key": FAKE_OR_KEY, "gemini_api_key": "gem-test-key"}
+    monkeypatch.setattr(runtime_config, "_overrides", lambda: dict(keys))
+    monkeypatch.setattr(runtime_config.settings, "openrouter_api_key", ENV_OR_KEY)
+    from seo_geo_agent import sources
+    monkeypatch.setattr(sources, "_serper_key", lambda: "serper-test-key")
+    monkeypatch.setenv("PROVIDER_BALANCE_CRON_KEY", BALANCE_CRON_KEY)
+    return routes, seen, keys
+
+
+def test_daily_spend_is_the_higher_of_the_weekly_and_monthly_average():
+    rate = provider_balance.daily_spend(
+        {"usage_weekly": 10.0, "usage_monthly": 29.0}, NOON_WED)
+    assert rate == pytest.approx(max(10.0 / 2.5, 29.0 / 15.5))
+
+
+def test_a_quiet_monday_morning_cannot_shrink_the_rate_below_a_day():
+    monday = _dt.datetime(2026, 12, 14, 0, 30, tzinfo=_dt.timezone.utc)
+    assert provider_balance.daily_spend({"usage_weekly": 3.0}, monday) == pytest.approx(3.0)
+
+
+@pytest.mark.parametrize(("remaining", "days", "level"), [
+    (60.0, 15.0, "ok"),
+    (30.0, 7.0, "warn"),
+    (10.0, 2.0, "critical"),
+    (0.5, None, "critical"),
+    (None, None, "unknown"),
+])
+def test_level_thresholds(remaining, days, level):
+    assert provider_balance.level_for(remaining, days) == level
+
+
+def test_an_uncapped_key_reports_usage_with_the_balance_honestly_invisible(providers):
+    reading = provider_balance.openrouter_balance(NOON_WED)
+    assert (reading["level"], reading["balance_visible"], reading["remaining_usd"]) == (
+        "unknown", False, None)
+    assert (reading["usage_daily_usd"], reading["usage_weekly_usd"],
+            reading["usage_monthly_usd"]) == (4.0, 10.0, 29.0)
+    assert reading["daily_spend_usd"] == pytest.approx(4.0)
+    line = provider_balance.log_line(reading)
+    assert "level=unknown" in line and "balance_visible=false" in line
+    assert "key_source=app_config" in line and "usage_monthly_usd=29.00" in line
+
+
+def test_only_the_key_endpoint_is_read_no_account_balance_call(providers):
+    _routes, seen, _keys = providers
+    provider_balance.openrouter_balance(NOON_WED)
+    assert [u for u, _h in seen if "openrouter" in u] == [provider_balance.OPENROUTER_KEY_URL]
+    assert not hasattr(provider_balance, "MANAGEMENT_KEY_ENV")
+
+
+def test_a_key_that_does_carry_a_limit_gets_a_runway(providers):
+    routes, _seen, _keys = providers
+    routes[provider_balance.OPENROUTER_KEY_URL] = _Resp(200, {"data": {
+        **KEY_USAGE, "limit": 50.0, "limit_remaining": 12.0}})
+    reading = provider_balance.openrouter_balance(NOON_WED)
+    assert (reading["balance_visible"], reading["remaining_usd"]) == (True, 12.0)
+    assert reading["level"] == "warn"            # 12 / 4 a day = 3 days
+
+
+def test_the_balance_is_read_on_the_key_the_model_calls_spend_from(providers):
+    """Prod held two OpenRouter keys: the app_config override (what every
+    model call resolves) and a different env key."""
+    _routes, seen, _keys = providers
+    reading = provider_balance.openrouter_balance(NOON_WED)
+    assert dict(seen)[provider_balance.OPENROUTER_KEY_URL]["Authorization"] == f"Bearer {FAKE_OR_KEY}"
+    assert reading["key_source"] == "app_config"
+
+
+def test_with_the_override_cleared_the_env_key_is_read(providers):
+    _routes, seen, keys = providers
+    del keys["openrouter_api_key"]
+    reading = provider_balance.openrouter_balance(NOON_WED)
+    assert dict(seen)[provider_balance.OPENROUTER_KEY_URL]["Authorization"] == f"Bearer {ENV_OR_KEY}"
+    assert reading["key_source"] == "env"
+
+
+def test_no_key_anywhere_is_critical_and_says_which_layer(providers, monkeypatch):
+    _routes, _seen, keys = providers
+    del keys["openrouter_api_key"]
+    monkeypatch.setattr(runtime_config.settings, "openrouter_api_key", "")
+    reading = provider_balance.openrouter_balance(NOON_WED)
+    assert (reading["level"], reading["key_source"]) == ("critical", "none")
+
+
+def test_a_rejected_api_key_is_critical_and_writes_the_provider_error_line(providers, caplog):
+    routes, _seen, _keys = providers
+    routes[provider_balance.OPENROUTER_KEY_URL] = _Resp(401, {"error": {}})
+    with caplog.at_level("ERROR", logger="agentos.openrouter"):
+        reading = provider_balance.openrouter_balance(NOON_WED)
+    assert reading["level"] == "critical"
+    assert "provider_error provider=openrouter status=401 agent=platform surface=provider_balance" in [
+        r.getMessage() for r in caplog.records]
+
+
+def test_a_dead_native_gemini_key_is_reported_honestly_but_never_raises_the_level(
+        providers, caplog):
+    """Owner decision 2026-12-01: Google billing stays off, Gemini runs through
+    OpenRouter, native is only a fallback. A 402 there must not turn the
+    morning run into a WARN email — but the response still says what Google
+    answered."""
+    routes, _seen, _keys = providers
+    routes["generativelanguage"] = _Resp(402, {"error": {"status": "PAYMENT_REQUIRED"}})
+    with caplog.at_level("INFO", logger="agentos.provider_balance"):
+        report = provider_balance.check(NOON_WED)
+    gemini = report["providers"]["gemini"]
+    assert (gemini["gemini_native"], gemini["http"], gemini["level"]) == (
+        "billing_disabled", 402, "info")
+    assert report["level"] == "unknown"           # OpenRouter's state, not Gemini's
+    line = next(r for r in caplog.records if "provider=gemini" in r.getMessage())
+    assert line.levelname == "INFO"
+    assert "gemini_native=billing_disabled" in line.getMessage()
+    assert "level=warn" not in line.getMessage()
+
+
+def test_serper_still_drives_the_level(providers):
+    routes, _seen, _keys = providers
+    routes["generativelanguage"] = _Resp(402, None)
+    routes[provider_balance.SERPER_ACCOUNT_URL] = _Resp(200, {"balance": 100})
+    assert provider_balance.check(NOON_WED)["level"] == "warn"
+
+
+def test_the_gemini_probe_asks_for_one_token_with_the_key_in_the_header(providers):
+    _routes, seen, keys = providers
+    provider_balance.gemini_reachability()
+    url, headers = next((u, h) for u, h in seen if "generativelanguage" in u)
+    assert headers["x-goog-api-key"] == keys["gemini_api_key"]
+    assert keys["gemini_api_key"] not in url
+
+
+def test_serper_credits_are_reported_and_an_empty_account_is_critical(providers):
+    routes, _seen, _keys = providers
+    assert provider_balance.serper_reachability()["credits"] == 2500
+    routes[provider_balance.SERPER_ACCOUNT_URL] = _Resp(200, {"balance": 0})
+    assert provider_balance.serper_reachability()["level"] == "critical"
+    routes[provider_balance.SERPER_ACCOUNT_URL] = _Resp(403, None)
+    assert provider_balance.serper_reachability()["level"] == "critical"
+
+
+def test_a_transport_failure_never_puts_request_detail_in_the_reason(providers):
+    routes, _seen, _keys = providers
+    routes[provider_balance.OPENROUTER_KEY_URL] = _httpx.ConnectError(
+        f"failed for Bearer {FAKE_OR_KEY}")
+    reading = provider_balance.openrouter_balance(NOON_WED)
+    assert reading["level"] == "unknown"
+    assert "ConnectError" in reading["reason"] and FAKE_OR_KEY not in reading["reason"]
+
+
+def test_an_invisible_balance_never_logs_above_info(providers, caplog):
+    with caplog.at_level("INFO", logger="agentos.provider_balance"):
+        report = provider_balance.check(NOON_WED)
+    records = [r for r in caplog.records if r.name == "agentos.provider_balance"]
+    assert len(records) == 3
+    assert all(r.getMessage().startswith("provider_balance provider=") for r in records)
+    openrouter = next(r for r in records if "provider=openrouter" in r.getMessage())
+    assert openrouter.levelname == "INFO" and openrouter.getMessage().endswith(
+        'reason="balance not visible: the key has no credit limit"')
+    for secret in (FAKE_OR_KEY, ENV_OR_KEY, "gem-test-key", "serper-test-key"):
+        assert all(secret not in r.getMessage() for r in records)
+    assert report["level"] == "unknown"          # nothing worse than the configured state
+
+
+def test_a_real_warning_outranks_an_invisible_balance(providers):
+    routes, _seen, _keys = providers
+    routes[provider_balance.SERPER_ACCOUNT_URL] = _Resp(200, {"balance": 100})
+    assert provider_balance.check(NOON_WED)["level"] == "warn"
+
+
+def test_the_cron_endpoint_is_guarded_by_its_own_key(providers):
+    assert client.post("/api/cron/provider-balance").status_code == 403
+    assert client.post("/api/cron/provider-balance",
+                       headers={"x-cron-key": "geo-key-does-not-work"}).status_code == 403
+
+
+def test_the_cron_endpoint_fails_closed_without_a_configured_key(providers, monkeypatch):
+    monkeypatch.delenv("PROVIDER_BALANCE_CRON_KEY")
+    assert client.post("/api/cron/provider-balance",
+                       headers={"x-cron-key": ""}).status_code == 503
+
+
+def test_the_cron_endpoint_answers_200_with_the_balance_invisible(providers):
+    resp = client.post("/api/cron/provider-balance",
+                       headers={"x-cron-key": BALANCE_CRON_KEY})
+    assert resp.status_code == 200, resp.text
+    openrouter = resp.json()["providers"]["openrouter"]
+    assert (openrouter["level"], openrouter["balance_visible"], openrouter["key_source"]) == (
+        "unknown", False, "app_config")
+    assert resp.json()["providers"]["serper"]["credits"] == 2500
+    for secret in (FAKE_OR_KEY, ENV_OR_KEY):
+        assert secret not in resp.text
+
+
+# --------------------------------------------------------------------------- #
+# Who may run a cron — its own key, or a Cloud Scheduler OIDC token
+#
+# Driven through POST /api/cron/provider-balance (its providers are stubbed
+# above), but the guard under test is ``app.security.require_cron_caller``,
+# the one all five crons sit behind. Tokens are signed here with a throwaway
+# RSA key and Google's certificate endpoint is answered by a fake session, so
+# the REAL ``verify_oauth2_token`` checks signature, expiry, issuer and
+# audience — and nothing leaves the machine.
+# --------------------------------------------------------------------------- #
+
+ORIGIN = "https://agentsbackend-test-uc.a.run.app"
+SECOND_ORIGIN = "https://agentsbackend-0000.us-central1.run.app"
+BALANCE_PATH = "/api/cron/provider-balance"
+SCHEDULER_SA = "cron-invoker@test-project.iam.gserviceaccount.com"
+TEST_KID = "test-kid-1"
+
+
+def _throwaway_key() -> tuple[str, str]:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    private_pem = key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()).decode()
+    public_pem = key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+    return private_pem, public_pem
+
+
+@pytest.fixture(scope="module")
+def signing_key() -> tuple[str, str]:
+    """The key "Google" signs with: its public half is what the fake cert endpoint serves."""
+    return _throwaway_key()
+
+
+@pytest.fixture(scope="module")
+def foreign_key() -> tuple[str, str]:
+    """Anyone else's key — signs under the right kid, verifies against nothing."""
+    return _throwaway_key()
+
+
+class _CertSession(requests.Session):
+    """Google's certificate endpoint, answered from memory. Counts fetches;
+    ``error`` set makes the next fetch fail the way a network fault does."""
+
+    def __init__(self, certs: dict[str, str]) -> None:
+        super().__init__()
+        self.certs = certs
+        self.fetches = 0
+        self.error: Exception | None = None
+
+    def request(self, method, url, **kwargs):  # noqa: ARG002
+        self.fetches += 1
+        if self.error is not None:
+            raise self.error
+        resp = requests.Response()
+        resp.status_code = 200
+        resp._content = json.dumps(self.certs).encode()
+        resp.headers["Cache-Control"] = "public, max-age=19000, must-revalidate, no-transform"
+        resp.url = url
+        return resp
+
+
+@pytest.fixture()
+def oidc(monkeypatch, signing_key):
+    """OIDC configured for both service URLs; returns ``mint(**claims)``.
+
+    The email allowlist is written in upper case on purpose: an address is
+    not case-sensitive, and the env var is typed by a person.
+    """
+    private_pem, public_pem = signing_key
+    session = _CertSession({TEST_KID: public_pem})
+    monkeypatch.setattr(security, "_CRON_CERT_REQUEST",
+                        security._CachingCertRequest(session=session))
+    monkeypatch.setenv("CRON_OIDC_AUDIENCES", f"{ORIGIN}, {SECOND_ORIGIN}/")
+    monkeypatch.setenv("CRON_OIDC_EMAILS", f"someone@else.example,{SCHEDULER_SA.upper()}")
+    signer = google_crypt.RSASigner.from_string(private_pem, key_id=TEST_KID)
+
+    def mint(**overrides: Any) -> str:
+        now = int(time.time())
+        claims: dict[str, Any] = {
+            "iss": "https://accounts.google.com", "aud": ORIGIN + BALANCE_PATH,
+            "email": SCHEDULER_SA, "email_verified": True, "sub": "1234567890",
+            "iat": now, "exp": now + 3600,
+        }
+        claims.update(overrides)
+        return google_jwt.encode(signer, {k: v for k, v in claims.items() if v is not None}).decode()
+
+    mint.session = session  # type: ignore[attr-defined]
+    return mint
+
+
+def _bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_a_scheduler_token_for_this_url_runs_the_cron(providers, oidc):
+    assert client.post(BALANCE_PATH, headers=_bearer(oidc())).status_code == 200
+    # Either URL Cloud Run answers on, as long as the path is this endpoint's.
+    resp = client.post(BALANCE_PATH, headers=_bearer(oidc(aud=SECOND_ORIGIN + BALANCE_PATH)))
+    assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.parametrize("aud", [
+    ORIGIN,                                   # the bare origin: not bound to this endpoint
+    ORIGIN + "/api/inbox/cron/poll",          # minted for another cron
+    "https://attacker.example" + BALANCE_PATH,
+    "123-abc.apps.googleusercontent.com",     # a sign-in token's audience
+])
+def test_a_token_for_any_other_audience_is_401(providers, oidc, aud):
+    resp = client.post(BALANCE_PATH, headers=_bearer(oidc(aud=aud)))
+    assert resp.status_code == 401, (aud, resp.text)
+
+
+def test_a_token_from_an_unlisted_account_is_403(providers, oidc):
+    resp = client.post(BALANCE_PATH, headers=_bearer(
+        oidc(email="intruder@test-project.iam.gserviceaccount.com")))
+    assert resp.status_code == 403
+
+
+@pytest.mark.parametrize("verified", [False, "false", None])
+def test_an_unverified_email_is_403(providers, oidc, verified):
+    resp = client.post(BALANCE_PATH, headers=_bearer(oidc(email_verified=verified)))
+    assert resp.status_code == 403
+
+
+def test_an_expired_token_is_401(providers, oidc):
+    now = int(time.time())
+    resp = client.post(BALANCE_PATH, headers=_bearer(oidc(iat=now - 7200, exp=now - 3600)))
+    assert resp.status_code == 401
+
+
+def test_a_forged_or_foreign_token_is_401_never_500(providers, oidc, foreign_key):
+    header, _payload, signature = oidc().split(".")
+    now = int(time.time())
+    foreign = google_jwt.encode(
+        google_crypt.RSASigner.from_string(foreign_key[0], key_id=TEST_KID),
+        {"iss": "https://accounts.google.com", "aud": ORIGIN + BALANCE_PATH,
+         "email": SCHEDULER_SA, "email_verified": True, "iat": now, "exp": now + 600}).decode()
+    for token in (
+        f"{header}.{oidc(aud=ORIGIN + '/elsewhere').split('.')[1]}.{signature}",  # payload swapped
+        foreign,                                                          # right kid, wrong key
+        oidc(iss="https://attacker.example"),                             # not Google's issuer
+        "not-a-jwt",
+    ):
+        resp = client.post(BALANCE_PATH, headers=_bearer(token))
+        assert resp.status_code == 401, (token[:20], resp.status_code, resp.text)
+
+
+def test_the_key_still_works_beside_oidc_and_its_refusal_is_unchanged(providers, oidc):
+    assert client.post(BALANCE_PATH, headers={"x-cron-key": BALANCE_CRON_KEY}).status_code == 200
+    assert client.post(BALANCE_PATH).status_code == 403
+    assert client.post(BALANCE_PATH, headers={"x-cron-key": "wrong"}).status_code == 403
+    # Either credential is enough: a good key is not undone by a bad bearer.
+    resp = client.post(BALANCE_PATH, headers={"x-cron-key": BALANCE_CRON_KEY,
+                                              **_bearer("not-a-jwt")})
+    assert resp.status_code == 200
+
+
+def test_a_stray_bearer_changes_nothing_on_a_key_only_deployment(providers, monkeypatch):
+    """OIDC unset (the conftest guard would 500 any certificate fetch): the
+    bearer is never looked at, and the key path answers exactly as before."""
+    monkeypatch.delenv("CRON_OIDC_AUDIENCES", raising=False)
+    monkeypatch.delenv("CRON_OIDC_EMAILS", raising=False)
+    junk = _bearer("eyJhbGciOiJSUzI1NiJ9.e30.c2ln")
+    assert client.post(BALANCE_PATH, headers=junk).status_code == 403
+    assert client.post(BALANCE_PATH, headers={**junk, "x-cron-key": BALANCE_CRON_KEY}).status_code == 200
+
+
+def test_a_non_ascii_key_is_a_403_not_a_500(providers):
+    resp = client.post(BALANCE_PATH, headers={"x-cron-key": "caf\xe9".encode("latin-1")})
+    assert resp.status_code == 403
+
+
+def test_with_nothing_configured_the_cron_is_inert_503_even_for_a_good_token(
+        providers, oidc, monkeypatch):
+    token = oidc()
+    monkeypatch.delenv("PROVIDER_BALANCE_CRON_KEY")
+    monkeypatch.delenv("CRON_OIDC_AUDIENCES")
+    assert client.post(BALANCE_PATH, headers=_bearer(token)).status_code == 503
+    # Half an OIDC configuration is no configuration: still inert, still 503.
+    assert client.post(BALANCE_PATH, headers={**_bearer(token), "x-cron-key": "x"}).status_code == 503
+    monkeypatch.delenv("CRON_OIDC_EMAILS")
+    assert client.post(BALANCE_PATH).status_code == 503
+
+
+def test_an_audience_entry_with_a_path_is_ignored_not_widened(providers, oidc, monkeypatch):
+    """``CRON_OIDC_AUDIENCES`` holds origins. An entry carrying a path is
+    dropped (and logged), never treated as a prefix that admits more."""
+    monkeypatch.setenv("CRON_OIDC_AUDIENCES", f"{ORIGIN}/api")
+    monkeypatch.delenv("PROVIDER_BALANCE_CRON_KEY")
+    assert client.post(BALANCE_PATH, headers=_bearer(oidc())).status_code == 503
+
+
+def test_oidc_alone_admits_a_token_and_asks_for_one_otherwise(providers, oidc, monkeypatch):
+    monkeypatch.delenv("PROVIDER_BALANCE_CRON_KEY")
+    assert client.post(BALANCE_PATH, headers=_bearer(oidc())).status_code == 200
+    assert client.post(BALANCE_PATH).status_code == 401
+    assert client.post(BALANCE_PATH, headers={"x-cron-key": "anything"}).status_code == 401
+
+
+def test_googles_certificates_are_fetched_once_not_per_request(providers, oidc):
+    for _ in range(3):
+        assert client.post(BALANCE_PATH, headers=_bearer(oidc())).status_code == 200
+    # A forged bearer rides the same cache: anonymous callers buy no round trips.
+    assert client.post(BALANCE_PATH, headers=_bearer("not-a-jwt")).status_code == 401
+    assert oidc.session.fetches == 1
+
+
+def test_a_certificate_outage_is_503_not_a_bad_credential(providers, oidc):
+    oidc.session.error = requests.ConnectionError("googleapis unreachable")
+    resp = client.post(BALANCE_PATH, headers=_bearer(oidc()))
+    assert resp.status_code == 503
+    oidc.session.error = None  # and nothing failed was cached
+    assert client.post(BALANCE_PATH, headers=_bearer(oidc())).status_code == 200
+
+
+def test_no_token_reaches_the_log_or_the_response(providers, oidc, caplog):
+    now = int(time.time())
+    tokens = [oidc() + ".extra",                       # google-auth echoes this one in its message
+              oidc(iat=now - 7200, exp=now - 3600),
+              oidc(aud=ORIGIN),
+              oidc(email="intruder@test-project.iam.gserviceaccount.com")]
+    with caplog.at_level(logging.DEBUG):
+        bodies = [client.post(BALANCE_PATH, headers=_bearer(t)).text for t in tokens]
+    logged = caplog.text
+    assert "Wrong number of segments" in logged and "expired" in logged.lower()
+    for token, body in zip(tokens, bodies):
+        for piece in token.split("."):
+            if len(piece) >= 8:
+                assert piece not in logged, "a token segment reached the log"
+                assert piece not in body, "a token segment reached the response"
+
+
+@pytest.mark.parametrize(("cache_control", "seconds"), [
+    ("public, max-age=19000, must-revalidate", 19000),
+    ("max-age=0", 60),            # floored: never a fetch per request
+    ("max-age=9999999", 86400),   # capped: a rotated-out key is not trusted for days
+    ("no-cache", 300),            # no lifetime stated: the short default
+])
+def test_the_certificate_lifetime_is_googles_within_bounds(cache_control, seconds):
+    assert security._cert_cache_seconds({"Cache-Control": cache_control}) == seconds

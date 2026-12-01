@@ -5,21 +5,57 @@ The contract — prompt, hygiene, validation — is :mod:`triage`; this module
 only moves text to the model and back. A reply that fails validation is asked
 for once more with the reason attached (the reasons name the check, never the
 content), and a second failure is the :class:`Rejected` the caller writes as
-``needs_review``. A call that raises is different from a reply that is wrong:
-it is :class:`ModelCallFailed`, so the pipeline can tell "this email confused
-the model" from "the model is down".
+``needs_review``. A call that raises is different from a reply that is wrong,
+and the HTTP status says how:
 
-Logging: message id, token counts when the provider reports them, and the
-rejection reason. Never the subject, sender, body or reply.
+* **401 / 402 / 403** — the provider refused the *account*: the key is wrong,
+  the credits are gone, or the key's own limit is spent. Every later call gets
+  the same answer, for every user. :class:`ModelRefused` is raised on the
+  first message it happens to, before any row exists; the pipeline abandons
+  the fire, holds the checkpoint, and opens the global model breaker
+  (``pipeline.model_gate``). Born 2026-12-01: OpenRouter answered 402 for six
+  days and each message became a blank ``needs_review`` row whose retries
+  burned against the same dead account. 401 and 402 are always the account.
+  The one exception is the pipeline's to make, for a non-moderation 403 only:
+  within one cool-off of a probe that got an answer (the probe is as large
+  as a real call), or for a message refused alone before, it is that
+  message's — a charged ``needs_review`` row — so a poison email cannot loop
+  the breaker for every inbox.
+* **403 from moderation** — one message the provider's filter flagged. That
+  is about the content, not the account: a :class:`Rejected`, like a reply
+  the model got wrong, so one email cannot pause every inbox.
+* **any other 4xx** (400, 404, 413, 422, …) — the provider answered about
+  THIS request: a :class:`Rejected`, charged as an attempt like a reply the
+  model got wrong, so a message an upstream policy keeps rejecting exhausts
+  its three tries instead of being re-asked forever (tester, 2026-12-01). It
+  is an answer, so it does not count toward the pipeline's trip either.
+* **transient** (a timeout, a connection error, 408, 429, 5xx) —
+  :class:`ModelCallFailed` with ``transient=True``: the pipeline counts
+  consecutive ones and retries the message on a later fire without charging
+  it an attempt. Any other exception (no status, not a network failure) is
+  ``transient=False``: it still counts toward the trip, and it is charged.
+
+The key is the platform's one shared OpenRouter key, resolved by ``get_llm``
+exactly as for every agent (the admin override, then the environment) — an
+owner decision of 2026-12-01: no a12 key of its own, no limits.
+
+Logging: message id, token counts when the provider reports them, the
+rejection reason, and for a failed call one ``key=value`` line with the status
+code and its class. The platform's alert line for an account refusal,
+``provider_error provider=openrouter status=<code> agent=a12 surface=llm``, is
+written by the callback ``get_llm`` attaches to every model it builds — once
+per refusal; this module adds no second copy. Never the subject, sender,
+body, reply, or a key.
 """
 
 from __future__ import annotations
 
 import logging
 
+import openai
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-from app.services.openrouter import get_llm
+from app.services.openrouter import get_llm, is_moderation_refusal
 
 from . import AGENT_ID, refuse_if_offline, triage
 from .gmail_client import Message
@@ -31,25 +67,71 @@ logger = logging.getLogger("agentos.inbox.summarise")
 #: is sized for a long reasoning turn, and two of those would eat a fire.
 OPENROUTER_TIMEOUT_SECONDS = 45
 
+#: Statuses that refuse the account rather than the call — see the module note.
+REFUSAL_STATUSES = frozenset({401, 402, 403})
+_REFUSAL_WORDS = {
+    401: "OpenRouter rejected the API key",
+    402: "the OpenRouter account is out of credits",
+    403: "OpenRouter refused the key (it is disabled or limited, or the model is not allowed)",
+}
+
 RE_ASK = (
     "That reply was not accepted: {reason} Return exactly the JSON object "
     "described in the instructions, and nothing else."
 )
+FLAGGED_REASON = "The provider's moderation refused this message."
+
+#: The probe's email: harmless filler cut by :func:`triage.clean_body` to the
+#: largest body a real call can carry, under the real system prompt. With the
+#: same model object — the same ``max_tokens`` — the probe asks for at least
+#: as much as any real call, so a balance that cannot pay for real calls
+#: cannot pass it (OpenRouter's low-balance 402 is about the size of the
+#: request: "requested up to N tokens, can only afford M"). No mail, no user
+#: data. Added after the 2026-12-01 review: a tiny "OK?" probe passed while
+#: real calls were still refused, and the breaker looped open and shut.
+_PROBE_FILLER = "This is a routine check that the inbox summariser can be reached. "
 
 
 class ModelUnavailable(RuntimeError):
     """No model can be built: no key, or the agent is offline. Systemic."""
 
 
+class ModelRefused(ModelUnavailable):
+    """The provider refused the account (401/402/403, not moderation).
+    Systemic, for every user: raised on the first call, never retried here."""
+
+    def __init__(self, message: str, *, status: int):
+        super().__init__(message)
+        self.status = status
+
+
 class ModelCallFailed(RuntimeError):
-    """One call raised (timeout, provider error). Per message, retried later."""
+    """One call raised without an answer about the message. ``transient`` (a
+    timeout, a connection error, 408, 429, 5xx) is retried later for free;
+    anything else is charged as an attempt."""
+
+    def __init__(self, message: str, *, transient: bool = True):
+        super().__init__(message)
+        self.transient = transient
+
+
+class _RefusedRequest(RuntimeError):
+    """A 4xx that is neither the account's nor moderation: about this request."""
+
+    def __init__(self, status: int):
+        super().__init__(f"The provider refused this message (HTTP {status}).")
+        self.status = status
+
+
+class _Flagged(RuntimeError):
+    """A 403 from the provider's moderation: this message, not the account."""
 
 
 def build_llm():
     """The model for one fire, built once and reused for every message."""
     refuse_if_offline("The triage model")
     try:
-        return get_llm(
+        llm = get_llm(
             temperature=triage.TEMPERATURE,
             fast=True,
             agent_id=AGENT_ID,
@@ -58,6 +140,19 @@ def build_llm():
         )
     except RuntimeError as exc:  # runtime_config.require: the key is missing
         raise ModelUnavailable(str(exc)) from exc
+    return _with_explicit_max_tokens(llm)
+
+
+def _with_explicit_max_tokens(llm):
+    """``ChatOpenAI`` sends the cap as ``max_completion_tokens`` only. a12 also
+    sends ``max_tokens`` (the parameter OpenRouter documents), so the provider
+    reserves credit for a ~1000-token reply rather than the model's maximum —
+    the reservation behind the low-balance 402. The reasoning effort already
+    in ``extra_body`` is kept. Anything without ``extra_body`` (a test double)
+    is returned as it came."""
+    if hasattr(llm, "extra_body"):
+        llm.extra_body = {**(llm.extra_body or {}), "max_tokens": triage.MAX_TOKENS}
+    return llm
 
 
 def summarise(message: Message, *, llm=None) -> Verdict | Rejected:
@@ -74,7 +169,12 @@ def summarise(message: Message, *, llm=None) -> Verdict | Rejected:
     email_date = triage.email_date_ist(message.date_header, fallback=message.received_at.date())
     conversation = [SystemMessage(content=system), HumanMessage(content=user)]
 
-    reply = _ask(model, conversation, message.id, attempt=1)
+    try:
+        reply = _ask(model, conversation, message.id, attempt=1)
+    except _Flagged:
+        return Rejected(FLAGGED_REASON)
+    except _RefusedRequest as exc:
+        return Rejected(str(exc))
     verdict = triage.validate(reply, email_date=email_date)
     if isinstance(verdict, Verdict):
         return verdict
@@ -84,21 +184,111 @@ def summarise(message: Message, *, llm=None) -> Verdict | Rejected:
         AIMessage(content=reply),
         HumanMessage(content=RE_ASK.format(reason=verdict.reason)),
     ]
-    reply = _ask(model, conversation, message.id, attempt=2)
+    try:
+        reply = _ask(model, conversation, message.id, attempt=2)
+    except _Flagged:
+        return Rejected(FLAGGED_REASON)
+    except _RefusedRequest as exc:
+        return Rejected(str(exc))
     verdict = triage.validate(reply, email_date=email_date)
     if isinstance(verdict, Rejected):
         logger.info("a12 %s: reply rejected twice (%s); needs review", message.id, verdict.reason)
     return verdict
 
 
+def probe_conversation() -> list:
+    """The probe's messages: the real system prompt and a filler email as long
+    as the longest body a real call can send (see :data:`_PROBE_FILLER`)."""
+    body = triage.clean_body(_PROBE_FILLER * (triage.BODY_MAX_CHARS // len(_PROBE_FILLER) + 2))
+    system, user = triage.build_prompt(
+        from_header="Inbox Triage <noreply@example.invalid>",
+        to_header="noreply@example.invalid",
+        date_header="Tue, 01 Dec 2026 09:00:00 +0530",
+        subject="Routine reachability check",
+        body=body,
+        nonce=triage.make_nonce(),
+    )
+    return [SystemMessage(content=system), HumanMessage(content=user)]
+
+
+def probe(llm) -> None:
+    """One call, as large as a real one, that proves the account works again.
+    Raises exactly what a message's call would: :class:`ModelRefused` while
+    it is still refused, :class:`ModelCallFailed` for anything inconclusive.
+    Any answer passes — the reply is not validated."""
+    try:
+        _ask(llm, probe_conversation(), "probe", attempt=1)
+    except (_Flagged, _RefusedRequest) as exc:  # never read a refusal as a pass
+        raise ModelCallFailed(f"The probe was refused: {exc}") from exc
+
+
+def status_of(exc: BaseException) -> int | None:
+    """The provider's HTTP status on a failed call, or ``None`` (a timeout, a
+    connection error, anything that never got an answer). The OpenAI SDK under
+    ``ChatOpenAI`` puts it on ``status_code``; ``response.status_code`` is the
+    same number on any error shape that carries a response."""
+    for candidate in (
+        getattr(exc, "status_code", None),
+        getattr(getattr(exc, "response", None), "status_code", None),
+    ):
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            return candidate
+    return None
+
+
+#: Statuses a later attempt may well not get: back-pressure and the provider's
+#: own trouble. Every other status is an answer about the request itself.
+_TRANSIENT_STATUSES = frozenset({408, 429})
+
+
+def _transient(exc: BaseException, status: int | None) -> bool:
+    if status is not None:
+        return status in _TRANSIENT_STATUSES or status >= 500
+    # No answer at all: the SDK's connection/timeout errors (which wrap the
+    # transport's), or a bare socket one.
+    return isinstance(exc, (openai.APIConnectionError, TimeoutError, ConnectionError))
+
+
+def _flagged_by_moderation(exc: BaseException) -> bool:
+    """OpenRouter's moderation 403, read from the parsed error body by the
+    platform's own rule — the one its ``provider_error`` line uses, so what
+    a12 treats as one message's is exactly what never pages."""
+    return is_moderation_refusal(getattr(exc, "body", None))
+
+
 def _ask(model, conversation: list, message_id: str, *, attempt: int) -> str:
     try:
         response = model.invoke(conversation)
-    except Exception as exc:  # noqa: BLE001 — every failure shape is one honest class
-        logger.warning(
-            "a12 %s: model call failed on attempt %d: %s", message_id, attempt, type(exc).__name__
+    except Exception as exc:  # noqa: BLE001 — every failure shape is sorted below
+        status = status_of(exc)
+        flagged = status == 403 and _flagged_by_moderation(exc)
+        refused = status in REFUSAL_STATUSES and not flagged
+        transient = _transient(exc, status)
+        about_request = status is not None and not refused and not flagged and not transient
+        outcome = (
+            "account_refused" if refused else "flagged" if flagged
+            else "request_refused" if about_request else "call_failed" if transient
+            else "call_failed_charged"
         )
-        raise ModelCallFailed(f"The model call failed ({type(exc).__name__}).") from exc
+        logger.warning(
+            "a12 model call failed: message=%s attempt=%d status=%s status_class=%s "
+            "error=%s outcome=%s",
+            message_id, attempt, status if status is not None else "none",
+            f"{status // 100}xx" if status is not None else "none",
+            type(exc).__name__, outcome,
+        )
+        if flagged:
+            raise _Flagged(FLAGGED_REASON) from exc
+        if refused:
+            raise ModelRefused(
+                f"OpenRouter refused the triage model call: {_REFUSAL_WORDS[status]} "
+                f"(HTTP {status}).",
+                status=status,
+            ) from exc
+        if about_request:
+            raise _RefusedRequest(status) from exc
+        detail = f"HTTP {status}" if status is not None else type(exc).__name__
+        raise ModelCallFailed(f"The model call failed ({detail}).", transient=transient) from exc
     usage = getattr(response, "usage_metadata", None) or {}
     if usage:
         logger.info(

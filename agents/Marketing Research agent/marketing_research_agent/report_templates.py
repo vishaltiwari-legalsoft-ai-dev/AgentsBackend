@@ -1859,11 +1859,12 @@ def _is_builtin(version: Mapping[str, Any]) -> bool:
 
 
 def enabled() -> bool:
-    """Kill switch for team report templates, **default off** — the same
-    contract as ``reports.vendor_report_enabled`` (env read per call). Off, the
-    template routes answer 404 after auth, builds ignore any saved template, and
-    a stored report built with one is not rendered through it."""
-    return os.environ.get("MR_REPORT_TEMPLATES", "0").strip().lower() in ("1", "true", "on")
+    """Kill switch for team report templates, **default on** — the same
+    contract as ``reports.vendor_report_enabled`` (env read per call;
+    ``0``/``false``/``off`` disables). Off, the template routes answer 404 after
+    auth, builds ignore any saved template, and a stored report built with one
+    is not rendered through it."""
+    return os.environ.get("MR_REPORT_TEMPLATES", "1").strip().lower() not in ("0", "false", "off")
 
 
 def version_kind(version: Mapping[str, Any] | None) -> str:

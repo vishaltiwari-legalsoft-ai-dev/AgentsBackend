@@ -19,6 +19,7 @@ from app.services import (
     runtime_config,
     storage,
 )
+from app.services.openrouter import log_provider_error
 from graphics_designer_agent import registry
 
 router = APIRouter()
@@ -155,6 +156,7 @@ def test_openrouter_key(_creator: dict = Depends(require_creator)) -> dict:
         )
     except httpx.HTTPError as exc:
         raise HTTPException(502, f"Could not reach OpenRouter: {exc}") from exc
+    log_provider_error(resp.status_code, agent="admin", surface="key_test")
     if resp.status_code == 200:
         data = resp.json().get("data", {})
         return {
