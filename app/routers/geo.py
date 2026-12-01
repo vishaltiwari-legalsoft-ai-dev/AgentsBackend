@@ -9,16 +9,15 @@ data); unknown brand → 404; bad state → 409/422.
 from __future__ import annotations
 
 import datetime as dt
-import hmac
 import logging
 import os
 import time
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Response
 from pydantic import BaseModel, Field
 
-from app.security import get_current_user, require_geo_editor
+from app.security import get_current_user, require_cron_caller, require_geo_editor
 from app.services.run_tracking import CHANGE, CRON, JOB, Activity, ActivityTrail
 from final_geo_agent import (
     geo_compare, geo_engines, geo_history, geo_poll, geo_prompts, geo_runlog,
@@ -989,8 +988,8 @@ def _engine_failures(results: dict[str, dict]) -> str:
     return "; ".join(parts) or "no engine detail"
 
 
-@router.post("/geo/cron/poll")
-def cron_poll(request: Request, response: Response,
+@router.post("/geo/cron/poll", dependencies=[Depends(require_cron_caller("GEO_CRON_KEY"))])
+def cron_poll(response: Response,
               act: Activity = trail.records("cron_poll", "Scheduled AI answer poll",
                                             unit=JOB, actor=CRON)) -> dict:
     """Scheduled, unattended polling — the path that replaces a half-hour of
@@ -1019,12 +1018,6 @@ def cron_poll(request: Request, response: Response,
     Gemini calls all failed still counted as ok here, and the cron answered
     200 for four weeks while that engine's data was missing.
     """
-    expected = os.environ.get("GEO_CRON_KEY", "")
-    if not expected:
-        raise HTTPException(status_code=503, detail="GEO_CRON_KEY not configured")
-    if not hmac.compare_digest(request.headers.get("x-cron-key", ""), expected):
-        raise HTTPException(status_code=403, detail="Bad cron key")
-
     budget = _cron_budget_seconds()
     deadline = time.monotonic() + budget
     results: dict[str, dict] = {}

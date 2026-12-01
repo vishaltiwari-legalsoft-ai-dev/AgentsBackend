@@ -23,14 +23,12 @@ a design for doing it safely from here.
 
 from __future__ import annotations
 
-import hmac
 import logging
-import os
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends
 
-from app.security import require_creator
+from app.security import require_creator, require_cron_caller
 from app.services import cron_registry, provider_balance
 from app.services.run_tracking import silent
 
@@ -83,17 +81,19 @@ def list_cron_jobs(_creator: dict = Depends(require_creator)) -> dict:
 
 #: The env var holding this cron's own shared secret. Its own key, like every
 #: other cron here, so a leaked GEO or inbox key cannot drive it and rotating
-#: one never breaks the other.
+#: one never breaks the other. A Cloud Scheduler OIDC token bound to this URL
+#: is accepted too (``app.security.require_cron_caller``).
 PROVIDER_BALANCE_CRON_KEY_ENV = "PROVIDER_BALANCE_CRON_KEY"
 
 
-@router.post("/cron/provider-balance")
+@router.post("/cron/provider-balance",
+             dependencies=[Depends(require_cron_caller(PROVIDER_BALANCE_CRON_KEY_ENV))])
 @silent(
     "a platform health probe, not agent work: its record is the structured "
     "provider_balance log line the alert policy reads, and a trail row per "
     "probe would count as a usage session on the Home dashboard"
 )
-def provider_balance_check(request: Request) -> dict:
+def provider_balance_check() -> dict:
     """Daily spend guard: OpenRouter usage, Gemini and Serper reachability.
 
     Writes ONE ``provider_balance provider=… level=…`` log line per provider
@@ -103,9 +103,4 @@ def provider_balance_check(request: Request) -> dict:
     visible with the one uncapped key (``level=unknown balance_visible=false``),
     and that configured state must not page.
     """
-    expected = os.environ.get(PROVIDER_BALANCE_CRON_KEY_ENV, "")
-    if not expected:
-        raise HTTPException(status_code=503, detail=f"{PROVIDER_BALANCE_CRON_KEY_ENV} not configured")
-    if not hmac.compare_digest(request.headers.get("x-cron-key", ""), expected):
-        raise HTTPException(status_code=403, detail="Bad cron key")
     return provider_balance.check()

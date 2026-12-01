@@ -6,15 +6,24 @@ socket (the repo-root conftest guards hold untouched).
 from __future__ import annotations
 
 import datetime as _dt
+import json
+import logging
+import time
 from datetime import datetime
 from typing import Any, Callable
 
 import app  # noqa: F401 - side effect: registers agent roots on sys.path
 import httpx as _httpx
 import pytest
+import requests
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+from google.auth import crypt as google_crypt
+from google.auth import jwt as google_jwt
 
+from app import security
 from app.main import app as fastapi_app
 from app.route_inventory import iter_api_routes
 from app.security import get_current_user
@@ -749,3 +758,246 @@ def test_the_cron_endpoint_answers_200_with_the_balance_invisible(providers):
     assert resp.json()["providers"]["serper"]["credits"] == 2500
     for secret in (FAKE_OR_KEY, ENV_OR_KEY):
         assert secret not in resp.text
+
+
+# --------------------------------------------------------------------------- #
+# Who may run a cron — its own key, or a Cloud Scheduler OIDC token
+#
+# Driven through POST /api/cron/provider-balance (its providers are stubbed
+# above), but the guard under test is ``app.security.require_cron_caller``,
+# the one all five crons sit behind. Tokens are signed here with a throwaway
+# RSA key and Google's certificate endpoint is answered by a fake session, so
+# the REAL ``verify_oauth2_token`` checks signature, expiry, issuer and
+# audience — and nothing leaves the machine.
+# --------------------------------------------------------------------------- #
+
+ORIGIN = "https://agentsbackend-test-uc.a.run.app"
+SECOND_ORIGIN = "https://agentsbackend-0000.us-central1.run.app"
+BALANCE_PATH = "/api/cron/provider-balance"
+SCHEDULER_SA = "cron-invoker@test-project.iam.gserviceaccount.com"
+TEST_KID = "test-kid-1"
+
+
+def _throwaway_key() -> tuple[str, str]:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    private_pem = key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()).decode()
+    public_pem = key.public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+    return private_pem, public_pem
+
+
+@pytest.fixture(scope="module")
+def signing_key() -> tuple[str, str]:
+    """The key "Google" signs with: its public half is what the fake cert endpoint serves."""
+    return _throwaway_key()
+
+
+@pytest.fixture(scope="module")
+def foreign_key() -> tuple[str, str]:
+    """Anyone else's key — signs under the right kid, verifies against nothing."""
+    return _throwaway_key()
+
+
+class _CertSession(requests.Session):
+    """Google's certificate endpoint, answered from memory. Counts fetches;
+    ``error`` set makes the next fetch fail the way a network fault does."""
+
+    def __init__(self, certs: dict[str, str]) -> None:
+        super().__init__()
+        self.certs = certs
+        self.fetches = 0
+        self.error: Exception | None = None
+
+    def request(self, method, url, **kwargs):  # noqa: ARG002
+        self.fetches += 1
+        if self.error is not None:
+            raise self.error
+        resp = requests.Response()
+        resp.status_code = 200
+        resp._content = json.dumps(self.certs).encode()
+        resp.headers["Cache-Control"] = "public, max-age=19000, must-revalidate, no-transform"
+        resp.url = url
+        return resp
+
+
+@pytest.fixture()
+def oidc(monkeypatch, signing_key):
+    """OIDC configured for both service URLs; returns ``mint(**claims)``.
+
+    The email allowlist is written in upper case on purpose: an address is
+    not case-sensitive, and the env var is typed by a person.
+    """
+    private_pem, public_pem = signing_key
+    session = _CertSession({TEST_KID: public_pem})
+    monkeypatch.setattr(security, "_CRON_CERT_REQUEST",
+                        security._CachingCertRequest(session=session))
+    monkeypatch.setenv("CRON_OIDC_AUDIENCES", f"{ORIGIN}, {SECOND_ORIGIN}/")
+    monkeypatch.setenv("CRON_OIDC_EMAILS", f"someone@else.example,{SCHEDULER_SA.upper()}")
+    signer = google_crypt.RSASigner.from_string(private_pem, key_id=TEST_KID)
+
+    def mint(**overrides: Any) -> str:
+        now = int(time.time())
+        claims: dict[str, Any] = {
+            "iss": "https://accounts.google.com", "aud": ORIGIN + BALANCE_PATH,
+            "email": SCHEDULER_SA, "email_verified": True, "sub": "1234567890",
+            "iat": now, "exp": now + 3600,
+        }
+        claims.update(overrides)
+        return google_jwt.encode(signer, {k: v for k, v in claims.items() if v is not None}).decode()
+
+    mint.session = session  # type: ignore[attr-defined]
+    return mint
+
+
+def _bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_a_scheduler_token_for_this_url_runs_the_cron(providers, oidc):
+    assert client.post(BALANCE_PATH, headers=_bearer(oidc())).status_code == 200
+    # Either URL Cloud Run answers on, as long as the path is this endpoint's.
+    resp = client.post(BALANCE_PATH, headers=_bearer(oidc(aud=SECOND_ORIGIN + BALANCE_PATH)))
+    assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.parametrize("aud", [
+    ORIGIN,                                   # the bare origin: not bound to this endpoint
+    ORIGIN + "/api/inbox/cron/poll",          # minted for another cron
+    "https://attacker.example" + BALANCE_PATH,
+    "123-abc.apps.googleusercontent.com",     # a sign-in token's audience
+])
+def test_a_token_for_any_other_audience_is_401(providers, oidc, aud):
+    resp = client.post(BALANCE_PATH, headers=_bearer(oidc(aud=aud)))
+    assert resp.status_code == 401, (aud, resp.text)
+
+
+def test_a_token_from_an_unlisted_account_is_403(providers, oidc):
+    resp = client.post(BALANCE_PATH, headers=_bearer(
+        oidc(email="intruder@test-project.iam.gserviceaccount.com")))
+    assert resp.status_code == 403
+
+
+@pytest.mark.parametrize("verified", [False, "false", None])
+def test_an_unverified_email_is_403(providers, oidc, verified):
+    resp = client.post(BALANCE_PATH, headers=_bearer(oidc(email_verified=verified)))
+    assert resp.status_code == 403
+
+
+def test_an_expired_token_is_401(providers, oidc):
+    now = int(time.time())
+    resp = client.post(BALANCE_PATH, headers=_bearer(oidc(iat=now - 7200, exp=now - 3600)))
+    assert resp.status_code == 401
+
+
+def test_a_forged_or_foreign_token_is_401_never_500(providers, oidc, foreign_key):
+    header, _payload, signature = oidc().split(".")
+    now = int(time.time())
+    foreign = google_jwt.encode(
+        google_crypt.RSASigner.from_string(foreign_key[0], key_id=TEST_KID),
+        {"iss": "https://accounts.google.com", "aud": ORIGIN + BALANCE_PATH,
+         "email": SCHEDULER_SA, "email_verified": True, "iat": now, "exp": now + 600}).decode()
+    for token in (
+        f"{header}.{oidc(aud=ORIGIN + '/elsewhere').split('.')[1]}.{signature}",  # payload swapped
+        foreign,                                                          # right kid, wrong key
+        oidc(iss="https://attacker.example"),                             # not Google's issuer
+        "not-a-jwt",
+    ):
+        resp = client.post(BALANCE_PATH, headers=_bearer(token))
+        assert resp.status_code == 401, (token[:20], resp.status_code, resp.text)
+
+
+def test_the_key_still_works_beside_oidc_and_its_refusal_is_unchanged(providers, oidc):
+    assert client.post(BALANCE_PATH, headers={"x-cron-key": BALANCE_CRON_KEY}).status_code == 200
+    assert client.post(BALANCE_PATH).status_code == 403
+    assert client.post(BALANCE_PATH, headers={"x-cron-key": "wrong"}).status_code == 403
+    # Either credential is enough: a good key is not undone by a bad bearer.
+    resp = client.post(BALANCE_PATH, headers={"x-cron-key": BALANCE_CRON_KEY,
+                                              **_bearer("not-a-jwt")})
+    assert resp.status_code == 200
+
+
+def test_a_stray_bearer_changes_nothing_on_a_key_only_deployment(providers, monkeypatch):
+    """OIDC unset (the conftest guard would 500 any certificate fetch): the
+    bearer is never looked at, and the key path answers exactly as before."""
+    monkeypatch.delenv("CRON_OIDC_AUDIENCES", raising=False)
+    monkeypatch.delenv("CRON_OIDC_EMAILS", raising=False)
+    junk = _bearer("eyJhbGciOiJSUzI1NiJ9.e30.c2ln")
+    assert client.post(BALANCE_PATH, headers=junk).status_code == 403
+    assert client.post(BALANCE_PATH, headers={**junk, "x-cron-key": BALANCE_CRON_KEY}).status_code == 200
+
+
+def test_a_non_ascii_key_is_a_403_not_a_500(providers):
+    resp = client.post(BALANCE_PATH, headers={"x-cron-key": "caf\xe9".encode("latin-1")})
+    assert resp.status_code == 403
+
+
+def test_with_nothing_configured_the_cron_is_inert_503_even_for_a_good_token(
+        providers, oidc, monkeypatch):
+    token = oidc()
+    monkeypatch.delenv("PROVIDER_BALANCE_CRON_KEY")
+    monkeypatch.delenv("CRON_OIDC_AUDIENCES")
+    assert client.post(BALANCE_PATH, headers=_bearer(token)).status_code == 503
+    # Half an OIDC configuration is no configuration: still inert, still 503.
+    assert client.post(BALANCE_PATH, headers={**_bearer(token), "x-cron-key": "x"}).status_code == 503
+    monkeypatch.delenv("CRON_OIDC_EMAILS")
+    assert client.post(BALANCE_PATH).status_code == 503
+
+
+def test_an_audience_entry_with_a_path_is_ignored_not_widened(providers, oidc, monkeypatch):
+    """``CRON_OIDC_AUDIENCES`` holds origins. An entry carrying a path is
+    dropped (and logged), never treated as a prefix that admits more."""
+    monkeypatch.setenv("CRON_OIDC_AUDIENCES", f"{ORIGIN}/api")
+    monkeypatch.delenv("PROVIDER_BALANCE_CRON_KEY")
+    assert client.post(BALANCE_PATH, headers=_bearer(oidc())).status_code == 503
+
+
+def test_oidc_alone_admits_a_token_and_asks_for_one_otherwise(providers, oidc, monkeypatch):
+    monkeypatch.delenv("PROVIDER_BALANCE_CRON_KEY")
+    assert client.post(BALANCE_PATH, headers=_bearer(oidc())).status_code == 200
+    assert client.post(BALANCE_PATH).status_code == 401
+    assert client.post(BALANCE_PATH, headers={"x-cron-key": "anything"}).status_code == 401
+
+
+def test_googles_certificates_are_fetched_once_not_per_request(providers, oidc):
+    for _ in range(3):
+        assert client.post(BALANCE_PATH, headers=_bearer(oidc())).status_code == 200
+    # A forged bearer rides the same cache: anonymous callers buy no round trips.
+    assert client.post(BALANCE_PATH, headers=_bearer("not-a-jwt")).status_code == 401
+    assert oidc.session.fetches == 1
+
+
+def test_a_certificate_outage_is_503_not_a_bad_credential(providers, oidc):
+    oidc.session.error = requests.ConnectionError("googleapis unreachable")
+    resp = client.post(BALANCE_PATH, headers=_bearer(oidc()))
+    assert resp.status_code == 503
+    oidc.session.error = None  # and nothing failed was cached
+    assert client.post(BALANCE_PATH, headers=_bearer(oidc())).status_code == 200
+
+
+def test_no_token_reaches_the_log_or_the_response(providers, oidc, caplog):
+    now = int(time.time())
+    tokens = [oidc() + ".extra",                       # google-auth echoes this one in its message
+              oidc(iat=now - 7200, exp=now - 3600),
+              oidc(aud=ORIGIN),
+              oidc(email="intruder@test-project.iam.gserviceaccount.com")]
+    with caplog.at_level(logging.DEBUG):
+        bodies = [client.post(BALANCE_PATH, headers=_bearer(t)).text for t in tokens]
+    logged = caplog.text
+    assert "Wrong number of segments" in logged and "expired" in logged.lower()
+    for token, body in zip(tokens, bodies):
+        for piece in token.split("."):
+            if len(piece) >= 8:
+                assert piece not in logged, "a token segment reached the log"
+                assert piece not in body, "a token segment reached the response"
+
+
+@pytest.mark.parametrize(("cache_control", "seconds"), [
+    ("public, max-age=19000, must-revalidate", 19000),
+    ("max-age=0", 60),            # floored: never a fetch per request
+    ("max-age=9999999", 86400),   # capped: a rotated-out key is not trusted for days
+    ("no-cache", 300),            # no lifetime stated: the short default
+])
+def test_the_certificate_lifetime_is_googles_within_bounds(cache_control, seconds):
+    assert security._cert_cache_seconds({"Cache-Control": cache_control}) == seconds

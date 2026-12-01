@@ -9,7 +9,6 @@ runs, owned by the authenticated user.
 from __future__ import annotations
 
 import hashlib
-import hmac
 import io
 import json
 import logging
@@ -30,7 +29,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.routing import APIRoute
 
-from app.security import get_current_user
+from app.security import get_current_user, require_cron_caller
 from app.services import pdf_renderer
 from app.services.run_tracking import (
     CHANGE, CRON, JOB, OUTPUT, Activity, ActivityTrail, silent,
@@ -1087,14 +1086,15 @@ def _cron_status(response: Response, out: dict, failures: list[str], *, fatal: b
     return out
 
 
-@router.post("/mr/cron/refresh")
-def cron_refresh(request: Request, response: Response,
+@router.post("/mr/cron/refresh", dependencies=[Depends(require_cron_caller("MR_CRON_KEY"))])
+def cron_refresh(response: Response,
                  act: Activity = trail.records("cron_refresh", "Scheduled MR refresh",
                                                unit=JOB, actor=CRON)):
     """Scheduled full refresh: sheet pull + daily snapshot capture + GCS export.
 
-    Authenticated by the MR_CRON_KEY shared secret (Cloud Scheduler can't hold a
-    Firebase user session). The pull runs for MR_CRON_USER_ID's workspace — and
+    Authenticated by the MR_CRON_KEY shared secret or a Cloud Scheduler OIDC
+    token bound to this URL (``require_cron_caller``) — Cloud Scheduler can't
+    hold a Firebase user session. The pull runs for MR_CRON_USER_ID's workspace — and
     since 2026-08-21 that means it also evaluates red flags against THAT
     workspace's targets, because the runs it writes are stamped with that
     user_id. Since the shared workspace, every signed-in member reads those same
@@ -1111,12 +1111,6 @@ def cron_refresh(request: Request, response: Response,
 
     Reports 200/207/502 per :func:`_cron_status` — a refresh where every stage
     failed is never a 200."""
-    key = os.environ.get("MR_CRON_KEY", "")
-    if not key:
-        raise HTTPException(503, "MR_CRON_KEY not configured on this deployment")
-    if not hmac.compare_digest(request.headers.get("x-cron-key", ""), key):
-        raise HTTPException(403, "bad cron key")
-
     today = date.today()
     out: dict = {"date": today.isoformat()}
     failures: list[str] = []

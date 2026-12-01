@@ -1,7 +1,7 @@
 # backend/conftest.py
 """Repo-root test guards — apply to EVERY test in this repo.
 
-Five protections, born from real incidents. The MR suite's conftest records the
+Six protections, born from real incidents. The MR suite's conftest records the
 first one (a targets test wrote its fixture into the live ``mr_config/targets``
 doc); the GD suite supplied the second (``test_mirror_to_gcs_noop_without_gcs``
 asserts "no GCS in tests" but was uploading its fixtures to the live
@@ -22,10 +22,13 @@ reference-library bucket, because nothing stopped it):
 5. The DataForSEO credential reads empty, so the GEO agent's two Google SERP
    engines report themselves unconfigured instead of buying live, billed SERP
    calls.
+6. The cron OIDC verifier's certificate fetch raises, so a test that reaches
+   it without stubbing fails loudly instead of calling googleapis.com.
 
-3, 4 and 5 follow the same rule as 2: a test that legitimately exercises those
+3, 4, 5 and 6 follow the same rule as 2: a test that legitimately exercises those
 paths monkeypatches its own module-level seam (``suggestions._get_llm``,
-``qa_brain._analyze``, ``storage.is_configured``, …) and that override wins.
+``qa_brain._analyze``, ``storage.is_configured``,
+``security._CRON_CERT_REQUEST``, …) and that override wins.
 """
 import os
 
@@ -134,6 +137,37 @@ def _no_live_gcs(monkeypatch):
         return
 
     monkeypatch.setattr(storage, "is_configured", lambda: False)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _no_live_google_certs(monkeypatch):
+    """Guard #6: the cron OIDC verifier's transport refuses to open a socket.
+
+    ``verify_oauth2_token`` fetches Google's signing certificates before it
+    even parses the token, so any test that sends a bearer to a cron route with
+    ``CRON_OIDC_*`` set would otherwise reach googleapis.com. Tests that drive
+    the verifier install their own transport (a fake certificate session) or
+    stub the verifier; that override wins.
+    """
+    try:
+        import requests
+
+        from app import security
+    except ImportError:
+        yield
+        return
+
+    class _BlockedSession(requests.Session):
+        def request(self, *args, **kwargs):  # noqa: ARG002
+            raise RuntimeError(
+                "Google certificate fetch blocked in tests — install a fake "
+                "app.security._CRON_CERT_REQUEST or stub the verifier."
+            )
+
+    monkeypatch.setattr(
+        security, "_CRON_CERT_REQUEST", security._CachingCertRequest(session=_BlockedSession())
+    )
     yield
 
 
