@@ -124,11 +124,16 @@ def test_a_missing_or_malformed_key_is_named_before_anything_is_stored(monkeypat
         gmail_oauth.seal("anything")
 
 
-def test_a_token_sealed_under_a_rotated_key_reads_as_revoked(monkeypatch, token_key):
+def test_a_token_sealed_under_a_rotated_key_is_unreadable_not_revoked(monkeypatch, token_key, caplog):
+    """A wrong INBOX_TOKEN_KEY is this server's mistake, not Google's answer:
+    it must never mark a connection revoked (which deletes the sealed token
+    for good). Restoring the key restores the connection."""
     sealed = gmail_oauth.seal("1//refresh")
     monkeypatch.setattr(settings, "inbox_token_key", Fernet.generate_key().decode(), raising=False)
-    with pytest.raises(RevokedGrant, match="connect again"):
+    with pytest.raises(gmail_oauth.SealedTokenUnreadable, match="Nothing was disconnected") as caught:
         gmail_oauth.open_(sealed)
+    assert isinstance(caught.value, TokenRefreshFailed) and not isinstance(caught.value, RevokedGrant)
+    assert "1//refresh" not in caplog.text
 
 
 # --------------------------------------------------------------------------- #
@@ -808,3 +813,75 @@ def test_no_retry_log_line_or_failure_sentence_carries_the_request_url(caplog):
     assert len(retries) == 2 and all("(HTTP 503 (GET))" in line for line in retries)
     for leak in ("18c0ffee", "googleapis", "users/me"):
         assert leak not in caplog.text and leak not in str(caught.value)
+
+
+
+# --------------------------------------------------------------------------- #
+# Pinned 2026-12-01: only Google's own ``invalid_grant`` for a reason that is
+# not its re-authentication policy ends a connection. A timeout, a 5xx, a
+# wrong client, Workspace reauth (``invalid_rapt``) are retryable failures
+# that keep the token. Every revoke decision logs Google's code — two prod
+# connections were marked revoked on 11-30/12-01 and no log said why.
+# --------------------------------------------------------------------------- #
+
+def _refresh_error(body: dict | str, *, retryable: bool = False):
+    from google.auth.exceptions import RefreshError
+
+    if isinstance(body, str):
+        return RefreshError(body, retryable=retryable)
+    return RefreshError(f"{body.get('error')}: {body.get('error_description')}", body, retryable=retryable)
+
+
+def test_a_genuine_invalid_grant_is_revoked_and_says_googles_code(monkeypatch, caplog):
+    import logging
+
+    monkeypatch.delenv("INBOX_OFFLINE", raising=False)
+    body = {"error": "invalid_grant", "error_description": "Token has been expired or revoked."}
+    with caplog.at_level(logging.WARNING, logger="agentos.inbox.oauth"):
+        with pytest.raises(RevokedGrant, match="connect again") as caught:
+            gmail_oauth.refresh(_Creds(_refresh_error(body)))
+    assert caught.value.google_error == "invalid_grant/Token has been expired or revoked."
+    line = next(r.getMessage() for r in caplog.records if "marked revoked" in r.getMessage())
+    assert "error=invalid_grant" in line and "Token has been expired or revoked." in line
+
+
+@pytest.mark.parametrize("body", [
+    {"error": "invalid_grant", "error_subtype": "invalid_rapt",
+     "error_description": "reauth related error (invalid_rapt)"},
+    {"error": "invalid_grant", "error_description": "reauth related error (invalid_rapt)"},
+])
+def test_workspace_reauth_is_not_a_revoked_grant(body, monkeypatch, caplog):
+    import logging
+
+    monkeypatch.delenv("INBOX_OFFLINE", raising=False)
+    with caplog.at_level(logging.WARNING, logger="agentos.inbox.oauth"):
+        with pytest.raises(TokenRefreshFailed, match="sign in again") as caught:
+            gmail_oauth.refresh(_Creds(_refresh_error(body)))
+    assert not isinstance(caught.value, RevokedGrant)
+    assert "error=invalid_grant" in caplog.text and "marked revoked" not in caplog.text
+
+
+@pytest.mark.parametrize("error", [
+    "timeout", "5xx", "invalid_client", "unparsed",
+])
+def test_transport_errors_5xx_and_a_wrong_client_stay_retryable(error, monkeypatch):
+    from google.auth.exceptions import TransportError
+
+    monkeypatch.delenv("INBOX_OFFLINE", raising=False)
+    raised = {
+        "timeout": TransportError("HTTPSConnectionPool: Read timed out. (read timeout=10)"),
+        "5xx": _refresh_error({"error": "internal_failure", "error_description": "Backend Error"},
+                              retryable=True),
+        "invalid_client": _refresh_error({"error": "invalid_client", "error_description": "Unauthorized"}),
+        "unparsed": _refresh_error("<html>502 Bad Gateway</html>"),
+    }[error]
+    with pytest.raises(TokenRefreshFailed) as caught:
+        gmail_oauth.refresh(_Creds(raised))
+    assert not isinstance(caught.value, RevokedGrant)
+
+
+def test_a_retryable_invalid_grant_is_not_a_revoke(monkeypatch):
+    monkeypatch.delenv("INBOX_OFFLINE", raising=False)
+    body = {"error": "invalid_grant", "error_description": "Bad Request"}
+    with pytest.raises(TokenRefreshFailed):
+        gmail_oauth.refresh(_Creds(_refresh_error(body, retryable=True)))
