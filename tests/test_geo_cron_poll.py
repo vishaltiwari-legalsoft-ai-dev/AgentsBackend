@@ -267,8 +267,10 @@ def test_budget_is_env_tunable_and_clamped(client, monkeypatch):
     client.post("/api/geo/cron/poll", headers={"x-cron-key": CRON_KEY})
 
     # clamped, never an unbounded request. The brand gets what is LEFT of the
-    # fire's budget, so this is "at most the ceiling", not "exactly" it.
-    assert 1700.0 < calls[0][1] <= 1800.0
+    # fire's budget, so this is "at most the ceiling", not "exactly" it. The
+    # route computes it as (now + budget) - now, which can round a hair above
+    # the budget when the clock has not ticked in between; hence the tolerance.
+    assert 1700.0 < calls[0][1] <= 1800.0 + 1e-6
 
 
 def test_a_junk_budget_falls_back_to_the_default(client, monkeypatch):
@@ -280,7 +282,7 @@ def test_a_junk_budget_falls_back_to_the_default(client, monkeypatch):
     client.post("/api/geo/cron/poll", headers={"x-cron-key": CRON_KEY})
 
     default = geo_poll.DEFAULT_CRON_BUDGET_SECONDS
-    assert default - 10 < calls[0][1] <= default
+    assert default - 10 < calls[0][1] <= default + 1e-6
 
 
 # --------------------------------------------------- one request, one budget
