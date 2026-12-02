@@ -109,12 +109,12 @@ def profile(service) -> dict:
 
 
 def _list_pairs(
-    service, *, label: str, what: str, after_epoch: int, page_token: str | None,
+    service, *, label: str | None, what: str, after_epoch: int, page_token: str | None,
     max_results: int,
 ) -> tuple[list[tuple[str, str]], str | None, int]:
-    """One page of ``(message id, thread id)`` under ``label``, newer than
-    ``after_epoch`` (seconds), newest first, with ``(next_page_token,
-    result_size_estimate)``.
+    """One page of ``(message id, thread id)`` under ``label`` (``None``: all
+    mail but Spam and Trash), newer than ``after_epoch`` (seconds), newest
+    first, with ``(next_page_token, result_size_estimate)``.
 
     The listing already carries ``threadId`` on every entry — this is the one
     Gmail read that answers "which thread is this message in?" in bulk, at up
@@ -124,7 +124,7 @@ def _list_pairs(
     data = _run(
         service.users().messages().list(
             userId="me",
-            labelIds=[label],
+            labelIds=[label] if label else None,
             q=f"after:{int(after_epoch)}",
             maxResults=max(1, min(int(max_results), 500)),
             pageToken=page_token or None,
@@ -145,6 +145,20 @@ def list_inbox_pairs(
     Spam and Trash. See :func:`_list_pairs`."""
     return _list_pairs(
         service, label=INBOX_LABEL, what="inbox listing", after_epoch=after_epoch,
+        page_token=page_token, max_results=max_results,
+    )
+
+
+def list_mail_pairs(
+    service, *, after_epoch: int, page_token: str | None = None,
+    max_results: int = LIST_THREAD_PAGE_MAX,
+) -> tuple[list[tuple[str, str]], str | None, int]:
+    """The same page over everything but Spam and Trash, archived mail
+    included: which thread is each row of the sheet in, for the rows she has
+    archived since too. Ids and thread ids only, and the caller keeps only
+    those of rows that are already on her sheet."""
+    return _list_pairs(
+        service, label=None, what="mail listing", after_epoch=after_epoch,
         page_token=page_token, max_results=max_results,
     )
 

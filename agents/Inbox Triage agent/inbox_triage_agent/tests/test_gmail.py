@@ -365,6 +365,15 @@ def test_the_listing_carries_the_thread_id_which_is_what_the_backfill_reads():
     assert ids == ["m3", "m2", "m1"], "the mail passes see the same page without the threads"
 
 
+def test_the_thread_walk_lists_archived_mail_too_and_reads_no_content():
+    gmail = FakeGmail()
+    gmail.list_pages = [{"messages": [{"id": "m1", "threadId": "t1"}], "resultSizeEstimate": 1}]
+    assert gmail_client.list_mail_pairs(gmail, after_epoch=1_700_000_000) == ([("m1", "t1")], None, 1)
+    _, kw = gmail.calls[-1]
+    assert kw["labelIds"] is None, "no label: everything but Spam and Trash (Gmail's default)"
+    assert kw["q"] == "after:1700000000" and kw["maxResults"] == 500 and "format" not in kw
+
+
 def test_the_sent_listing_asks_for_the_sent_label_and_nothing_else():
     gmail = FakeGmail()
     gmail.list_pages = [{"messages": [{"id": "s1", "threadId": "t1"}], "resultSizeEstimate": 1}]

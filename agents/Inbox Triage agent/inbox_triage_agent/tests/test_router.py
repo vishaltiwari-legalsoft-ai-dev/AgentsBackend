@@ -1118,7 +1118,7 @@ def world(monkeypatch):
     monkeypatch.setattr(gmail_oauth, "refresh", lambda creds: None)
     monkeypatch.setattr(gmail_client, "service", lambda creds: creds)  # the service is the user id
     for name in ("profile", "history_since", "list_inbox", "list_inbox_pairs",
-                 "list_sent_pairs", "stamp", "fetch"):
+                 "list_mail_pairs", "list_sent_pairs", "stamp", "fetch"):
         monkeypatch.setattr(gmail_client, name,
                             lambda svc, *a, _n=name, **k: getattr(boxes[svc], _n)(svc, *a, **k))
     monkeypatch.setattr(sheet_writer, "service", lambda: "sheets-service")

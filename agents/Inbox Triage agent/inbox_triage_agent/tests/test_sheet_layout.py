@@ -402,6 +402,8 @@ def test_a_thread_silent_for_a_month_is_closed_whatever_its_rows_say():
 def test_messages_with_no_thread_id_yet_are_counted_not_guessed_into_a_process():
     tree = wt.build([_msg("a", thread=""), _msg("b", thread="t1")], today=WT_TODAY)
     assert tree.untagged == 1 and [p.thread_id for p in tree.processes] == ["t1"]
+    copied = wt.build([_msg("a", thread=""), _msg("a", thread="")], today=WT_TODAY)
+    assert copied.untagged == 1, "a row she copied is one message, as the walk that looks for it counts"
 
 
 def test_what_needs_chasing_sorts_to_the_top_then_deadlines_then_the_longest_ignored():
