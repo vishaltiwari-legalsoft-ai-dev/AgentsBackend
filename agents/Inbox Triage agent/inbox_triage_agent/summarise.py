@@ -129,29 +129,65 @@ class _Flagged(RuntimeError):
 
 def build_llm():
     """The model for one fire, built once and reused for every message."""
-    refuse_if_offline("The triage model")
+    return build_fast_llm(
+        what="The triage model", timeout=OPENROUTER_TIMEOUT_SECONDS, max_tokens=triage.MAX_TOKENS,
+    )
+
+
+def build_fast_llm(*, what: str, timeout: float, max_tokens: int, max_retries: int | None = None):
+    """a12's model slot — the fast slot resolved for ``agent_id="a12"``, so an
+    Agent Config override (per agent, then global, in Firestore
+    ``app_config/global``) beats the code default — with a caller's own
+    deadline and an explicit ``max_tokens``. Every a12 model call is built
+    here: the triage (:func:`build_llm`) and the daily plan
+    (``daily_plan.build_llm``). Raises :class:`InboxOffline` under
+    ``INBOX_OFFLINE=1`` and :class:`ModelUnavailable` with no key.
+
+    ``max_retries`` ``None`` keeps ``get_llm``'s client retries (2) — the
+    triage's behaviour, unchanged. A caller with its own attempt schedule
+    passes ``0``: the OpenAI client otherwise sleeps out a provider's
+    Retry-After before each of its retries, which can outlast a cron fire."""
+    refuse_if_offline(what)
     try:
         llm = get_llm(
             temperature=triage.TEMPERATURE,
             fast=True,
             agent_id=AGENT_ID,
-            timeout=OPENROUTER_TIMEOUT_SECONDS,
-            max_tokens=triage.MAX_TOKENS,
+            timeout=timeout,
+            max_tokens=max_tokens,
         )
     except RuntimeError as exc:  # runtime_config.require: the key is missing
         raise ModelUnavailable(str(exc)) from exc
-    return _with_explicit_max_tokens(llm)
+    llm = _with_explicit_max_tokens(llm, max_tokens)
+    return llm if max_retries is None else _with_max_retries(llm, max_retries)
 
 
-def _with_explicit_max_tokens(llm):
+def _with_max_retries(llm, max_retries: int):
+    """``get_llm`` builds the OpenAI clients with ``max_retries=2`` and takes
+    no override, so the clients it built are re-derived with the OpenAI SDK's
+    own ``with_options`` (same HTTP client, same key, same base URL) and the
+    model's field is set to match. Anything without clients (a test double)
+    is returned as it came."""
+    for root, resource in (("root_client", "client"), ("root_async_client", "async_client")):
+        client = getattr(llm, root, None)
+        if client is not None:
+            client = client.with_options(max_retries=max_retries)
+            setattr(llm, root, client)
+            setattr(llm, resource, client.chat.completions)
+    if hasattr(llm, "max_retries"):
+        llm.max_retries = max_retries
+    return llm
+
+
+def _with_explicit_max_tokens(llm, max_tokens: int = triage.MAX_TOKENS):
     """``ChatOpenAI`` sends the cap as ``max_completion_tokens`` only. a12 also
     sends ``max_tokens`` (the parameter OpenRouter documents), so the provider
-    reserves credit for a ~1000-token reply rather than the model's maximum —
-    the reservation behind the low-balance 402. The reasoning effort already
-    in ``extra_body`` is kept. Anything without ``extra_body`` (a test double)
-    is returned as it came."""
+    reserves credit for a reply of the caller's size rather than the model's
+    maximum — the reservation behind the low-balance 402. The reasoning effort
+    already in ``extra_body`` is kept. Anything without ``extra_body`` (a test
+    double) is returned as it came."""
     if hasattr(llm, "extra_body"):
-        llm.extra_body = {**(llm.extra_body or {}), "max_tokens": triage.MAX_TOKENS}
+        llm.extra_body = {**(llm.extra_body or {}), "max_tokens": max_tokens}
     return llm
 
 
@@ -254,6 +290,22 @@ def _flagged_by_moderation(exc: BaseException) -> bool:
     platform's own rule — the one its ``provider_error`` line uses, so what
     a12 treats as one message's is exactly what never pages."""
     return is_moderation_refusal(getattr(exc, "body", None))
+
+
+#: The same call and the same failure rules, for the other a12 module that
+#: talks to the model (``daily_plan``): one classification of 401/402/403,
+#: moderation, other 4xx and transient failures, not two that can drift.
+Flagged = _Flagged
+RefusedRequest = _RefusedRequest
+REFUSAL_WORDS = _REFUSAL_WORDS
+
+
+def call_model(model, conversation: list, label: str, *, attempt: int = 1) -> str:
+    """One model call through :func:`_ask`. ``label`` stands where a message id
+    stands in the log line (never content). Raises :class:`ModelRefused`,
+    :class:`Flagged`, :class:`RefusedRequest` or :class:`ModelCallFailed`
+    exactly as a triage call would."""
+    return _ask(model, conversation, label, attempt=attempt)
 
 
 def _ask(model, conversation: list, message_id: str, *, attempt: int) -> str:

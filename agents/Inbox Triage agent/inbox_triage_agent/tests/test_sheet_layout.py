@@ -252,6 +252,20 @@ def test_direction_is_address_only_a_display_name_is_not_identity():
     assert wt.sent_by("her@firm.com", "") is False, "no connected address is not a yes"
 
 
+@pytest.mark.parametrize("header", [
+    f'"Boss <{HERS}>" <impostor@elsewhere.com>',
+    f'<{HERS}> impostor@elsewhere.com',
+    f'"x <{HERS}>" impostor@elsewhere.com',
+])
+def test_an_address_hidden_in_the_display_name_is_never_read_as_hers(header):
+    """Security F3: the address is the bracketed group at the END of the
+    header. Reading the first one let a stranger's mail, with her address in
+    its display name, count as mail she sent — flipping who owes the reply."""
+    assert wt.sent_by(header, HERS) is False
+    assert wt.email_address(f'"A <b> C" <a@z.test>') == "a@z.test"
+    assert wt.email_address("Her Name <Her@Firm.com>  ") == "her@firm.com", "trailing space is fine"
+
+
 def test_the_type_is_the_most_demanding_category_in_the_thread():
     process = _one(
         _msg("a", category="fyi"), _msg("b", category="notification"),
@@ -614,6 +628,82 @@ def test_when_everything_fits_nothing_about_the_tab_changes():
     tree = wt.build(messages, today=WT_TODAY)
     assert len(tree.processes) == tree.total == 200
     assert [p.chasing for p in tree.processes] == [True] * 120 + [False] * 80
+
+
+def _fyis(count: int) -> list:
+    """Mail that asks nothing, 1 to 28 days old: the Worktree calls all but the newest Overdue reply."""
+    return [
+        _msg(f"f{i}", thread=f"fyi-{i:03d}", subject=f"Note {i:03d}", category="fyi", action=None,
+             days_ago=1 + i % 28)
+        for i in range(count)
+    ]
+
+
+def test_a_thread_asks_something_when_it_has_an_open_next_action_or_an_open_due_date():
+    nothing = _msg(category="fyi", action=sl.NO_ACTION, days_ago=9)
+    assert _one(nothing).status == wt.STATUS_OVERDUE_REPLY and not _one(nothing).asks
+    assert _one(_msg(days_ago=9)).asks
+    assert _one(_msg(action=None, deadline="2026-09-30")).asks, "a due date alone"
+    done = _msg("a", deadline="2026-09-30", status="Done", days_ago=2)
+    assert not _one(done, _msg("b", action=None)).asks, "what she marked Done asks nothing any more"
+
+
+def test_what_asks_something_of_her_gets_a_row_before_what_only_went_quiet():
+    """400 FYIs and five asks, four of them too old for the newest fifty and too new for the longest-ignored."""
+    asks = [_msg(f"a{d}", thread=f"ask-{d:02d}", subject=f"Ask {d}", days_ago=d) for d in (4, 6, 8, 13)]
+    asks.append(_msg("a10", thread="ask-10", subject="Ask 10", action=None, deadline="2026-10-20", days_ago=10))
+    tree = wt.build(_fyis(400) + asks, today=WT_TODAY)
+    assert tree.total == 405 and len(tree.processes) == wt.MAX_PROCESSES
+    shown = {p.thread_id: p for p in tree.processes}
+    assert {t for t in shown if t.startswith("ask-")} == {"ask-04", "ask-06", "ask-08", "ask-10", "ask-13"}
+    newest = sorted(tree.all_open, key=wt.Process.recency_key)[:wt.RECENT_RESERVED]
+    assert {p.thread_id for p in newest} <= set(shown), "the newest keep their reserved rows"
+    others = [p for p in tree.processes if not p.asks and p not in newest]
+    assert len(others) == 146 and min(p.waiting_days for p in others) >= 18, "the rest: the longest quiet, as before"
+    assert tree.processes == sorted(tree.processes, key=wt.Process.sort_key), "the order on the tab is unchanged"
+
+
+def test_a_full_tab_with_nothing_on_it_that_asks_means_nothing_open_asks():
+    """What makes the Dashboard's "No one is waiting on a reply from you" true of a full tab."""
+    for asking in (0, 1, 5):
+        asks = [_msg(f"a{i}", thread=f"ask-{i}", days_ago=8 + i) for i in range(asking)]
+        tree = wt.build(_fyis(400) + asks, today=WT_TODAY)
+        assert len(tree.processes) == wt.MAX_PROCESSES
+        assert sum(p.asks for p in tree.processes) == sum(p.asks for p in tree.all_open) == asking
+
+
+def test_what_waits_on_her_gets_a_row_before_chases_that_still_carry_an_open_action():
+    """She answered 160 requests and never marked them Done: all asks, all older than the five she owes."""
+    chases = [
+        _msg(f"c{i}", thread=f"chase-{i:03d}", subject=f"Chase {i:03d}", days_ago=10 + i % 18, from_me=True)
+        for i in range(160)
+    ]
+    newest = [
+        _msg(f"n{i}", thread=f"new-{i:02d}", subject=f"New {i:02d}", category="fyi", action=None, days_ago=1 + i % 3)
+        for i in range(60)
+    ]
+    owed = [_msg(f"a{d}", thread=f"ask-{d}", subject=f"Ask {d}", days_ago=d) for d in (5, 6, 7, 8, 9)]
+    tree = wt.build(chases + newest + owed, today=WT_TODAY)
+    assert len(tree.processes) == wt.MAX_PROCESSES
+    assert {p.thread_id for p in tree.processes if p.thread_id.startswith("ask-")} == {
+        "ask-5", "ask-6", "ask-7", "ask-8", "ask-9"}
+    kept = [p for p in tree.processes if p.status == wt.STATUS_CHASING]
+    by_order = sorted((p for p in tree.all_open if p.status == wt.STATUS_CHASING), key=wt.Process.sort_key)
+    assert kept == by_order[:145], "the chases that stay are the longest quiet, as before"
+    assert tree.processes == sorted(tree.processes, key=wt.Process.sort_key)
+
+
+def test_up_to_two_hundred_threads_the_tab_is_byte_for_byte_every_thread_in_its_order():
+    mixed = _fyis(120) + [
+        _msg(f"a{i}", thread=f"ask-{i:02d}", subject=f"Ask {i}", days_ago=i % 12, from_me=i % 3 == 0,
+             deadline="2026-09-25" if i % 4 == 0 else None)
+        for i in range(80)
+    ]
+    tree = wt.build(mixed, today=WT_TODAY)
+    assert len(tree.processes) == tree.total == wt.MAX_PROCESSES
+    in_order = sorted(tree.all_open, key=wt.Process.sort_key)
+    assert [wt.values(p) for p in tree.processes] == [wt.values(p) for p in in_order]
+    assert not tree.processes[0].asks, "an old FYI alarm still leads the tab: only who gets a row changed"
 
 
 def test_a_thread_whose_date_could_not_be_read_never_takes_a_reserved_row():

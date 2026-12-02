@@ -6,10 +6,13 @@ socket (the repo-root conftest guards hold untouched).
 from __future__ import annotations
 
 import datetime as _dt
+import importlib.util
 import json
 import logging
+import sys
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable
 
 import app  # noqa: F401 - side effect: registers agent roots on sys.path
@@ -1001,3 +1004,185 @@ def test_no_token_reaches_the_log_or_the_response(providers, oidc, caplog):
 ])
 def test_the_certificate_lifetime_is_googles_within_bounds(cache_control, seconds):
     assert security._cert_cache_seconds({"Cache-Control": cache_control}) == seconds
+
+
+# --------------------------------------------------------------------------- #
+# The script that writes the jobs — scripts/scheduler_job.py
+#
+# Since 2026-12-01 every live job sends ONLY an OIDC token: no X-Cron-Key
+# header, audience = the job's own URI. The script that creates them must
+# write that same shape, or re-running it puts the shared key back on the
+# wire. Cloud Scheduler's REST API is a fake session: no credential is
+# resolved and nothing leaves the machine.
+# --------------------------------------------------------------------------- #
+
+SCHEDULER_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "scheduler_job.py"
+JOB_NAME = "provider-balance-daily"
+JOB_URI = ORIGIN + BALANCE_PATH
+LIVE_HEADERS = {"Content-Type": "application/json", "User-Agent": "Google-Cloud-Scheduler"}
+
+
+@pytest.fixture(scope="module")
+def sj():
+    """The script as a module. Loading it puts ``scripts/`` on ``sys.path`` (to
+    find ``repair_invoker_flag``); that is undone so no other test sees it."""
+    saved = list(sys.path)
+    spec = importlib.util.spec_from_file_location("scheduler_job_under_test", SCHEDULER_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path[:] = saved
+    return module
+
+
+def _http(status: int, body: Any = None) -> requests.Response:
+    resp = requests.Response()
+    resp.status_code = status
+    resp._content = json.dumps({} if body is None else body).encode()
+    return resp
+
+
+class _SchedulerApi:
+    """Cloud Scheduler's jobs API, answered from memory. A GET returns ``live``
+    (None: 404); writes answer ``answer``. Records ``(method, url, json)`` and
+    asserts every call states its deadline."""
+
+    def __init__(self, live: dict[str, Any] | None) -> None:
+        self.live = live
+        self.calls: list[tuple[str, str, Any]] = []
+        self.answer = _http(200, {"state": "ENABLED", "scheduleTime": "2026-12-03T03:30:00Z"})
+
+    def _record(self, method: str, url: str, body: Any, timeout: Any) -> requests.Response:
+        assert timeout, f"{method} {url} states no deadline"
+        self.calls.append((method, url, body))
+        if method == "GET":
+            return _http(200, self.live) if self.live is not None else _http(404)
+        return self.answer
+
+    def get(self, url, timeout=None):
+        return self._record("GET", url, None, timeout)
+
+    def post(self, url, json=None, timeout=None):  # noqa: A002 - requests' own name
+        return self._record("POST", url, json, timeout)
+
+    def patch(self, url, json=None, timeout=None):  # noqa: A002
+        return self._record("PATCH", url, json, timeout)
+
+    def delete(self, url, timeout=None):
+        return self._record("DELETE", url, None, timeout)
+
+
+@pytest.fixture()
+def scheduler(monkeypatch, sj) -> Callable[..., _SchedulerApi]:
+    def _install(live: dict[str, Any] | None = None) -> _SchedulerApi:
+        api = _SchedulerApi(live)
+        monkeypatch.setattr(sj, "_session", lambda: api)
+        return api
+    return _install
+
+
+def _legacy_live_job(**target: Any) -> dict[str, Any]:
+    """A job as it was before 2026-12-01: the shared key in a header, no token."""
+    return {
+        "name": f"projects/p/locations/r/jobs/{JOB_NAME}", "state": "ENABLED",
+        "httpTarget": {"uri": JOB_URI, "httpMethod": "POST",
+                       "headers": {**LIVE_HEADERS, "X-Cron-Key": "old-shared-key-not-real"},
+                       **target},
+    }
+
+
+def test_the_job_body_carries_an_oidc_token_for_its_own_url_and_no_key(sj):
+    body = sj.job_body(JOB_NAME, JOB_URI, SCHEDULER_SA, description="d",
+                       schedule="0 9 * * *", tz="Asia/Kolkata", deadline="300s")
+    target = body["httpTarget"]
+    assert target["oidcToken"] == {"serviceAccountEmail": SCHEDULER_SA, "audience": JOB_URI}
+    assert target["oidcToken"]["audience"] == target["uri"]
+    assert target["headers"] == LIVE_HEADERS
+    assert "x-cron-key" not in {name.lower() for name in target["headers"]}
+    assert sj.DEFAULT_SERVICE_ACCOUNT == f"cron-invoker@{sj.PROJECT}.iam.gserviceaccount.com"
+
+
+def test_a_job_the_script_writes_is_admitted_by_the_cron_guard_without_a_key(sj, providers, oidc):
+    """End to end against the real guard: the token Scheduler would mint for
+    this job body, sent with exactly the job's headers, runs the cron."""
+    target = sj.job_body(JOB_NAME, JOB_URI, SCHEDULER_SA, description="d",
+                         schedule="0 9 * * *", tz="Asia/Kolkata", deadline="300s")["httpTarget"]
+    token = oidc(aud=target["oidcToken"]["audience"],
+                 email=target["oidcToken"]["serviceAccountEmail"])
+    resp = client.post(BALANCE_PATH, headers={**target["headers"], **_bearer(token)})
+    assert resp.status_code == 200, resp.text
+    # And the job's headers alone, without the token, are refused: no key rides along.
+    assert client.post(BALANCE_PATH, headers=target["headers"]).status_code == 403
+
+
+def test_create_dry_runs_by_default_and_posts_the_oidc_body_on_apply(sj, scheduler):
+    api = scheduler()
+    sj.main([JOB_NAME, "--url", JOB_URI])
+    assert [call[0] for call in api.calls] == ["GET"], "a dry run wrote something"
+
+    sj.main([JOB_NAME, "--url", JOB_URI, "--apply"])
+    method, url, body = api.calls[-1]
+    assert (method, url) == ("POST", sj.JOBS)
+    assert body["httpTarget"]["oidcToken"] == {
+        "serviceAccountEmail": sj.DEFAULT_SERVICE_ACCOUNT, "audience": JOB_URI}
+    assert body["httpTarget"]["headers"] == LIVE_HEADERS
+
+
+def test_patch_auth_replaces_only_headers_and_token_and_drops_the_key(sj, scheduler, capsys):
+    api = scheduler(_legacy_live_job())
+    sj.main([JOB_NAME, "--patch-auth", "--apply"])
+    method, url, body = api.calls[-1]
+    assert method == "PATCH"
+    assert url == f"{sj.JOBS}/{JOB_NAME}?updateMask=httpTarget.headers,httpTarget.oidcToken"
+    assert body == {"httpTarget": {
+        "headers": LIVE_HEADERS,
+        "oidcToken": {"serviceAccountEmail": sj.DEFAULT_SERVICE_ACCOUNT, "audience": JOB_URI},
+    }}
+    assert "old-shared-key-not-real" not in capsys.readouterr().out
+
+    # A job already in that shape is left alone: read, compared, not written.
+    api = scheduler(_legacy_live_job(**body["httpTarget"]))
+    sj.main([JOB_NAME, "--patch-auth", "--apply"])
+    assert [call[0] for call in api.calls] == ["GET"]
+
+    # The credential patch never moves a job to another target.
+    api = scheduler(_legacy_live_job())
+    with pytest.raises(SystemExit):
+        sj.main([JOB_NAME, "--patch-auth", "--url", ORIGIN + "/api/inbox/cron/poll", "--apply"])
+    assert [call[0] for call in api.calls] == ["GET"]
+
+
+def test_the_legacy_key_is_opt_in_and_never_printed(sj, scheduler, monkeypatch, capsys):
+    secret = "staging-cron-key-not-a-real-value-0123"
+    monkeypatch.setenv("SCHEDULER_TEST_CRON_KEY", secret)
+    api = scheduler()
+    # An error that echoes the request back must not echo the key with it.
+    api.answer = _http(400, {"error": {"message": f"bad header value {secret}"}})
+    sj.main([JOB_NAME, "--url", JOB_URI, "--legacy-cron-key-env", "SCHEDULER_TEST_CRON_KEY",
+             "--apply"])
+    target = api.calls[-1][2]["httpTarget"]
+    assert target["headers"] == {**LIVE_HEADERS, "X-Cron-Key": secret}
+    assert target["oidcToken"]["audience"] == JOB_URI, "the token rides along beside the key"
+    out = capsys.readouterr().out
+    assert secret not in out
+    assert f"<SCHEDULER_TEST_CRON_KEY, {len(secret)} chars>" in out
+
+    # Named but unset: a loud stop before any call, never a job with an empty key.
+    monkeypatch.delenv("SCHEDULER_TEST_CRON_KEY")
+    api = scheduler()
+    with pytest.raises(SystemExit):
+        sj.main([JOB_NAME, "--url", JOB_URI, "--legacy-cron-key-env", "SCHEDULER_TEST_CRON_KEY"])
+    assert api.calls == []
+
+
+@pytest.mark.parametrize("url", [
+    "http://agentsbackend-test-uc.a.run.app" + BALANCE_PATH,  # the backend's origins are https
+    JOB_URI + "?force=1",       # aud would carry the query; the guard matches origin + path
+    JOB_URI + "#frag",
+])
+def test_a_target_the_guard_could_never_match_is_refused_before_any_call(sj, scheduler, url):
+    api = scheduler()
+    with pytest.raises(SystemExit):
+        sj.main([JOB_NAME, "--url", url, "--apply"])
+    assert api.calls == []

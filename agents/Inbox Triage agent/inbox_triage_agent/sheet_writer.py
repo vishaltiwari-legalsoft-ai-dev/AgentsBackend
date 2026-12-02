@@ -37,6 +37,14 @@ Worktree's body is replaced on every build. A tab named Worktree that the
 agent did not create is hers, is detected by the absence of its marker, and
 is never written to at all.
 
+The Dashboard (``dashboard.py``) is the agent's fourth tab and its own
+view: made whole in one atomic batch, found again by its marker whatever she
+calls it, never written when a tab of that name is hers, and its formulas
+read in the same header read set-up already makes — so a healthy Dashboard
+costs the hourly check no call — and rewritten only where they differ.
+Today's plan reaches it through :func:`write_plan`, text only, addressed by
+sheet id.
+
 One structural write exists: a sheet still in the first release's layout
 (no Action column) gets the column INSERTED in place, with its header, in
 one atomic ``batchUpdate`` — every existing cell, hers included, shifts
@@ -71,7 +79,7 @@ from app.services.google_http import (
     within_deadline,  # noqa: F401 — re-exported: pipeline.fire enters it
 )
 
-from . import offline, refuse_if_offline, sheet_style
+from . import dashboard, offline, refuse_if_offline, sheet_style
 from .sheet_layout import (
     AGENT_COLUMNS, CATEGORY_LABELS, COL_ACTION, COL_CATEGORY, COL_DATE, COL_MESSAGE_ID,
     COL_STATUS, DATE_RANGE, HEADER_CURRENT, HEADER_EMPTY, HEADER_LEGACY, HEADERS,
@@ -238,6 +246,24 @@ class Setup:
     #: The sentence for the panel: why the tab is not in order (``blocked``)
     #: or that her filter is being left alone (``filtered``); "" otherwise.
     ordering_note: str = ""
+    #: One of ``dashboard.OURS / CLAIMED / FAILED / OFF``; "" when not looked at.
+    dashboard: str = ""
+    #: The Dashboard tab's sheet id when it is the agent's; ``None`` otherwise.
+    dashboard_sheet_id: int | None = None
+    #: The tab was (re-)created on this pass, so it holds no plan yet.
+    dashboard_created: bool = False
+    #: The spreadsheet's own time zone (``properties.timeZone``), as Google
+    #: names it; "" when the read did not carry one.
+    time_zone: str = ""
+
+
+@dataclass(frozen=True)
+class DashboardResult:
+    """What set-up did about the Dashboard tab."""
+
+    state: str
+    sheet_id: int | None = None
+    created: bool = False
 
 
 @dataclass(frozen=True)
@@ -254,16 +280,26 @@ class SheetCheck:
     #: The sentence for the panel when ``ordering`` is ``blocked`` or
     #: ``filtered``; "" otherwise.
     ordering_note: str = field(default="", compare=False)
+    #: The Dashboard's standing, its sheet id, whether this pass made it, and
+    #: the spreadsheet's time zone — set-up's report, like ``worktree``.
+    dashboard: str = field(default="", compare=False)
+    dashboard_sheet_id: int | None = field(default=None, compare=False)
+    dashboard_created: bool = field(default=False, compare=False)
+    time_zone: str = field(default="", compare=False)
+    #: The Worktree tab's sheet id when it is the agent's. The pipeline
+    #: remembers which tab it last filled by it: a tab made again is empty
+    #: however unchanged its content is.
+    worktree_sheet_id: int | None = field(default=None, compare=False)
 
 
-def service():
+def service(timeout: float = SHEETS_TIMEOUT_SECONDS):
+    """The Sheets client. ``timeout`` is its socket deadline per call; only a
+    best-effort write that must never hold anything up passes a shorter one."""
     refuse_if_offline("Google Sheets")
     from googleapiclient.discovery import build
 
     creds = cached_credentials([WRITE_SCOPE])
-    return build(
-        "sheets", "v4", http=timed_http(creds, SHEETS_TIMEOUT_SECONDS), cache_discovery=False
-    )
+    return build("sheets", "v4", http=timed_http(creds, timeout), cache_discovery=False)
 
 
 def service_account_email() -> str:
@@ -438,7 +474,10 @@ def check(
             return SheetCheck(CHECK_NOT_EDITABLE, "")
         raise
     return SheetCheck(
-        CHECK_OK, title, done.formatting, done.worktree, done.ordering, done.ordering_note
+        CHECK_OK, title, done.formatting, done.worktree, done.ordering, done.ordering_note,
+        dashboard=done.dashboard, dashboard_sheet_id=done.dashboard_sheet_id,
+        dashboard_created=done.dashboard_created, time_zone=done.time_zone,
+        worktree_sheet_id=done.worktree_sheet_id,
     )
 
 
@@ -495,7 +534,11 @@ def _metadata(spreadsheet_id: str, svc) -> dict:
             spreadsheetId=spreadsheet_id,
             # developerMetadata carries the "formatted" marker: reading it
             # here keeps the hourly re-check at the calls it already made.
-            fields="properties.title,sheets.properties,"
+            # The time zone is the sheet's own: "morning" for the daily plan
+            # is when it is morning where TODAY() is evaluated.
+            # The locale decides whether the Dashboard's comma formulas can
+            # be entered at all (``dashboard.comma_locale``).
+            fields="properties.title,properties.timeZone,properties.locale,sheets.properties,"
                    "developerMetadata(metadataId,metadataKey,metadataValue)",
         ),
         what="metadata",
@@ -510,10 +553,19 @@ def worktree_standing(meta: dict, tabs: dict[str, int]) -> tuple[str, int | None
     names → still the agent's. A tab called Worktree that no marker names →
     HERS: she made it, or renamed something onto that name, and the agent
     neither writes nor styles it. The marker carries the sheet id rather than
-    a bare "yes" for exactly that reason."""
-    sheet_id = tabs.get(WORKTREE_TAB)
-    if sheet_id is None:
+    a bare "yes" for exactly that reason.
+
+    Titles are unique whatever their case, so a tab called "worktree" or
+    "WORKTREE" is looked at too — and is hers, marker or not: Sheets would
+    refuse a "Worktree" beside it (until 2026-12-02 that refusal failed the
+    whole check and stopped her mail), and the agent addresses its tab by
+    the exact title."""
+    title = next((t for t in tabs if dashboard.same_title(t, WORKTREE_TAB)), None)
+    if title is None:
         return WORKTREE_OURS, None
+    if title != WORKTREE_TAB:
+        return WORKTREE_CLAIMED, None
+    sheet_id = tabs[title]
     for entry in (meta or {}).get("developerMetadata") or []:
         if entry.get("metadataKey") == WORKTREE_MARKER_KEY:
             if str(entry.get("metadataValue") or "") == str(sheet_id):
@@ -578,6 +630,28 @@ def setup(
         if s.get("properties")
     }
     worktree_state, worktree_sheet_id = worktree_standing(meta, tabs)
+    # The Dashboard is a derived extra: a defect of ours in it — here, in the
+    # shared read or in ``_dashboard_once`` — costs the Dashboard this pass,
+    # never the check, which would stop her mail. ``board`` is its answer, set
+    # as soon as it is given up.
+    board: DashboardResult | None = None
+    dashboard_state, dashboard_id = dashboard.ABSENT, None
+    dashboard_on = locale_ok = False
+    wired = dashboard_range = None
+    try:
+        # Decided on the tabs as read, before anything is created: the marker
+        # names the agent's tab whatever it is called now (``dashboard.standing``).
+        dashboard_state, dashboard_id = dashboard.standing(meta, tabs)
+        dashboard_on = dashboard.dashboard_enabled()
+        # A ";"-locale sheet gets no Dashboard work at all: the comma formulas
+        # cannot be entered there, and "repairing" working ones breaks them.
+        locale_ok = dashboard.comma_locale((meta.get("properties") or {}).get("locale"))
+        wired = dashboard.wired_ids(meta)
+        if dashboard_on and locale_ok and dashboard_state == dashboard.OURS:
+            title = dashboard.title_of(tabs, int(dashboard_id))
+            dashboard_range = f"{dashboard.quote_tab(title)}!{dashboard.REPAIR_RANGE}"
+    except Exception:  # noqa: BLE001 — see above
+        board = _dashboard_defect(dashboard_state, dashboard_id)
     wanted = [INBOX_TAB, UPCOMING_TAB]
     if worktree_state == WORKTREE_OURS:
         wanted.append(WORKTREE_TAB)
@@ -605,23 +679,46 @@ def setup(
             "it is left untouched and no worktree is written"
         )
     # Read first: the layout indexes below are for the CURRENT columns, so a
-    # legacy sheet must be migrated in the same batch, ahead of them.
-    read = _run(
-        svc.spreadsheets().values().batchGet(
-            spreadsheetId=spreadsheet_id,
-            ranges=[
-                INBOX_HEADER_RANGE, f"{UPCOMING_TAB}!A1:Z1", f"{UPCOMING_TAB}!A2",
-                *([WORKTREE_HEADER_RANGE] if worktree_state == WORKTREE_OURS else []),
-            ],
-            valueRenderOption="FORMULA",  # A2 is compared as a formula, not its result
-        ),
-        what="header read",
-    )
+    # legacy sheet must be migrated in the same batch, ahead of them. The
+    # Dashboard's cells ride in the same read (as formulas, like Upcoming!A2),
+    # so the hourly formula repair costs no call of its own.
+    asked = [
+        INBOX_HEADER_RANGE, f"{UPCOMING_TAB}!A1:Z1", f"{UPCOMING_TAB}!A2",
+        *([WORKTREE_HEADER_RANGE] if worktree_state == WORKTREE_OURS else []),
+    ]
+
+    def read_heads(ranges: list[str]) -> dict:
+        return _run(
+            svc.spreadsheets().values().batchGet(
+                spreadsheetId=spreadsheet_id, ranges=ranges,
+                valueRenderOption="FORMULA",  # A2 is compared as a formula, not its result
+            ),
+            what="header read",
+        )
+
+    dashboard_at = len(asked) if dashboard_range else None
+    try:
+        read = read_heads([*asked, dashboard_range] if dashboard_range else asked)
+    except SheetsRefused as exc:
+        if dashboard_range is None or exc.status != 400:
+            raise
+        # Sheets refuses the whole read for one range it cannot parse. Without
+        # the Dashboard's, a refusal that remains is the other tabs' own.
+        read = read_heads(asked)
+        logger.warning(
+            "a12: the Dashboard's cells could not be read (%s); it is not repaired on this "
+            "check, and rows are still written", exc,
+        )
+        board, dashboard_at = DashboardResult(dashboard.OURS, dashboard_id), None
     ranges = read.get("valueRanges") or [{}, {}, {}]
     inbox_head = _first_row(ranges[0] if len(ranges) > 0 else {})
     upcoming_head = _first_row(ranges[1] if len(ranges) > 1 else {})
     upcoming_a2 = _first_row(ranges[2] if len(ranges) > 2 else {})
-    worktree_head = _first_row(ranges[3] if len(ranges) > 3 else {})
+    worktree_head = _first_row(ranges[3] if worktree_state == WORKTREE_OURS and len(ranges) > 3 else {})
+    dashboard_grid = (
+        (ranges[dashboard_at] if len(ranges) > dashboard_at else {}).get("values") or []
+        if dashboard_at is not None else []
+    )
 
     state = header_state(inbox_head)
     requests: list[dict] = []
@@ -672,9 +769,18 @@ def setup(
             ),
             what="header write",
         )
-    if not same_formula(upcoming_a2[0] if upcoming_a2 else ""):
+    inbox_moved = INBOX_TAB in missing or (
+        wired is not None and wired[INBOX_TAB] != str(inbox_sheet_id)
+    )
+    if inbox_moved or not same_formula(dashboard.commas(upcoming_a2[0] if upcoming_a2 else "")):
         # Empty, drifted (Sheets shifts row-numbered references when rows are
         # inserted), an older view, or hand-edited: the view is rewritten.
+        # So is a view whose Inbox was made again — on this pass, or under
+        # another id than the one the Dashboard recorded: a formula keeps its
+        # text when the tab it reads is deleted, but stays bound to the dead
+        # tab until it is entered again. A formula that differs only by the
+        # separator a ";"-locale displays is the current one, and is left:
+        # re-entering it with commas there would break it.
         _run(
             svc.spreadsheets().values().update(
                 spreadsheetId=spreadsheet_id,
@@ -689,6 +795,15 @@ def setup(
         upcoming_sheet_id=tabs[UPCOMING_TAB], worktree_sheet_id=worktree_sheet_id,
         restyle=state == HEADER_LEGACY or worktree_created,
     )
+    if board is None:
+        try:
+            board = _dashboard_once(
+                spreadsheet_id, svc, meta, tabs=tabs, worktree_sheet_id=worktree_sheet_id,
+                state=dashboard_state, sheet_id=dashboard_id, grid=dashboard_grid,
+                enabled=dashboard_on, locale_ok=locale_ok, made=set(missing),
+            )
+        except Exception:  # noqa: BLE001 — a derived extra: never the check
+            board = _dashboard_defect(dashboard_state, dashboard_id)
     ordering, ordering_note = _order_once(
         spreadsheet_id, svc, meta, inbox_sheet_id=inbox_sheet_id, reorder=reorder, hold=hold,
         ordering_known=ordering_known,
@@ -696,7 +811,155 @@ def setup(
     return Setup(
         formatting=formatting, worktree=worktree_state, worktree_sheet_id=worktree_sheet_id,
         ordering=ordering, ordering_note=ordering_note,
+        dashboard=board.state, dashboard_sheet_id=board.sheet_id, dashboard_created=board.created,
+        time_zone=str((meta.get("properties") or {}).get("timeZone") or ""),
     )
+
+
+#: Read only when a Dashboard of the agent's must have its look applied again
+#: (its format marker is missing or of another version): every tab's rules
+#: and charts, so the agent's rules can be replaced and a missing chart added.
+_DASHBOARD_LOOK_FIELDS = "sheets(properties(sheetId),conditionalFormats,charts(chartId))"
+#: Read only when a Dashboard is about to be created: the object ids already
+#: taken, so a fixed chart or protected-range id another object holds is left
+#: to Sheets to choose rather than refusing the whole batch.
+_DASHBOARD_IDS_FIELDS = "sheets(charts(chartId),protectedRanges(protectedRangeId))"
+
+
+def _dashboard_defect(state: str, sheet_id: int | None) -> DashboardResult:
+    """The Dashboard given up on this pass for an unexpected error, logged
+    with its trace (called from the handler). Answered as a refusal is: a tab
+    known to be the agent's is still ``ours`` — the plan is still written to
+    it — and hers is still hers; otherwise ``failed``. The next check tries
+    again."""
+    logger.exception(
+        "a12: the Dashboard step of set-up failed with an internal error; rows are still "
+        "written and it is tried again on the next check"
+    )
+    if state in (dashboard.OURS, dashboard.CLAIMED):
+        return DashboardResult(state, sheet_id)
+    return DashboardResult(dashboard.FAILED)
+
+
+def _dashboard_once(
+    spreadsheet_id: str, svc, meta: dict, *, tabs: dict[str, int], worktree_sheet_id: int | None,
+    state: str, sheet_id: int | None, grid: list, enabled: bool, locale_ok: bool = True,
+    made: set[str] = frozenset(),
+) -> DashboardResult:
+    """Create the Dashboard tab, or keep the agent's one right — never fatal.
+
+    * hers (``claimed``): nothing is created, read or written.
+    * ``INBOX_DASHBOARD`` off: nothing new — an existing tab of the agent's is
+      still reported as ``ours`` (the plan may still be written to it), and
+      nothing is created where there is none (``off``).
+    * a sheet whose locale separates arguments with ";": nothing is created,
+      read or repaired (``unsupported_locale``) — the comma formulas cannot be
+      entered there, and re-entering working ones turns them into ``#ERROR!``.
+    * the agent's: every formula :func:`dashboard.formula_cells` names is
+      compared with what was read (``grid``) and only the ones that differ are
+      rewritten — except that every formula reading a tab made on this pass,
+      or whose id is not the one the formulas were entered against
+      (:data:`dashboard.WIRED_KEY`), is entered again whatever its text: a
+      formula keeps its text when the tab it reads is deleted, but stays
+      bound to the dead tab. The look is applied again only when its own
+      marker says a different version. No call at all when everything is
+      right.
+    * none yet: ONE atomic batch makes the whole tab, markers last
+      (:func:`dashboard.creation_requests`). Sent once: an answer that does not
+      arrive is settled by reading the markers back, never by sending again.
+
+    A refusal or an outage is logged and reported (``failed`` for a creation
+    that did not happen); rows are still written and the next hourly check
+    tries again. Anything else that is raised is a defect of ours, and
+    :func:`setup` contains it (:func:`_dashboard_defect`)."""
+    if state == dashboard.CLAIMED:
+        logger.warning(
+            "a12: this sheet already has a Dashboard tab the agent did not create; "
+            "it is left untouched and no plan is written to it"
+        )
+        return DashboardResult(dashboard.CLAIMED)
+    if not enabled:
+        if state == dashboard.OURS:
+            return DashboardResult(dashboard.OURS, sheet_id)
+        return DashboardResult(dashboard.OFF)
+    if not locale_ok:
+        logger.warning(
+            "a12: this sheet's locale separates formula values with ';'; the Dashboard is "
+            "neither created nor repaired on it"
+        )
+        return DashboardResult(dashboard.UNSUPPORTED_LOCALE, sheet_id if state == dashboard.OURS else None)
+    ids = {"inbox_id": tabs[INBOX_TAB], "upcoming_id": tabs[UPCOMING_TAB], "worktree_id": worktree_sheet_id}
+    wanted = dashboard.formula_cells(**ids)
+    if state == dashboard.OURS:
+        try:
+            rewire = dashboard.rewired_tabs(meta, made=made, **ids)
+            requests = dashboard.repair_requests(int(sheet_id), wanted, grid, rewire=rewire)
+            repaired = len(requests)
+            if rewire:
+                requests += dashboard.wired_marker_requests(meta, **ids)
+            if not dashboard.is_styled(meta):
+                live = _run(
+                    svc.spreadsheets().get(spreadsheetId=spreadsheet_id, fields=_DASHBOARD_LOOK_FIELDS),
+                    what="dashboard look read",
+                )
+                requests += dashboard.restyle_requests(meta, live, sheet_id=int(sheet_id))
+            if requests:
+                _run(
+                    svc.spreadsheets().batchUpdate(
+                        spreadsheetId=spreadsheet_id, body={"requests": requests}
+                    ),
+                    what="dashboard repair",
+                )
+                logger.info(
+                    "a12: Dashboard kept right (%d formula cell(s) rewritten; re-entered for %s)",
+                    repaired, ", ".join(sorted(rewire)) or "no re-made tab",
+                )
+        except SheetsUnavailable as exc:
+            logger.warning(
+                "a12: the Dashboard's formulas were not repaired (%s); rows are still written and "
+                "the repair is retried on the next check", exc,
+            )
+        return DashboardResult(dashboard.OURS, sheet_id)
+
+    new_id = dashboard.free_sheet_id(tabs)
+    try:
+        taken = _run(
+            svc.spreadsheets().get(spreadsheetId=spreadsheet_id, fields=_DASHBOARD_IDS_FIELDS),
+            what="dashboard id read",
+        )
+        sheets = taken.get("sheets") or []
+        requests = dashboard.creation_requests(
+            meta, sheet_id=new_id, **ids,
+            taken_charts={int(c["chartId"]) for s in sheets for c in s.get("charts") or []
+                          if c.get("chartId") is not None},
+            taken_protected={int(p["protectedRangeId"]) for s in sheets
+                             for p in s.get("protectedRanges") or []
+                             if p.get("protectedRangeId") is not None},
+        )
+        try:
+            _send_once(
+                svc.spreadsheets().batchUpdate(
+                    spreadsheetId=spreadsheet_id, body={"requests": requests}
+                ),
+                what="dashboard creation",
+            )
+        except SheetsUnsure:
+            after = _metadata(spreadsheet_id, svc)
+            after_tabs = {
+                str(s["properties"]["title"]): int(s["properties"]["sheetId"])
+                for s in after.get("sheets") or [] if s.get("properties")
+            }
+            if dashboard.standing(after, after_tabs) != (dashboard.OURS, new_id):
+                raise
+            logger.warning("a12: the Dashboard creation's reply was lost, but the sheet shows it made")
+    except SheetsUnavailable as exc:
+        logger.warning(
+            "a12: the Dashboard tab was not created (%s); nothing was left behind, rows are still "
+            "written and it is tried again on the next check", exc,
+        )
+        return DashboardResult(dashboard.FAILED)
+    logger.info("a12: Dashboard tab created")
+    return DashboardResult(dashboard.OURS, new_id, created=True)
 
 
 @dataclass(frozen=True)
@@ -1148,6 +1411,49 @@ def write_worktree(
         what="worktree write",
     )
     return len(rows)
+
+
+def _raw_only(requests: list[dict]) -> None:
+    """The plan's cells carry the model's words, so nothing in them may be
+    entered as anything but text: every ``updateCells`` value must be a
+    ``stringValue`` (or nothing). A request that is not is a programming
+    error, raised before anything is sent."""
+    for request in requests:
+        for row in (request.get("updateCells") or {}).get("rows") or []:
+            for value in row.get("values") or []:
+                entered = set(value.get("userEnteredValue") or {})
+                if entered - {"stringValue"}:
+                    raise ValueError("the plan writes text only; a non-text cell value was refused")
+
+
+def write_plan(
+    spreadsheet_id: str, requests: list[dict], *, svc=None, hold: Hold | None = None,
+    timeout: float | None = None,
+) -> None:
+    """Today's plan on the Dashboard tab, as ONE ``batchUpdate`` of the
+    requests ``dashboard.plan_requests`` / ``notice_requests`` build.
+
+    Every value is a ``stringValue`` and the link is a text run
+    (:func:`_raw_only` refuses anything else). The cells are addressed by the
+    Dashboard's sheet id, never by its title, so a tab she renamed is still
+    found and a tab she made in its place is never written to (an id that is
+    gone is a refusal). The batch says the same thing however often it is
+    sent, so it goes through the shared retry — and only the lease's holder
+    sends it: ``hold`` is made to outlast every retry first.
+
+    ``timeout`` (with no ``svc``) builds the client with that socket deadline
+    instead of :data:`SHEETS_TIMEOUT_SECONDS` — for the one best-effort
+    notice a disconnect writes, which must not hold the disconnect up."""
+    if not requests:
+        return
+    _raw_only(requests)
+    svc = svc or (service(timeout) if timeout is not None else service())
+    if hold is not None:
+        hold.cover(RETRIED_COVER_SECONDS)
+    _run(
+        svc.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": requests}),
+        what="plan write",
+    )
 
 
 _UNREAD_LABELS = frozenset({NEEDS_REVIEW, CATEGORY_LABELS[NEEDS_REVIEW]})

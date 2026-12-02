@@ -13,9 +13,10 @@
     "(production) and agentos-staging. The two mr_runs entries remain unapplied",
     "on purpose (not required yet). The four mr_snapshots/seo_geo fieldOverrides",
     "(single-field index exemptions) are live in lsbrandkit; staging has none yet.",
-    "The five inbox_triage_thread_index overrides (2026-12-01) are NOT applied",
-    "anywhere yet: recommended, never required - the a12 thread index works",
-    "without them and needs no composite index at all (reads are by doc id).",
+    "The five inbox_triage_thread_index overrides are live in lsbrandkit since",
+    "2026-12-01; staging has none yet. Recommended, never required - the a12",
+    "thread index works without them and needs no composite index at all",
+    "(reads are by doc id).",
     "Applying a new index stays a deliberate, separate step:",
     "    firebase deploy --only firestore:indexes --project <project>",
     "or, per index, `gcloud firestore indexes composite create ...` against the",
@@ -124,31 +125,31 @@
       "indexes": []
     },
     {
-      "_why": "NOT YET APPLIED (recommended; not required for correctness). Single-field indexes DISABLED for the a12 thread index (2026-12-01): a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
+      "_why": "Single-field indexes DISABLED (indexes: []), as applied to lsbrandkit on 2026-12-01. The a12 thread index: a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
       "collectionGroup": "inbox_triage_thread_index",
       "fieldPath": "t",
       "indexes": []
     },
     {
-      "_why": "NOT YET APPLIED (recommended; not required for correctness). Single-field indexes DISABLED for the a12 thread index (2026-12-01): a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
+      "_why": "Single-field indexes DISABLED (indexes: []), as applied to lsbrandkit on 2026-12-01. The a12 thread index: a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
       "collectionGroup": "inbox_triage_thread_index",
       "fieldPath": "k",
       "indexes": []
     },
     {
-      "_why": "NOT YET APPLIED (recommended; not required for correctness). Single-field indexes DISABLED for the a12 thread index (2026-12-01): a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
+      "_why": "Single-field indexes DISABLED (indexes: []), as applied to lsbrandkit on 2026-12-01. The a12 thread index: a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
       "collectionGroup": "inbox_triage_thread_index",
       "fieldPath": "r",
       "indexes": []
     },
     {
-      "_why": "NOT YET APPLIED (recommended; not required for correctness). Single-field indexes DISABLED for the a12 thread index (2026-12-01): a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
+      "_why": "Single-field indexes DISABLED (indexes: []), as applied to lsbrandkit on 2026-12-01. The a12 thread index: a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
       "collectionGroup": "inbox_triage_thread_index",
       "fieldPath": "g",
       "indexes": []
     },
     {
-      "_why": "NOT YET APPLIED (recommended; not required for correctness). Single-field indexes DISABLED for the a12 thread index (2026-12-01): a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
+      "_why": "Single-field indexes DISABLED (indexes: []), as applied to lsbrandkit on 2026-12-01. The a12 thread index: a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
       "collectionGroup": "inbox_triage_thread_index",
       "fieldPath": "p",
       "indexes": []

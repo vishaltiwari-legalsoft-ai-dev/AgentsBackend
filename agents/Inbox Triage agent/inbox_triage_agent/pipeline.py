@@ -39,8 +39,15 @@ One fire, in order:
    — never a subject, a recipient or a body), which is what makes "whose
    move is it?" a read fact. Derived data: a failure here is recorded and
    retried, never a failed fire.
+5c. **Today's plan**, on the Dashboard tab: once a day from 08:00 in the
+   SPREADSHEET's own time zone, retried at 09:00 and 10:00 only after a
+   failure worth retrying, made from the rows and processes the Worktree
+   build just read, with only the time the fire has left (a call that could
+   not end inside the fire is not made) and written by the lease's holder
+   alone. An unavailable model changes only the notice cell; the last plan
+   stays. Never fails the fire. ``INBOX_DAILY_PLAN`` switches it off.
 6. Only then persist: per-message tracking, the counters, ``last_poll`` and
-   the new checkpoint.
+   the new checkpoint (and the ``plan`` sub-document).
 
 Write-then-persist is duplicate-over-drop: a fire that dies between 5 and 6
 re-reads the same mail next time and the sheet's id map skips it, so nothing
@@ -79,12 +86,15 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from googleapiclient.errors import HttpError
 
 from app.services import firestore_repo
 
-from . import gmail_client, gmail_oauth, sheet_writer, summarise, user_label, worktree
+from . import (
+    daily_plan, dashboard, gmail_client, gmail_oauth, sheet_writer, summarise, user_label, worktree,
+)
 from .gmail_client import GmailUnavailable, HistoryExpired, MessageGone
 from .gmail_oauth import (
     ExchangeFailed, RevokedGrant, SealedTokenUnreadable, TokenKeyMissing, TokenRefreshFailed,
@@ -640,6 +650,9 @@ def _check_and_store(
             # the key :func:`_worktree_pass` gates on: without it the tab is
             # created and styled and then never filled.
             "worktree": result.worktree,
+            # Which tab that is. The Worktree pass compares it with the tab it
+            # last filled (``worktree.tab``): a tab made again is empty.
+            "worktree_id": result.worktree_sheet_id,
             # applied / already / pending / blocked / filtered — and "" for
             # an answer that is not ``ok``. ``pending`` is re-checked by the
             # next fire; ``blocked`` an hour later; ``filtered`` a day later
@@ -652,6 +665,23 @@ def _check_and_store(
             # When the rows were last looked at for their order. Kept as it
             # was when a check only carried a ``filtered`` answer forward.
             **({} if carried else {"ordering_at": checked_at}),
+            # The Dashboard: ours / claimed / failed / off, and "" for an
+            # answer that is not ``ok`` — written on every check for the same
+            # reason as ``worktree``: the plan is written only through
+            # ``ours``, and a stale one must not outlive the sheet's standing.
+            "dashboard": result.dashboard,
+            "dashboard_id": result.dashboard_sheet_id,
+            "dashboard_note": {
+                dashboard.CLAIMED: dashboard.CLAIMED_NOTE,
+                dashboard.UNSUPPORTED_LOCALE: dashboard.UNSUPPORTED_LOCALE_NOTE,
+            }.get(result.dashboard, ""),
+            # When this check (re-)made the tab. The plan remembers which
+            # tab it was written to by this stamp, so a tab re-made under the
+            # same sheet id still gets the plan back on the next fire.
+            **({"dashboard_made": checked_at} if result.dashboard_created else {}),
+            # The spreadsheet's own zone, read at every check; kept as it was
+            # when a check did not carry one.
+            **({"time_zone": result.time_zone} if result.time_zone else {}),
         },
         **(extra or {}),
     })
@@ -694,8 +724,10 @@ def disconnect(user_id: str) -> Disconnected:
     records and the token — whatever Google answered — and keep the sheet
     reference. The result says whether Google confirmed the revoke, so the
     panel never claims a permission was removed when it was not."""
-    revoked = _revoke_stored_grant(firestore_repo.get_inbox_connection(user_id) or {})
+    before = firestore_repo.get_inbox_connection(user_id) or {}
+    revoked = _revoke_stored_grant(before)
     firestore_repo.delete_inbox_messages(user_id)
+    plan = _announce_disconnected(user_id, before, hold=None, now=_utcnow())
     doc = firestore_repo.save_inbox_connection(
         user_id,
         {
@@ -707,6 +739,7 @@ def disconnect(user_id: str) -> Disconnected:
             "lease_until": None,
             "lease_owner": None,
             "backfill": _fresh_backfill(_utcnow()),
+            **({"plan": plan} if plan is not None else {}),
         },
         clear=("refresh_token_enc", "gmail", "checkpoint"),
     )
@@ -878,6 +911,10 @@ class FireReport:
     #: The provider refused the account on this fire and the global model
     #: breaker is now open — the cron stops firing the rest.
     model_refused: bool = False
+    #: What today's plan did on this fire, when it tried: ``ok``, ``empty``
+    #: or ``unavailable:<code>``. ``None`` on the (common) fire that did not
+    #: try. Codes only, never the plan's words.
+    plan: str | None = None
     seconds: float = 0.0
 
     @property
@@ -934,6 +971,15 @@ class _Work:
     #: Ids refused as theirs alone this fire, with the status, for the record.
     refused: dict[str, int] = field(default_factory=dict)
     unreached: bool = False
+    #: ``(every open process, inbox rows, thread ids)`` from this fire's Worktree
+    #: build — what today's plan is made from, so the plan reads nothing the
+    #: build did not already read. ``None`` when no build ran.
+    plan_inputs: tuple | None = None
+    #: Today's plan on this fire: its outcome for the report, and whether its
+    #: call opened the global model breaker (the cron then stops, as for a
+    #: triage refusal; the breaker itself is opened once, by ``daily_plan``).
+    plan_outcome: str | None = None
+    model_refused: bool = False
 
     def out_of_time(self) -> bool:
         if time.monotonic() >= self.deadline:
@@ -1177,7 +1223,7 @@ def fire(
             "a12 fire for user %s: the Gmail connection is marked revoked (google_error=%s)",
             user_label(user_id), getattr(exc, "google_error", "") or "none",
         )
-        _mark_revoked(user_id, doc, str(exc), now)
+        _mark_revoked(user_id, doc, str(exc), now, hold=lease)
         report.ok, report.error = False, str(exc)
     except (GmailUnavailable, SheetsUnavailable, ModelUnavailable, TokenRefreshFailed, HttpError) as exc:
         reason = _panel_reason(exc)
@@ -1328,10 +1374,22 @@ def _fire_leased(
             work.retry_docs[message_id]["sheet_row"] = row
 
     # 5b. the Worktree view, over the sheet the rows just landed in. Derived
-    # data: it never fails the fire and never touches an Inbox cell.
+    # data: it never fails the fire and never touches an Inbox cell. On the
+    # fire today's plan is due it is rebuilt whatever changed, so the plan is
+    # made from what the build just read.
     thread_backfill, sent_backfill, worktree_state = _worktree_pass(
         user_id, doc, work, spreadsheet_id=spreadsheet_id, sheets=sheets, now=now,
-        deadline=deadline - WRITE_RESERVE_SECONDS, lease=lease,
+        deadline=deadline - WRITE_RESERVE_SECONDS, lease=lease, force=_plan_due_now(doc, now),
+    )
+
+    # 5c. today's plan on the Dashboard — after the mail and the Worktree,
+    # with only the time this fire has left, so it can never starve either.
+    plan = _plan_pass(
+        user_id, doc, work, progress={
+            **doc, "backfill": backfill, "thread_backfill": thread_backfill,
+            "sent_backfill": sent_backfill,
+        },
+        spreadsheet_id=spreadsheet_id, sheets=sheets, now=now, deadline=deadline, lease=lease,
     )
 
     # 6. persist — tracking rows, counters, the poll, the checkpoint
@@ -1339,7 +1397,7 @@ def _fire_leased(
         user_id, doc, work, backfill=backfill, retriage=retriage, row_numbers=written.new_rows,
         checkpoint=new_history_id if checkpoint_advances else None, now=now,
         thread_backfill=thread_backfill, sent_backfill=sent_backfill,
-        worktree_state=worktree_state,
+        worktree_state=worktree_state, plan=plan,
     )
     _fill_report(report, work, backfill)
 
@@ -1347,7 +1405,7 @@ def _fire_leased(
 def _persist(
     user_id: str, doc: dict, work: _Work, *, backfill: dict, retriage: dict,
     row_numbers: list[int], checkpoint: str | None, now: datetime,
-    thread_backfill: dict, sent_backfill: dict, worktree_state: dict,
+    thread_backfill: dict, sent_backfill: dict, worktree_state: dict, plan: dict | None = None,
 ) -> None:
     """Step 6, after the sheet has the rows: what the next fire and the panel
     read. ``checkpoint`` is ``None`` when the new-mail pass was cut short, so
@@ -1393,6 +1451,8 @@ def _persist(
     }
     if checkpoint:
         patch["checkpoint"] = {"history_id": checkpoint, "updated_at": _iso(now)}
+    if plan is not None:
+        patch["plan"] = plan
     breaker = doc.get("sheet_breaker") or {}
     if breaker.get("failures") or breaker.get("open_until"):
         # Sheets answered this whole fire: the consecutive count starts over,
@@ -1423,6 +1483,8 @@ def _fill_report(report: FireReport, work: _Work, backfill: dict) -> None:
     report.sent_stamped = work.sent_stamped
     report.worktree_rows = work.worktree_rows
     report.unreached = work.unreached
+    report.plan = work.plan_outcome
+    report.model_refused = report.model_refused or work.model_refused
 
 
 def _ensure_sheet_checked(
@@ -1503,16 +1565,22 @@ def _credentials(doc: dict):
     return creds
 
 
-def _mark_revoked(user_id: str, doc: dict, reason: str, now: datetime) -> None:
+def _mark_revoked(
+    user_id: str, doc: dict, reason: str, now: datetime, *, hold: "_Lease | None" = None,
+) -> None:
     """The grant is gone: say so on the document, drop the token, keep the
-    address so the panel can name what was disconnected."""
+    address so the panel can name what was disconnected — and say on the
+    Dashboard that no new plan is coming, so its last one is not read as
+    current."""
     gmail = dict(doc.get("gmail") or {})
     gmail.update({"connected": False, "revoked_at": _iso(now)})
+    plan = _announce_disconnected(user_id, doc, hold=hold, now=now)
     firestore_repo.save_inbox_connection(
         user_id,
         {
             "gmail": gmail,
             "last_poll": {"at": _iso(now), "ok": False, "messages_read": 0, "error": reason},
+            **({"plan": plan} if plan is not None else {}),
         },
         clear=("refresh_token_enc",),
     )
@@ -1684,16 +1752,18 @@ def _fresh_sent_backfill() -> dict:
 
 def _worktree_pass(
     user_id: str, doc: dict, work: _Work, *, spreadsheet_id: str, sheets,
-    now: datetime, deadline: float, lease: _Lease,
+    now: datetime, deadline: float, lease: _Lease, force: bool = False,
 ) -> tuple[dict, dict, dict]:
     """``(thread_backfill, sent_backfill, worktree)`` — the three
     sub-documents this pass owns.
 
     Runs only when it would change something: mail landed or a row was
-    rewritten this fire, the last build is over an hour old, one of the two
-    one-time backfills is still going, or a sent marker is still waiting for
-    its timestamp. Otherwise it costs nothing at all — not a Firestore read,
-    not a Gmail call, not a sheet read, not a write.
+    rewritten this fire, the tab is not the one last filled (she deleted it
+    and set-up made it again, or another sheet was set), the last build is
+    over an hour old, one of the two one-time backfills is still going, or a sent marker is still waiting for
+    its timestamp — or ``force``, on the fire today's plan is due, so the plan
+    is made from rows read on this fire. Otherwise it costs nothing at all —
+    not a Firestore read, not a Gmail call, not a sheet read, not a write.
 
     Nothing here can fail the fire. The Worktree is derived from rows that are
     already safely in the sheet, so a refusal is recorded on the connection
@@ -1717,7 +1787,8 @@ def _worktree_pass(
     changed = bool(work.new_rows or work.updated_rows)
     built_at = _parse_iso(state.get("at"))
     stale = built_at is None or (now - built_at).total_seconds() >= WORKTREE_REFRESH_SECONDS
-    if not (backfilling or changed or stale):
+    remade = state.get("tab") != sheet.get("worktree_id")
+    if not (backfilling or changed or stale or force or remade):
         return thread_backfill, sent_backfill, state
 
     try:
@@ -1789,6 +1860,7 @@ def _build_worktree(
         if marker is not None
     ]
     tree = worktree.build(messages, today=now.astimezone(TEAM_TIMEZONE).date())
+    work.plan_inputs = (list(tree.all_open), rows, dict(thread_ids))
     values = [worktree.values(process) for process in tree.processes]
     digest = _worktree_hash(values)
 
@@ -1796,8 +1868,10 @@ def _build_worktree(
         "state": WORKTREE_OURS, "at": _iso(now), "hash": digest,
         "rows": len(values), "total": tree.total, "untagged": tree.untagged,
         "sent_used": tree.sent_used, "error": None,
+        "tab": (doc.get("sheet") or {}).get("worktree_id"),
     }
-    if digest == previous.get("hash") and previous.get("rows") is not None:
+    same_tab = previous.get("tab") == state["tab"]
+    if same_tab and digest == previous.get("hash") and previous.get("rows") is not None:
         state["rows"] = int(previous.get("rows") or 0)
         # Nothing moved; the tab already says this.
         return thread_backfill, sent_backfill, state
@@ -2064,3 +2138,374 @@ def _backfill(work: _Work, backfill: dict, now: datetime) -> None:
             break
     if backfill.get("total") is not None:
         backfill["total"] = max(int(backfill["total"]), int(backfill.get("done") or 0))
+
+
+# --------------------------------------------------------------------------- #
+# Today's plan — once a day, on the Dashboard, in the sheet's own morning
+# --------------------------------------------------------------------------- #
+
+#: Tries the plan model makes for one call: the client is built with
+#: ``daily_plan.PLAN_MAX_RETRIES`` (0) retries, so one — no client retry, and
+#: so no wait a provider's ``Retry-After`` could stretch past the fire.
+PLAN_MODEL_TRIES = daily_plan.PLAN_MAX_RETRIES + 1
+#: Room kept for connecting and for the answer to be read.
+PLAN_MODEL_BACKOFF_SECONDS = 6.0
+#: The shortest socket deadline a plan call is made with. With less time
+#: than that left in a fire the plan waits for the next fire (five minutes
+#: later) — no attempt is spent and nothing is squeezed into a busy share.
+PLAN_MIN_TRY_SECONDS = 20.0
+#: Kept back after the model for the plan's sheet write and the persist.
+PLAN_WRITE_RESERVE_SECONDS = 15.0
+#: The deadline for the one notice written when Gmail is disconnected: a
+#: single attempt, so a disconnect is never held up by Sheets — and that one
+#: attempt's socket deadline, so it cannot hang for the usual 30s either.
+NOTICE_DEADLINE_SECONDS = 1.0
+NOTICE_SOCKET_SECONDS = 5.0
+#: The plan's own code for a defect in the plan path (never the model's):
+#: the sheet shows the generic "could not be written" words.
+PLAN_INTERNAL_ERROR = "internal_error"
+#: ``plan.write_error`` when a defect of ours, not Sheets, kept the plan off
+#: the Dashboard. Our words: an exception's own could carry anything.
+PLAN_NOT_SHOWN = "The Dashboard was not updated: an internal error (logged)."
+
+
+#: Zones a spreadsheet reports when nobody chose one: a sheet made by the
+#: service account, or by an API, gets GMT (the throwaway sheet reports
+#: ``Etc/GMT``). It says nothing about where she is, so it is not trusted as
+#: her morning; the team's zone is used instead, and the plan records which.
+_DEFAULT_ZONES = frozenset({
+    "etc/gmt", "gmt", "utc", "etc/utc", "etc/universal", "universal", "etc/zulu", "zulu",
+    "etc/gmt0", "gmt0", "etc/gmt+0", "etc/gmt-0", "etc/greenwich", "greenwich", "etc/uct", "uct",
+})
+
+
+def _sheet_zone(sheet: dict) -> ZoneInfo:
+    """The spreadsheet's own time zone (``sheet.time_zone``, read at every
+    check), or ``TEAM_TIMEZONE`` when none was read, Python does not know the
+    name, or it is a GMT/UTC default (:data:`_DEFAULT_ZONES`). ``TODAY()`` in
+    the sheet's formulas is evaluated in the sheet's zone: for a real zone
+    the plan's date and the headline's "is this today's?" agree; for a GMT
+    sheet the headline compares with ``>=``, so a sheet whose clock is
+    behind India's never shows today's plan as stale."""
+    name = str((sheet or {}).get("time_zone") or "")
+    if name and name.strip().casefold() not in _DEFAULT_ZONES:
+        try:
+            return ZoneInfo(name)
+        except (ZoneInfoNotFoundError, ValueError):
+            logger.warning("a12: the sheet's time zone %r is unknown; using %s", name, TEAM_TIMEZONE)
+    return TEAM_TIMEZONE
+
+
+def _plan_board(doc: dict) -> tuple[int, str] | None:
+    """``(Dashboard sheet id, which tab that is)`` when a plan is written for
+    this connection at all; ``None`` with ``INBOX_DAILY_PLAN`` off, no
+    Dashboard of the agent's, or a sheet whose check is not ``ok``. The
+    second part changes whenever the tab is re-made, even under the same
+    sheet id, so a re-made tab gets its plan back."""
+    if not dashboard.daily_plan_enabled():
+        return None
+    sheet = doc.get("sheet") or {}
+    if sheet.get("check") != CHECK_OK or sheet.get("dashboard") != dashboard.OURS:
+        return None
+    try:
+        board = int(sheet.get("dashboard_id"))
+    except (TypeError, ValueError):
+        return None
+    return board, f"{board}@{sheet.get('dashboard_made') or ''}"
+
+
+def _plan_ready(doc: dict) -> bool:
+    """The spec's preconditions: the 90-day mail backfill is done and —
+    when the Worktree is the agent's — neither of its one-time backfills is
+    still running, without which "Overdue reply" cannot be trusted. A
+    Worktree of hers is not read at all, so it holds nothing back."""
+    if (doc.get("backfill") or {}).get("state") != BACKFILL_DONE:
+        return False
+    standing = str((doc.get("sheet") or {}).get("worktree") or "")
+    if standing == WORKTREE_CLAIMED:
+        return True
+    return standing == WORKTREE_OURS and not _worktree_backfilling(doc)
+
+
+def _plan_due_now(doc: dict, now: datetime) -> bool:
+    """Should this fire force the Worktree build for the plan? Only when a
+    plan is wanted, is due, AND its preconditions already hold — a user still
+    in the backfill would otherwise cost a full Inbox read on every fire from
+    08:00 to 11:00 for a plan that cannot be made yet. Asked between the
+    rows' write and their record, so a plan record it cannot read is a
+    "no", never a failed fire."""
+    try:
+        if _plan_board(doc) is None or not _plan_ready(doc):
+            return False
+        local = now.astimezone(_sheet_zone(doc.get("sheet") or {}))
+        return dashboard.plan_due(doc.get("plan") or {}, local)
+    except Exception:  # noqa: BLE001 — derived data: a defect here must not stop the mail
+        logger.exception(
+            "a12: could not tell whether today's plan is due for user %s",
+            user_label(str(doc.get("user_id") or "")),
+        )
+        return False
+
+
+def _plan_try_seconds(until: float) -> float:
+    """The socket deadline a plan call can have so that all of its tries end
+    before ``until`` (a ``time.monotonic()`` value)."""
+    left = until - time.monotonic() - PLAN_MODEL_BACKOFF_SECONDS
+    return min(float(daily_plan.PLAN_TIMEOUT_SECONDS), left / PLAN_MODEL_TRIES)
+
+
+class _BoundedPlanModel:
+    """The daily plan's model, made to end inside the fire.
+
+    ``daily_plan.generate`` makes a second call when the first reply cannot
+    be read or its plan is rejected (``ungrounded``, ``missed_alarm``), and a
+    fire's share is a few minutes. So each call is built — by
+    ``daily_plan.build_llm`` itself, with no client retries — with a socket
+    deadline that lets it end before ``until``, and a call that could not is
+    not made: ``TimeoutError``. Raised while the first one is built, that is
+    a wait for the next fire (``_make_plan``); raised for the second, inside
+    ``generate``, it is a timeout worth a retry later in the morning."""
+
+    def __init__(self, until: float):
+        self.until = until
+        self._next = self._build()  # a missing key or no time is raised here, not mid-call
+
+    def _build(self):
+        per_try = _plan_try_seconds(self.until)
+        if per_try < PLAN_MIN_TRY_SECONDS:
+            raise TimeoutError("no time left in this fire for the daily plan's model call")
+        return daily_plan.build_llm(timeout=per_try, max_retries=daily_plan.PLAN_MAX_RETRIES)
+
+    def invoke(self, conversation):
+        model, self._next = (self._next or self._build()), None
+        return model.invoke(conversation)
+
+
+def _plan_pass(
+    user_id: str, doc: dict, work: _Work, *, progress: dict, spreadsheet_id: str, sheets,
+    now: datetime, deadline: float, lease: _Lease,
+) -> dict | None:
+    """Make today's plan when it is due, and keep the Dashboard showing what
+    the connection document says. Returns the new ``plan`` sub-document, or
+    ``None`` when nothing changed.
+
+    ``progress`` is the document as this fire leaves it (its backfill
+    states), for the preconditions. Nothing here fails the fire: a model
+    that is unavailable is recorded and told to her in words of the sheet's
+    own (``dashboard.notice_for``); a sheet write that fails is recorded and
+    made again on the next fire, from the document, with no second model
+    call. Only the lease's holder writes (``sheet_writer.write_plan``).
+
+    A defect anywhere in it is logged with its trace and contained: this
+    runs after the rows are written and before they are recorded. The plan
+    this fire made is kept all the same — it was paid for — and shown by
+    the next one."""
+    before = doc.get("plan") or {}
+    plan = dict(before) if isinstance(before, dict) else {}
+    try:
+        board = _plan_board(doc)
+        if board is None:
+            return None
+        local = now.astimezone(_sheet_zone(doc.get("sheet") or {}))
+        ready = _plan_ready(progress)
+        if ready and dashboard.plan_due(plan, local):
+            plan = _make_plan(
+                user_id, doc, work, plan, local=local, spreadsheet_id=spreadsheet_id, sheets=sheets,
+                now=now, deadline=deadline,
+            )
+        plan = _show_plan(
+            user_id, plan, board=board, notice=dashboard.notice_for(plan, local, ready=ready),
+            spreadsheet_id=spreadsheet_id, sheets=sheets, now=now, lease=lease,
+        )
+    except Exception:  # noqa: BLE001 — derived data: a defect here must not stop the mail
+        logger.exception(
+            "a12: today's plan for user %s was not shown: an internal error; this fire goes on "
+            "and the plan is tried again on the next one", user_label(user_id),
+        )
+        plan = {**plan, "write_error": PLAN_NOT_SHOWN}
+    return None if plan == before else plan
+
+
+def _make_plan(
+    user_id: str, doc: dict, work: _Work, plan: dict, *, local: datetime, spreadsheet_id: str,
+    sheets, now: datetime, deadline: float,
+) -> dict:
+    """One attempt at today's plan, or none at all when this fire cannot give
+    it what it needs (no Worktree read, or too little time left) — a wait is
+    not an attempt."""
+    until = deadline - PLAN_WRITE_RESERVE_SECONDS
+    if _plan_try_seconds(until) < PLAN_MIN_TRY_SECONDS:
+        # Before anything is read for the plan: a busy inbox must not pay a
+        # full read on every fire to find out there is no time to use it.
+        logger.info(
+            "a12 daily plan for user %s waits for a later fire: %.0fs left in this one",
+            user_label(user_id), max(0.0, deadline - time.monotonic()),
+        )
+        return plan
+    inputs = work.plan_inputs
+    if inputs is None and str((doc.get("sheet") or {}).get("worktree") or "") == WORKTREE_CLAIMED:
+        # Her Worktree tab is never read: the plan stands on the mail alone,
+        # read here. A read that failed is not tried again inside the same
+        # hour — a sheet that times out must not cost a full read every fire.
+        hour = f"{local.date().isoformat()}T{local.hour:02d}"
+        if plan.get("read_failed") == hour:
+            return plan
+        try:
+            inputs = ([], sheet_writer.read_inbox(spreadsheet_id, svc=sheets), {})
+        except SheetsUnavailable as exc:
+            logger.warning("a12 daily plan for user %s waits an hour: %s", user_label(user_id), exc)
+            return {**plan, "read_failed": hour}
+    if inputs is None:
+        logger.info(
+            "a12 daily plan for user %s waits: the Worktree was not read on this fire",
+            user_label(user_id),
+        )
+        return plan
+    processes, rows, thread_ids = inputs
+    try:
+        mail = [
+            fact for fact in (
+                daily_plan.mail_fact_from_row(row, connected_address=work.address, thread_ids=thread_ids)
+                for row in rows
+            ) if fact is not None
+        ]
+        candidates = daily_plan.build_candidates(processes, mail, today=local.date())
+        model = None
+        if candidates.facts:
+            try:
+                model = _BoundedPlanModel(until)
+            except TimeoutError:
+                # Reading the rows took the time the first check saw: a wait
+                # for the next fire, exactly as if the check had said so.
+                logger.info(
+                    "a12 daily plan for user %s waits for a later fire: no time left to call",
+                    user_label(user_id),
+                )
+                return plan
+            except (ModelUnavailable, InboxOffline):
+                model = None  # generate() builds its own, fails the same way, and says so
+        result = daily_plan.generate(candidates, llm=model, now=now)
+        # Inside: an answer that cannot be recorded was still paid for, and
+        # without an attempt on the record every fire would buy it again.
+        return _record_plan(user_id, work, plan, result, candidates, local=local)
+    except Exception:  # noqa: BLE001 — derived data: a defect here must not stop the mail
+        # Logged with its trace and recorded as not worth retrying today, so
+        # it fails once a day, loudly, instead of failing every fire 8-11
+        # after the rows are written and before they are recorded.
+        logger.exception("a12 daily plan for user %s failed with an internal error", user_label(user_id))
+        candidates = daily_plan.Candidates(today=local.date())
+        result = daily_plan.Unavailable(
+            code=PLAN_INTERNAL_ERROR, reason="Today's plan failed with an internal error (logged).",
+            retry=False,
+        )
+    return _record_plan(user_id, work, plan, result, candidates, local=local)
+
+
+def _record_plan(
+    user_id: str, work: _Work, plan: dict, result, candidates, *, local: datetime,
+) -> dict:
+    """``generate``'s answer onto the ``plan`` sub-document. ``Ok`` and
+    ``Empty`` replace what the Dashboard shows and mark it to be written in
+    full; ``Unavailable`` changes only today's attempt record — the last plan
+    stays, and only its notice (G6) will change."""
+    today = local.date().isoformat()
+    previous = plan if str(plan.get("day") or "") == today else {}
+    attempt = {
+        "day": today, "attempts": int(previous.get("attempts") or 0) + 1,
+        "attempt_hour": local.hour, "time_zone": str(local.tzinfo),
+    }
+    rows: list[dashboard.PlanRow] = []
+    if isinstance(result, daily_plan.Ok):
+        rows = dashboard.plan_rows(result.suggestions, candidates)
+    if isinstance(result, daily_plan.Ok) and rows:
+        plan = {
+            **plan, **attempt, "outcome": dashboard.OUTCOME_OK, "code": "", "retry": False,
+            "reason": "", "date": today, "state": dashboard.PLAN_OK,
+            "headline": dashboard.headline_for(rows), "rows": [row.as_doc() for row in rows],
+            "on_sheet": None,
+        }
+        outcome = dashboard.OUTCOME_OK
+    elif isinstance(result, daily_plan.Empty):
+        plan = {
+            **plan, **attempt, "outcome": dashboard.OUTCOME_EMPTY, "code": "", "retry": False,
+            "reason": "", "decided_by": result.decided_by, "date": today,
+            "state": dashboard.PLAN_EMPTY, "headline": result.message, "rows": [], "on_sheet": None,
+        }
+        outcome = dashboard.OUTCOME_EMPTY
+    else:
+        if isinstance(result, daily_plan.Unavailable):
+            code, retry, reason = result.code, bool(result.retry), result.reason
+            work.model_refused = work.model_refused or bool(result.breaker_opened)
+        else:  # an Ok whose every suggestion had a kind with no chip: nothing to show
+            code, retry, reason = "no_rows", False, "None of the plan's suggestions could be shown."
+        plan = {
+            **plan, **attempt, "outcome": dashboard.OUTCOME_UNAVAILABLE, "code": code,
+            "retry": retry, "reason": reason,
+        }
+        outcome = f"{dashboard.OUTCOME_UNAVAILABLE}:{code}"
+    work.plan_outcome = outcome
+    logger.info(
+        "a12 daily plan for user %s: %s (attempt %d, %d row(s), sheet-local hour %d)",
+        user_label(user_id), outcome, attempt["attempts"], len(rows), local.hour,
+    )
+    return plan
+
+
+def _show_plan(
+    user_id: str, plan: dict, *, board: tuple[int, str], notice: str, spreadsheet_id: str,
+    sheets, now: datetime, lease: "_Lease | None",
+) -> dict:
+    """Bring the Dashboard in line with ``plan``: the whole plan block when
+    the tab has not shown this plan yet (a new plan, a re-made tab, or a write
+    that failed), otherwise G6 alone when the notice changed, otherwise
+    nothing — not a call."""
+    sheet_id, key = board
+    whole = plan.get("on_sheet") != key
+    if not whole and notice == str(plan.get("notice") or ""):
+        return plan
+    requests = (
+        dashboard.shown_plan_requests(sheet_id, plan, notice=notice) if whole
+        else dashboard.notice_requests(sheet_id, notice)
+    )
+    try:
+        sheet_writer.write_plan(spreadsheet_id, requests, svc=sheets, hold=lease)
+    except LeaseLost:
+        logger.warning(
+            "a12: today's plan for user %s was not written: the fire's lease was taken over",
+            user_label(user_id),
+        )
+        return plan
+    except SheetsUnavailable as exc:
+        logger.warning(
+            "a12: today's plan for user %s was not written (%s); it is written on the next fire",
+            user_label(user_id), exc,
+        )
+        return {**plan, "write_error": str(exc)}
+    return {**plan, "notice": notice, "on_sheet": key, "written_at": _iso(now), "write_error": None}
+
+
+def _announce_disconnected(
+    user_id: str, doc: dict, *, hold: "_Lease | None", now: datetime,
+) -> dict | None:
+    """Gmail is disconnected (a revoked grant, or she disconnected it): say
+    on the Dashboard that no new plan is coming. Best effort, one attempt —
+    a disconnect never waits on Sheets and never fails for it. Returns the
+    ``plan`` sub-document to store, or ``None`` when nothing was written."""
+    try:
+        board = _plan_board(doc)
+        plan = dict(doc.get("plan") or {})
+        if board is None or plan.get("notice") == dashboard.NOTICE_DISCONNECTED:
+            return None
+        spreadsheet_id = str((doc.get("sheet") or {}).get("id") or "")
+        with sheet_writer.within_deadline(time.monotonic() + NOTICE_DEADLINE_SECONDS):
+            sheet_writer.write_plan(
+                spreadsheet_id, dashboard.notice_requests(board[0], dashboard.NOTICE_DISCONNECTED),
+                hold=hold, timeout=NOTICE_SOCKET_SECONDS,
+            )
+    except Exception as exc:  # noqa: BLE001 — best effort: a disconnect never fails for this
+        logger.warning(
+            "a12: the Dashboard of user %s was not told Gmail is disconnected (%s)",
+            user_label(user_id), type(exc).__name__,
+        )
+        return None
+    return {**plan, "notice": dashboard.NOTICE_DISCONNECTED, "written_at": _iso(now)}
