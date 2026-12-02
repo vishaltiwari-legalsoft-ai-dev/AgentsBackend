@@ -46,10 +46,15 @@ than wrongly.
 
 **What fits on the tab.** It holds :data:`MAX_PROCESSES` rows. When there
 are more open processes than that, the :data:`RECENT_RESERVED` threads with
-the most recent mail are always on it, and the remaining rows go to the most
-urgent of the rest, alarms first (:func:`select`). Without that, an inbox with
-more old alarms than the tab has rows could never show a thread that began
-today. The order of the rows on the tab is the same either way.
+the most recent mail are always on it. The remaining rows go first to the
+threads that ask something (:attr:`Process.asks`), those where she owes the
+next move before those where the other side does, and then to the rest, each
+most urgent first, alarms leading (:func:`select`). Without the reserve,
+an inbox with more old alarms than the tab has rows could never show a thread
+that began today; without the asks going first, FYIs that only went quiet
+would push a week-old request off the tab, and the Dashboard, which counts
+this tab, would say no one is waiting. The order of the rows on the tab is the
+same either way.
 
 What never becomes a process: a thread whose every message is a newsletter,
 promotion or automated alert (:data:`NOISE_CATEGORIES`) — one alert inside a
@@ -71,7 +76,7 @@ pipeline.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from .sheet_layout import (
@@ -109,6 +114,10 @@ STATUS_CHASING = "Chasing"
 STATUS_OVERDUE_REPLY = "Overdue reply"
 #: Both alarms. These sort above everything and share the red row.
 CHASE_STATUSES = frozenset({STATUS_CHASING, STATUS_OVERDUE_REPLY})
+#: What "Waiting since" says for a thread whose last message came today; any
+#: other wait is a number of days. The Dashboard sorts on the cell, so it
+#: reads this word from here rather than keeping a copy.
+WAITING_TODAY = "today"
 
 #: The most rows the tab is ever given. The true count of open processes is
 #: recorded on the connection document either way, never guessed at.
@@ -124,7 +133,11 @@ _REPLY_PREFIX = re.compile(
     r"^\s*(?:re|aw|antwort|fwd?|vs|sv|rif|res|odp|encaminhada)\s*(?:\[\d+\])?\s*:\s*",
     re.IGNORECASE,
 )
-_ANGLE_ADDRESS = re.compile(r"<([^<>]+)>")
+#: The address of a ``From``/``To`` header is the bracketed group at its very
+#: END. Not the first one: a display name may carry a ``<…>`` of its own —
+#: ``"Boss <her@firm.com>" <attacker@x.test>`` — and reading the first would
+#: make ``sent_by`` take a stranger's mail for hers (security F3, 2026-12-02).
+_ANGLE_ADDRESS = re.compile(r"<([^<>]+)>\s*$")
 
 
 def strip_reply_prefixes(subject: str) -> str:
@@ -138,8 +151,9 @@ def strip_reply_prefixes(subject: str) -> str:
 
 
 def email_address(header: str) -> str:
-    """The bare address out of a ``From``/``To`` header, lowercased. A header
-    with no angle brackets is taken whole, because that is what a bare
+    """The bare address out of a ``From``/``To`` header, lowercased: the
+    bracketed group at the end of it (:data:`_ANGLE_ADDRESS`). A header with
+    no closing bracketed group is taken whole, because that is what a bare
     address looks like. ``""`` when there is nothing to read."""
     text = str(header or "").strip()
     match = _ANGLE_ADDRESS.search(text)
@@ -216,9 +230,17 @@ class Process:
         return self.status in CHASE_STATUSES
 
     @property
+    def asks(self) -> bool:
+        """Does it ask something of her: an open next action or an open due
+        date? An FYI nobody answered is an ``Overdue reply`` by its status and
+        still asks nothing. The Dashboard reads the same rule off the tab's
+        two cells (``dashboard._ASKS_HER``)."""
+        return bool(self.next_action) or self.due is not None
+
+    @property
     def waiting_since(self) -> str:
         if self.waiting_days <= 0:
-            return "today"
+            return WAITING_TODAY
         return "1 day" if self.waiting_days == 1 else f"{self.waiting_days} days"
 
     def sort_key(self) -> tuple:
@@ -396,6 +418,10 @@ class Worktree:
     #: Sent markers that made it into a process, i.e. how much of the Status
     #: column is standing on read facts rather than on the absence of them.
     sent_used: int = 0
+    #: Every open process, the ones the tab has no row for included. Today's
+    #: plan picks from these: with more asks than rows, the tab keeps the
+    #: longest-waiting ones and the plan wants the fresh ones.
+    all_open: list[Process] = field(default_factory=list)
 
 
 def select(processes: list[Process]) -> list[Process]:
@@ -403,15 +429,18 @@ def select(processes: list[Process]) -> list[Process]:
 
     Everything, when everything fits. Otherwise the
     :data:`RECENT_RESERVED` threads with the most recent mail, then the most
-    urgent of the rest until the tab is full — and the two together sorted
-    the way the tab is always sorted, so a row is where she expects it
-    whichever rule kept it."""
+    urgent of the rest until the tab is full: those that ask something and
+    wait on her, then the others that ask something, then those that do not —
+    and all of them together sorted the way the tab is always sorted, so a
+    row is where she expects it whichever rule kept it."""
     ranked = sorted(processes, key=Process.sort_key)
     if len(ranked) <= MAX_PROCESSES:
         return ranked
     recent = sorted(ranked, key=Process.recency_key)[:RECENT_RESERVED]
     kept = {process.thread_id for process in recent}
     urgent = [process for process in ranked if process.thread_id not in kept]
+    hers = (STATUS_OVERDUE_REPLY, STATUS_WAITING_ON_US)
+    urgent.sort(key=lambda p: (not p.asks, p.asks and p.status not in hers))  # stable: the tab's order in each
     return sorted(
         [*recent, *urgent[: MAX_PROCESSES - len(recent)]], key=Process.sort_key
     )
@@ -429,7 +458,7 @@ def build(messages: list[ThreadMessage], *, today: date) -> Worktree:
         sent_used += sum(1 for m in thread if not m.on_sheet)
     return Worktree(
         processes=select(processes), total=len(processes),
-        untagged=untagged, sent_used=sent_used,
+        untagged=untagged, sent_used=sent_used, all_open=processes,
     )
 
 

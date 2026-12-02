@@ -85,6 +85,15 @@ DUE_LATER_FILL, DUE_LATER_TEXT = "#D4F0DC", "#18562E"
 CHASE_FILL, CHASE_TEXT = CATEGORY_STYLE[CATEGORY_LABELS["action_required"]]
 WAITING_ON_US_FILL, WAITING_ON_US_TEXT = IN_PROGRESS_FILL, IN_PROGRESS_TEXT
 WAITING_ON_THEM_FILL, WAITING_ON_THEM_TEXT = DUE_LATER_FILL, DUE_LATER_TEXT
+#: The Dashboard (``dashboard.py``) reuses the palette above and adds no new
+#: colour. Two existing values take a new role there: the FYI pair's text as
+#: general body text, and the newsletter grey as the "previous period" series.
+FYI_FILL, BODY_TEXT = CATEGORY_STYLE[CATEGORY_LABELS["fyi"]]
+NEWSLETTER_GREY = CATEGORY_STYLE[CATEGORY_LABELS["newsletter_promo"]][1]
+#: Type sizes in points. Inbox, Upcoming and Worktree use only the default
+#: 10pt; the Dashboard adds a footnote size, a section size, its title size
+#: and the size of an at-a-glance number.
+TYPE_BODY_PT, TYPE_NOTE_PT, TYPE_SECTION_PT, TYPE_TITLE_PT, TYPE_NUMBER_PT = 10, 9, 11, 12, 16
 
 HEADER_ROW_PIXELS = 34
 #: Width in pixels by column name, every tab. Message ID is hidden: no width.

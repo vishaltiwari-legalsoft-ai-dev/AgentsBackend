@@ -17,7 +17,7 @@ import app  # noqa: F401 — registers the agent roots on sys.path
 from app.config import settings
 from app.services import firestore_repo
 from inbox_triage_agent import (
-    gmail_client, gmail_oauth, pipeline, sheet_writer, summarise, worktree,
+    daily_plan, dashboard, gmail_client, gmail_oauth, pipeline, sheet_writer, summarise, worktree,
 )
 from inbox_triage_agent.gmail_client import HistoryExpired, Message, MessageGone
 from inbox_triage_agent.gmail_oauth import RevokedGrant, Tokens
@@ -334,6 +334,23 @@ class FakeSheet:
         self.grid: dict[int, list[str]] = {}
         self.worktree: list[list[str]] = []
         self.worktree_writes = 0
+        #: every batch today's plan sent to the Dashboard, as sent
+        self.plan_writes: list[list[dict]] = []
+        #: what the next plan write raises instead of writing, when set
+        self.plan_error: Exception | None = None
+        #: the socket deadline each plan write asked for (None: the usual)
+        self.plan_timeouts: list[float | None] = []
+
+    def write_plan(self, spreadsheet_id, requests, *, svc=None, hold=None, timeout=None):
+        """As the real writer: text only, the lease made to outlast the send."""
+        self.plan_timeouts.append(timeout)
+        sheet_writer._raw_only(requests)
+        if hold is not None:
+            hold.cover(sheet_writer.RETRIED_COVER_SECONDS)
+        if self.plan_error is not None:
+            raise self.plan_error
+        self.events.append("write_plan")
+        self.plan_writes.append(copy.deepcopy(requests))
 
     def _put(self, row: int, values: list[str]) -> None:
         cells = self.grid.setdefault(row, [""] * len(HEADERS))
@@ -476,7 +493,7 @@ def sheet(monkeypatch) -> FakeSheet:
     monkeypatch.setattr(sheet_writer, "service", lambda: "sheets-service")
     monkeypatch.setattr(sheet_writer, "service_account_email", lambda: "hub@project.iam.gserviceaccount.com")
     for name in ("check", "id_rows", "blank_action_ids", "write_rows",
-                 "read_inbox", "write_worktree"):
+                 "read_inbox", "write_worktree", "write_plan"):
         monkeypatch.setattr(sheet_writer, name, getattr(fake, name))
     from marketing_research_agent import sources_registry
 
@@ -4798,3 +4815,691 @@ def test_a_genuine_revoke_is_logged_with_googles_code(connected, mailbox, sheet,
     line = next(r.getMessage() for r in caplog.records if "marked revoked" in r.getMessage())
     assert "google_error=invalid_grant/Token has been expired or revoked." in line
     assert pipeline.user_label(UID) in line and UID not in caplog.text
+
+
+# --------------------------------------------------------------------------- #
+# Today's plan — once a day, after the mail, in the sheet's own morning
+# --------------------------------------------------------------------------- #
+
+from zoneinfo import ZoneInfo  # noqa: E402
+
+from google.api_core.exceptions import ServiceUnavailable  # noqa: E402
+
+from inbox_triage_agent.daily_plan import Suggestion  # noqa: E402
+from inbox_triage_agent.sheet_layout import column_letter  # noqa: E402
+
+PLAN_TZ = "Asia/Calcutta"
+BOARD = 712100
+MADE = "2026-12-01T00:00:00+00:00"
+BOARD_KEY = f"{BOARD}@{MADE}"
+REASON = "The AI provider returned an error; today's plan was not written."
+
+
+def _local(hour: int, minute: int = 5, *, day: int = 2, zone: str = PLAN_TZ) -> datetime:
+    """A sheet-local wall-clock time, as the UTC moment a fire is given."""
+    return datetime(2026, 12, day, hour, minute, tzinfo=ZoneInfo(zone)).astimezone(timezone.utc)
+
+
+def _plan_doc(*, zone: str = PLAN_TZ) -> dict:
+    doc = _connected_doc(checked_at=_local(8, 0))
+    doc["sheet"].update(dashboard="ours", dashboard_id=BOARD, dashboard_made=MADE, time_zone=zone)
+    doc["backfill"]["state"] = "done"
+    doc["thread_backfill"] = {"state": "done", "cursor": None, "tagged": 0, "pages": 0, "unresolved": 0}
+    doc["sent_backfill"] = {"state": "done", "cursor": None, "pages": 0, "markers": 0,
+                            "stamped": 0, "unstamped": 0}
+    return doc
+
+
+class FakePlanner:
+    """``daily_plan.generate`` scripted — the model's side is the AI
+    engineer's and is pinned in ``test_daily_plan``; here it is what the
+    pipeline does with each answer. ``summarise.build_fast_llm`` records the
+    socket deadline each plan call would be built with."""
+
+    def __init__(self):
+        self.calls: list[dict] = []
+        self.answer = None
+        self.timeouts: list[float] = []
+        self.retries: list[int | None] = []
+
+    def generate(self, candidates, *, llm=None, now=None):
+        self.calls.append({"candidates": candidates, "llm": llm, "now": now})
+        return self.answer(candidates) if callable(self.answer) else self.answer
+
+
+@pytest.fixture()
+def planner(monkeypatch) -> FakePlanner:
+    fake = FakePlanner()
+    monkeypatch.setattr(daily_plan, "generate", fake.generate)
+
+    def build_fast_llm(*, what, timeout, max_tokens, max_retries=None):
+        fake.timeouts.append(timeout)
+        fake.retries.append(max_retries)
+        return object()
+
+    monkeypatch.setattr(summarise, "build_fast_llm", build_fast_llm)
+    return fake
+
+
+def _nda_row(sheet: FakeSheet) -> None:
+    """One open deadline, due the day after the plan's morning."""
+    sheet.rows["m1"] = 2
+    sheet.grid[2] = [
+        "2026-12-01 10:00", "Rathore Legal <gm@rathorelegal.in>", "NDA", ASKS,
+        "Rathore Legal sent the NDA to sign.", "Sign and return the NDA.", "2026-12-03",
+        message_link("m1"), "m1", "", "",
+    ]
+
+
+@pytest.fixture()
+def planned(connected, sheet, planner) -> FakeStore:
+    connected.connections[UID] = _plan_doc()
+    sheet.check_result = SheetCheck("ok", "Her inbox", "", "ours", "already", dashboard="ours",
+                                    dashboard_sheet_id=BOARD, time_zone=PLAN_TZ)
+    _nda_row(sheet)
+    return connected
+
+
+def _cells(requests: list[dict]) -> dict[str, object]:
+    """What a plan batch puts where, by A1: the text, or ``(text, link)``."""
+    out: dict[str, object] = {}
+    for request in requests:
+        body = request.get("updateCells")
+        if not body:
+            continue
+        start = body["start"]
+        assert start["sheetId"] == BOARD, "the Dashboard, by its sheet id"
+        for dr, line in enumerate(body["rows"]):
+            for dc, value in enumerate(line["values"]):
+                a1 = f"{column_letter(start['columnIndex'] + dc + 1)}{start['rowIndex'] + dr + 1}"
+                text = (value.get("userEnteredValue") or {}).get("stringValue", "")
+                runs = value.get("textFormatRuns")
+                out[a1] = (text, runs[0]["format"]["link"]["uri"]) if runs else text
+    return out
+
+
+def _deadline_and_tidy(candidates):
+    fact = candidates.facts[0]
+    link = message_link(fact.link_message_id)
+    return daily_plan.Ok(suggestions=(
+        Suggestion("Unsubscribe from the Rathore newsletter.", "tidy", "12 emails in 30 days",
+                   (fact.id,), (link,)),
+        Suggestion("Sign and return the NDA to Rathore Legal.", "deadline", "due tomorrow",
+                   (fact.id,), (link,)),
+    ))
+
+
+def test_the_morning_fire_writes_todays_plan_raw_in_chip_order_and_records_it(planned, sheet, planner):
+    planner.answer = _deadline_and_tidy
+    report = pipeline.fire(UID, email=EMAIL, now=_local(8, 5))
+
+    assert report.ok and report.plan == "ok"
+    (call,) = planner.calls
+    assert call["candidates"].today.isoformat() == "2026-12-02", "the sheet's own date"
+    assert [f.type for f in call["candidates"].facts] == ["deadline"], "made from the rows the fire read"
+    assert isinstance(call["llm"], pipeline._BoundedPlanModel)
+    (batch,) = sheet.plan_writes
+    cells = _cells(batch)
+    assert (cells["G3"], cells["G4"], cells["G5"], cells["G6"], cells["G7"]) == (
+        "2026-12-02", "Wed 2 Dec", "2 things for today, most urgent first.", "", "ok")
+    assert (cells["B4"], cells["C4"], cells["D4"]) == (
+        "Due soon", "Sign and return the NDA to Rathore Legal.", "due tomorrow"), "most urgent first"
+    assert cells["E4"] == ("Open email", message_link("m1"))
+    assert cells["B5"] == "Tidy up" and cells["B6"] == cells["C8"] == ""
+    plan = planned.connections[UID]["plan"]
+    assert (plan["date"], plan["state"], plan["outcome"], plan["attempts"], plan["attempt_hour"]) == (
+        "2026-12-02", "ok", "ok", 1, 8)
+    assert plan["on_sheet"] == BOARD_KEY and plan["notice"] == "" and plan["time_zone"] == PLAN_TZ
+    assert [r["chip"] for r in plan["rows"]] == ["Due soon", "Tidy up"]
+
+    later = pipeline.fire(UID, email=EMAIL, now=_local(8, 35))
+    assert later.plan is None and len(planner.calls) == 1 and len(sheet.plan_writes) == 1, \
+        "once a day: no second call, nothing rewritten"
+
+
+def test_the_plan_picks_from_every_open_thread_not_only_the_ones_the_worktree_tab_has_rows_for(
+    planned, sheet, planner, monkeypatch,
+):
+    """The tab gives its rows to the newest threads, then to what has asked
+    longest. With more asks than rows a week-old one has no row, and a plan
+    made from the tab alone would offer her only the stale ones."""
+    monkeypatch.setattr(worktree, "MAX_PROCESSES", 4)
+    monkeypatch.setattr(worktree, "RECENT_RESERVED", 1)
+    planned.connections[UID]["backfill"]["state"] = "done"
+    days_ago = {"new": 1, "ask": 7, **{f"old{i}": 20 + i for i in range(6)}}
+    for number, (mid, ago) in enumerate(days_ago.items(), start=3):
+        sheet.rows[mid] = number
+        sheet.grid[number] = [
+            f"{datetime(2026, 12, 2) - timedelta(days=ago):%Y-%m-%d} 10:00", "Priya <priya@acme.example>", mid,
+            "FYI / update" if mid == "new" else ASKS, "A summary.",
+            "No action — FYI" if mid == "new" else "Reply to Priya.", "", message_link(mid), mid, "", "",
+        ]
+        planned.messages[f"{UID}__{mid}"] = {"user_id": UID, "message_id": mid, "thread_id": f"t-{mid}"}
+    planner.answer = daily_plan.Empty(decided_by=daily_plan.EMPTY_BY_MODEL)
+    assert pipeline.fire(UID, email=EMAIL, now=_local(8, 5)).ok
+    assert sheet.worktree_column("Process") == ["old5", "old4", "old3", "new"]
+    (call,) = planner.calls
+    assert [f.id for f in call["candidates"].facts if f.type == "thread"] == [
+        "thread:t-ask", *[f"thread:t-old{i}" for i in range(6)]]
+
+
+def test_nothing_today_says_so_and_collapses_every_row(planned, sheet, planner):
+    planner.answer = daily_plan.Empty(decided_by=daily_plan.EMPTY_BY_MODEL)
+    assert pipeline.fire(UID, email=EMAIL, now=_local(8, 5)).plan == "empty"
+    (batch,) = sheet.plan_writes
+    cells = _cells(batch)
+    assert (cells["G5"], cells["G7"]) == ("Nothing needs you today.", "empty")
+    assert all(cells[f"{c}{r}"] == "" for c in "BCDE" for r in range(4, 9))
+    heights = [d["updateDimensionProperties"]["properties"]["pixelSize"] for d in batch
+               if "updateDimensionProperties" in d]
+    assert heights == [dashboard.COLLAPSED_ROW_PIXELS] * 5
+
+
+def _yesterdays_plan() -> dict:
+    return {
+        "date": "2026-12-01", "state": "ok", "headline": "1 thing for today.",
+        "rows": [{"chip": "Reply", "text": "Answer Priya.", "why": "waiting 2 days",
+                  "link": message_link("m0")}],
+        "day": "2026-12-01", "outcome": "ok", "attempts": 1, "attempt_hour": 8,
+        "on_sheet": BOARD_KEY, "notice": "",
+    }
+
+
+def test_an_unavailable_plan_writes_only_its_notice_and_the_last_plan_stays(planned, sheet, planner):
+    planned.connections[UID]["plan"] = _yesterdays_plan()
+    planner.answer = daily_plan.Unavailable(code="provider_error", reason=REASON, retry=True)
+
+    assert pipeline.fire(UID, email=EMAIL, now=_local(8, 5)).plan == "unavailable:provider_error"
+
+    (batch,) = sheet.plan_writes
+    assert _cells(batch) == {"G6": (
+        "Today's plan isn't ready: the AI service is not available right now. "
+        "The agent tries again at about 9:00.")}, "G6 alone; no canned rows"
+    plan = planned.connections[UID]["plan"]
+    assert plan["date"] == "2026-12-01" and plan["rows"] == _yesterdays_plan()["rows"], "kept"
+    assert (plan["outcome"], plan["code"], plan["retry"], plan["attempts"]) == (
+        "unavailable", "provider_error", True, 1)
+    assert plan["reason"] == REASON, "the provider's words go to the panel's record only"
+    assert "provider" not in json.dumps(sheet.plan_writes)
+
+
+def test_retries_come_at_nine_and_ten_and_then_the_morning_is_given_up(planned, sheet, planner):
+    planner.answer = daily_plan.Unavailable(code="timeout", reason=REASON, retry=True)
+    notices = []
+    for hour, minute in ((8, 5), (8, 35), (9, 5), (10, 5), (10, 40), (11, 5)):
+        pipeline.fire(UID, email=EMAIL, now=_local(hour, minute))
+        notices.append(_cells(sheet.plan_writes[-1]).get("G6") if sheet.plan_writes else None)
+    assert len(planner.calls) == 3, "attempts at 8, 9 and 10 — never twice an hour, never after 10"
+    assert planned.connections[UID]["plan"]["attempts"] == 3
+    assert notices[0].endswith("tries again at about 9:00.")
+    assert notices[2].endswith("tries again at about 10:00.")
+    assert notices[3] == (
+        "Today's plan could not be written: the AI service was not available this morning. "
+        "The next one is due tomorrow at about 8:00.")
+    assert len(sheet.plan_writes) == 3, "G6 is written only when it changes"
+
+
+def test_a_failure_not_worth_retrying_waits_for_tomorrow_and_a_new_code_gets_the_generic_words(
+    planned, sheet, planner,
+):
+    planner.answer = daily_plan.Unavailable(code="missed_alarm", reason=REASON, retry=False)
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 5))
+    assert _cells(sheet.plan_writes[-1])["G6"] == (
+        "Today's plan could not be written. The next one is due tomorrow at about 8:00.")
+    pipeline.fire(UID, email=EMAIL, now=_local(9, 5))
+    assert len(planner.calls) == 1
+
+
+def test_morning_is_the_sheets_own_and_an_unknown_zone_falls_back_to_the_teams(
+    planned, sheet, planner,
+):
+    planned.connections[UID] = _plan_doc(zone="America/New_York")
+    sheet.check_result = SheetCheck("ok", "Her inbox", "", "ours", "already", dashboard="ours",
+                                    dashboard_sheet_id=BOARD, time_zone="America/New_York")
+    planner.answer = daily_plan.Empty(decided_by=daily_plan.EMPTY_BY_MODEL)
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 5))  # 08:05 in India is 21:35 in New York
+    assert planner.calls == []
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 5, day=3, zone="America/New_York"))
+    assert [c["candidates"].today.isoformat() for c in planner.calls] == ["2026-12-03"]
+    assert _cells(sheet.plan_writes[-1])["G3"] == "2026-12-03"
+
+    planned.connections[UID] = _plan_doc(zone="Mars/Olympus_Mons")
+    sheet.check_result = SheetCheck("ok", "Her inbox", "", "ours", "already", dashboard="ours",
+                                    dashboard_sheet_id=BOARD, time_zone="Mars/Olympus_Mons")
+    planner.calls.clear()
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 5, day=4, zone=str(TEAM_TIMEZONE)))
+    assert len(planner.calls) == 1, "India's morning when the sheet's zone cannot be read"
+
+
+def test_no_plan_while_the_mail_is_still_being_read_and_the_notice_says_why(
+    planned, sheet, planner, mailbox,
+):
+    planned.connections[UID]["backfill"]["state"] = "running"
+    # More of the 90 days than one fire reads, so the backfill is still going
+    # when the fire is done (a listing it finishes would make the plan due).
+    mailbox.listing = [f"gone{i}" for i in range(pipeline.BACKFILL_PER_FIRE * 5)]
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 5))
+    assert planner.calls == []
+    assert _cells(sheet.plan_writes[-1])["G6"] == dashboard.NOTICE_BACKFILL
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 10))
+    assert len(sheet.plan_writes) == 1, "said once"
+
+
+def test_with_the_plan_switched_off_nothing_new_is_generated_or_written(planned, sheet, planner, monkeypatch):
+    monkeypatch.setenv("INBOX_DAILY_PLAN", "0")
+    planner.answer = _deadline_and_tidy
+    report = pipeline.fire(UID, email=EMAIL, now=_local(8, 5))
+    assert report.ok and report.plan is None
+    assert planner.calls == [] and sheet.plan_writes == []
+    assert "plan" not in planned.connections[UID]
+
+
+def test_a_plan_whose_lease_was_lost_is_not_written_and_the_next_fire_writes_it_without_a_new_call(
+    planned, sheet, planner,
+):
+    planner.answer = _deadline_and_tidy
+    sheet.plan_error = pipeline.LeaseLost(pipeline.SKIPPED_LEASE_LOST)
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 5))
+    plan = planned.connections[UID]["plan"]
+    assert sheet.plan_writes == [] and plan["outcome"] == "ok" and plan["on_sheet"] is None
+
+    sheet.plan_error = None
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 10))
+    assert len(planner.calls) == 1, "one model call a day"
+    assert _cells(sheet.plan_writes[-1])["C4"] == "Sign and return the NDA to Rathore Legal."
+
+
+def test_a_plan_write_sheets_refused_is_recorded_and_made_again_from_the_record(planned, sheet, planner):
+    planner.answer = _deadline_and_tidy
+    sheet.plan_error = SheetsUnavailable("Sheets plan write failed after 3 attempts (HTTP 503)")
+    report = pipeline.fire(UID, email=EMAIL, now=_local(8, 5))
+    assert report.ok, "never a failed fire: the mail was written"
+    assert planned.connections[UID]["plan"]["write_error"] == "Sheets plan write failed after 3 attempts (HTTP 503)"
+    sheet.plan_error = None
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 10))
+    assert len(planner.calls) == 1 and planned.connections[UID]["plan"]["write_error"] is None
+
+
+def test_the_plan_waits_for_a_fire_with_time_to_spare_and_never_starves_the_mail(
+    planned, sheet, planner, mailbox, monkeypatch,
+):
+    mailbox.messages["new1"] = _message("new1", "Lunch?", at=datetime(2026, 12, 2, 8, 1, tzinfo=TEAM_TIMEZONE))
+    mailbox.history_added = ["new1"]
+    planner.answer = _deadline_and_tidy
+    with monkeypatch.context() as patch:
+        # A fire whose share leaves less than a worthwhile call.
+        patch.setattr(pipeline, "PLAN_MIN_TRY_SECONDS", pipeline.FIRE_BUDGET_SECONDS)
+        report = pipeline.fire(UID, email=EMAIL, now=_local(8, 5))
+
+    assert [row[ID] for row in sheet.inserted] == ["new1"], "the mail first, whatever the plan wants"
+    assert report.plan is None and planner.calls == [], "too little left for a call: no attempt spent"
+    assert "attempts" not in (planned.connections[UID].get("plan") or {})
+
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 10))
+    (call,) = planner.calls
+    (per_try,) = planner.timeouts
+    assert planner.retries == [daily_plan.PLAN_MAX_RETRIES] == [0], \
+        "no client retry: a provider's Retry-After cannot stretch the call past the fire"
+    assert pipeline.PLAN_MIN_TRY_SECONDS <= per_try <= daily_plan.PLAN_TIMEOUT_SECONDS
+    assert per_try * pipeline.PLAN_MODEL_TRIES + pipeline.PLAN_MODEL_BACKOFF_SECONDS \
+        <= pipeline.FIRE_BUDGET_SECONDS - pipeline.PLAN_WRITE_RESERVE_SECONDS, \
+        "the call ends inside the fire"
+
+
+def test_the_bounded_model_never_starts_a_call_that_could_not_end_inside_the_fire(planner, monkeypatch):
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(pipeline.time, "monotonic", lambda: clock["t"])
+    model = pipeline._BoundedPlanModel(until=1000.0 + 30 + pipeline.PLAN_MODEL_BACKOFF_SECONDS)
+    assert planner.timeouts == [30.0] and planner.retries == [0], "one try, all of it inside the fire"
+    clock["t"] += 20  # a slow first call; a re-ask would now end after the fire
+    model._next = None
+    with pytest.raises(TimeoutError):
+        model.invoke([])
+
+
+def test_a_remade_dashboard_gets_the_stored_plan_back_without_a_model_call(planned, sheet, planner):
+    plan = {**_yesterdays_plan(), "date": "2026-12-02", "day": "2026-12-02", "headline": "1 thing for today."}
+    planned.connections[UID]["plan"] = plan
+    planned.connections[UID]["sheet"]["dashboard_made"] = "2026-12-02T02:00:00+00:00"  # re-made
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 40))
+    assert planner.calls == []
+    cells = _cells(sheet.plan_writes[-1])
+    assert (cells["G3"], cells["G5"], cells["B4"], cells["C4"]) == (
+        "2026-12-02", "1 thing for today.", "Reply", "Answer Priya.")
+    assert cells["E4"] == ("Open email", message_link("m0"))
+
+
+def test_a_plan_call_that_opened_the_model_breaker_stops_the_cron_without_opening_it_twice(
+    planned, sheet, planner,
+):
+    planner.answer = daily_plan.Unavailable(
+        code="account_refused", reason=REASON, retry=True, breaker_opened=True)
+    report = pipeline.fire(UID, email=EMAIL, now=_local(8, 5))
+    assert report.ok and report.model_refused is True
+    assert "breaker:open" not in planned.events, "daily_plan opened it; the pipeline does not again"
+
+
+def test_a_worktree_of_hers_is_not_read_and_the_plan_stands_on_the_mail(planned, sheet, planner):
+    planned.connections[UID]["sheet"]["worktree"] = "claimed"
+    sheet.check_result = SheetCheck("ok", "Her inbox", "", "claimed", "already", dashboard="ours",
+                                    dashboard_sheet_id=BOARD, time_zone=PLAN_TZ)
+    planner.answer = _deadline_and_tidy
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 5))
+    (call,) = planner.calls
+    assert [f.type for f in call["candidates"].facts] == ["deadline"]
+    assert sheet.worktree_writes == 0 and "read_inbox" in sheet.events
+
+
+def test_a_revoked_grant_tells_the_dashboard_no_new_plan_is_coming(planned, sheet, planner, grant):
+    grant["revoked"] = True
+    report = pipeline.fire(UID, email=EMAIL, now=_local(8, 5))
+    assert report.ok is False and planner.calls == []
+    assert _cells(sheet.plan_writes[-1]) == {"G6": dashboard.NOTICE_DISCONNECTED}
+    doc = planned.connections[UID]
+    assert doc["gmail"]["connected"] is False and doc["plan"]["notice"] == dashboard.NOTICE_DISCONNECTED
+
+
+def test_a_disconnect_tells_the_dashboard_once_and_never_fails_for_sheets(planned, sheet, monkeypatch):
+    monkeypatch.setattr(gmail_oauth, "revoke", lambda token: True)
+    sheet.plan_error = SheetsUnavailable("Sheets plan write failed after 1 attempt (timed out)")
+    assert pipeline.disconnect(UID).google_revoked is True, "a Sheets failure does not stop a disconnect"
+    assert sheet.plan_writes == []
+
+    planned.connections[UID] = _plan_doc()
+    sheet.plan_error = None
+    pipeline.disconnect(UID)
+    assert _cells(sheet.plan_writes[-1]) == {"G6": dashboard.NOTICE_DISCONNECTED}
+
+
+@pytest.mark.parametrize("broken", [{"plan": "not a plan"}, {"plan": ["x"]}, {"sheet": "not a sheet"}],
+                         ids=["plan-text", "plan-list", "sheet-text"])
+def test_a_malformed_record_never_stops_a_disconnect_half_way(planned, sheet, monkeypatch, broken):
+    """The messages are already deleted when the Dashboard is told: a defect
+    there would leave the Gmail token stored."""
+    monkeypatch.setattr(gmail_oauth, "revoke", lambda token: True)
+    planned.connections[UID] = {**_plan_doc(), **broken}
+    assert planned.connections[UID]["refresh_token_enc"]
+    assert pipeline.disconnect(UID).google_revoked is True
+    assert "refresh_token_enc" not in planned.connections[UID] and "gmail" not in planned.connections[UID]
+    assert sheet.plan_writes == []
+
+
+def test_a_defect_in_the_plan_path_costs_the_plan_not_the_mail_and_is_tried_once_a_day(
+    planned, sheet, planner, mailbox, monkeypatch, caplog,
+):
+    def broken(processes, mail, *, today):
+        raise KeyError("a field the plan did not expect")
+
+    monkeypatch.setattr(daily_plan, "build_candidates", broken)
+    mailbox.messages["new1"] = _message("new1", "Lunch?", at=datetime(2026, 12, 2, 8, 1, tzinfo=TEAM_TIMEZONE))
+    mailbox.history_added = ["new1"]
+    with caplog.at_level(_logging.ERROR, logger="agentos.inbox.pipeline"):
+        report = pipeline.fire(UID, email=EMAIL, now=_local(8, 5))
+    assert report.ok and report.plan == "unavailable:internal_error"
+    assert [row[ID] for row in sheet.inserted] == ["new1"]
+    assert planned.connections[UID]["checkpoint"]["history_id"] == "900", "the mail was recorded"
+    assert "internal error" in caplog.text
+    assert _cells(sheet.plan_writes[-1])["G6"] == dashboard.NOTICE_NOT_WRITTEN_GENERIC
+    pipeline.fire(UID, email=EMAIL, now=_local(9, 5))
+    assert planner.calls == [], "not retried every fire"
+
+
+def _lunch_arrives(mailbox) -> None:
+    mailbox.messages["new1"] = _message("new1", "Lunch?", at=datetime(2026, 12, 2, 8, 1, tzinfo=TEAM_TIMEZONE))
+    mailbox.history_added = ["new1"]
+
+
+def _assert_lunch_was_recorded(planned, sheet, report) -> None:
+    assert report.ok and report.error is None
+    assert [row[ID] for row in sheet.inserted] == ["new1"]
+    assert [m["message_id"] for m in planned.messages.values()] == ["new1"], "its tracking row is kept"
+    doc = planned.connections[UID]
+    assert doc["checkpoint"]["history_id"] == "900" and doc["last_poll"]["ok"] is True, "the mail was recorded"
+
+
+@pytest.mark.parametrize("broken", ["the write", "the requests", "the notice", "the lease's store"])
+def test_a_plan_that_was_made_and_could_not_be_shown_is_kept_and_shown_later_without_a_second_call(
+    planned, sheet, planner, mailbox, monkeypatch, caplog, broken,
+):
+    """The write comes after the rows and before they are recorded, so no
+    defect in it may escape - and the model call was already paid for."""
+    def defect(*args, **kwargs):
+        raise TypeError("a shape the plan did not expect")
+
+    planner.answer = _deadline_and_tidy
+    _lunch_arrives(mailbox)
+    with monkeypatch.context() as patch, caplog.at_level(_logging.ERROR, logger="agentos.inbox.pipeline"):
+        if broken == "the write":
+            sheet.plan_error = ValueError("the plan writes text only; a non-text cell value was refused")
+        elif broken == "the requests":
+            patch.setattr(dashboard, "shown_plan_requests", defect)
+        elif broken == "the notice":
+            patch.setattr(dashboard, "notice_for", defect)
+        else:
+            sheet.plan_error = ServiceUnavailable("the lease could not be renewed")
+        report = pipeline.fire(UID, email=EMAIL, now=_local(8, 5))
+
+    _assert_lunch_was_recorded(planned, sheet, report)
+    assert report.plan == "ok" and sheet.plan_writes == []
+    plan = planned.connections[UID]["plan"]
+    assert (plan["outcome"], plan["day"], plan["on_sheet"]) == ("ok", "2026-12-02", None)
+    assert plan["write_error"] == pipeline.PLAN_NOT_SHOWN, "our words, never the exception's"
+    (record,) = [r for r in caplog.records if r.exc_info]
+    assert pipeline.user_label(UID) in record.getMessage()
+
+    sheet.plan_error = None
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 10))
+    assert len(planner.calls) == 1, "one model call a day"
+    assert _cells(sheet.plan_writes[-1])["C4"] == "Sign and return the NDA to Rathore Legal."
+    assert planned.connections[UID]["plan"]["write_error"] is None
+
+
+def test_a_defect_in_recording_the_models_answer_does_not_buy_the_same_answer_every_fire(
+    planned, sheet, planner, mailbox, monkeypatch,
+):
+    def broken(suggestions, candidates):
+        raise KeyError("a kind with no chip")
+
+    monkeypatch.setattr(dashboard, "plan_rows", broken)
+    planner.answer = _deadline_and_tidy
+    _lunch_arrives(mailbox)
+    report = pipeline.fire(UID, email=EMAIL, now=_local(8, 5))
+    _assert_lunch_was_recorded(planned, sheet, report)
+    assert report.plan == "unavailable:internal_error"
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 10))
+    pipeline.fire(UID, email=EMAIL, now=_local(9, 5))
+    assert len(planner.calls) == 1, "paid for once, given up for the day"
+
+
+@pytest.mark.parametrize("stored", [
+    {"rows": ["a string, not a row"], "on_sheet": None},
+    {"rows": 7, "on_sheet": None},
+    {"outcome": "unavailable", "retry": True, "attempts": "two"},  # read before the Worktree build too
+    "not a map at all",
+], ids=["a row", "the rows", "the attempts", "the whole record"])
+def test_a_malformed_plan_record_costs_the_plan_not_the_mail(planned, sheet, planner, mailbox, stored):
+    planned.connections[UID]["plan"] = stored if isinstance(stored, str) else {
+        **_yesterdays_plan(), "date": "2026-12-02", "day": "2026-12-02", **stored}
+    planner.answer = daily_plan.Empty(decided_by=daily_plan.EMPTY_BY_MODEL)
+    _lunch_arrives(mailbox)
+    report = pipeline.fire(UID, email=EMAIL, now=_local(8, 35))
+    _assert_lunch_was_recorded(planned, sheet, report)
+    # A new day's plan replaces the record, and with it the defect.
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 5, day=3))
+    plan = planned.connections[UID]["plan"]
+    assert (plan["day"], plan["outcome"], plan["write_error"]) == ("2026-12-03", "empty", None)
+
+
+def test_a_check_stores_the_dashboards_standing_when_it_was_made_and_the_sheets_zone(store, sheet):
+    sheet.check_result = SheetCheck("ok", "Her inbox", "", "ours", "already", dashboard="ours",
+                                    dashboard_sheet_id=BOARD, dashboard_created=True, time_zone=PLAN_TZ)
+    stored = pipeline.set_sheet(UID, SID, email=EMAIL)["sheet"]
+    assert (stored["dashboard"], stored["dashboard_id"], stored["time_zone"]) == ("ours", BOARD, PLAN_TZ)
+    assert stored["dashboard_made"] == stored["checked_at"] and stored["dashboard_note"] == ""
+
+    sheet.check_result = SheetCheck("ok", "Her inbox", "", "ours", "already", dashboard="claimed")
+    stored = pipeline.recheck_sheet(UID, email=EMAIL)["sheet"]
+    assert stored["dashboard"] == "claimed" and stored["dashboard_note"] == dashboard.CLAIMED_NOTE
+    assert stored["time_zone"] == PLAN_TZ, "kept when a check did not carry one"
+
+    sheet.check_result = SheetCheck("not_yours", "")
+    stored = pipeline.recheck_sheet(UID, email=EMAIL)["sheet"]
+    assert stored["dashboard"] == "" and stored["dashboard_id"] is None, "no standing, no plan written"
+
+
+# --------------------------------------------------------------------------- #
+# Adversarial pass, 2026-12-02
+# --------------------------------------------------------------------------- #
+
+def test_time_running_out_between_the_plans_check_and_its_models_build_is_a_wait_not_a_lost_day(
+    planned, sheet, planner, monkeypatch,
+):
+    """DEFECT (narrow race). ``_make_plan`` checks the time left, then reads
+    every Inbox row into facts and builds the candidates, THEN builds
+    ``_BoundedPlanModel(until)``, whose ``_build`` checks again and raises
+    ``TimeoutError`` when a try would now be under ``PLAN_MIN_TRY_SECONDS``.
+    Only ``ModelUnavailable``/``InboxOffline`` are caught around that build,
+    so the ``TimeoutError`` lands in the catch-all: logged as an internal
+    error, recorded ``internal_error`` with ``retry=False`` — today's plan is
+    given up and G6 says it "could not be written" — for what the first
+    check treats as a plain wait (no attempt spent, next fire tries)."""
+    answers = iter([pipeline.PLAN_MIN_TRY_SECONDS + 1.0])  # the first check passes ...
+    monkeypatch.setattr(
+        pipeline, "_plan_try_seconds",
+        lambda until: next(answers, pipeline.PLAN_MIN_TRY_SECONDS - 1.0),  # ... the build, a moment later, does not
+    )
+    planner.answer = _deadline_and_tidy
+    report = pipeline.fire(UID, email=EMAIL, now=_local(8, 5))
+    plan = planned.connections[UID].get("plan") or {}
+    assert report.ok, "the mail is never the casualty"
+    assert report.plan is None and "attempts" not in plan, (
+        f"a wait for time became {report.plan!r} with retry={plan.get('retry')!r}: today's plan given up"
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Fixes after the adversarial pass
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("zone", ["Etc/GMT", "GMT", "UTC", "Etc/UTC"])
+def test_a_gmt_or_utc_sheet_zone_is_a_default_not_her_morning_and_the_zone_used_is_recorded(
+    planned, sheet, planner, zone,
+):
+    planned.connections[UID] = _plan_doc(zone=zone)
+    sheet.check_result = SheetCheck("ok", "Her inbox", "", "ours", "already", dashboard="ours",
+                                    dashboard_sheet_id=BOARD, time_zone=zone)
+    planner.answer = daily_plan.Empty(decided_by=daily_plan.EMPTY_BY_MODEL)
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 5, zone="Etc/GMT"))  # 13:35 in India
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 5, zone=str(TEAM_TIMEZONE)))
+    assert len(planner.calls) == 1, "the team's morning, not 08:00 GMT"
+    assert planned.connections[UID]["plan"]["time_zone"] == str(TEAM_TIMEZONE), "the zone actually used"
+
+
+def test_a_user_whose_plan_is_not_ready_does_not_force_a_worktree_rebuild():
+    doc = _plan_doc()
+    assert pipeline._plan_due_now(doc, _local(8, 5)) is True
+    doc["sent_backfill"]["unstamped"] = 4  # the Worktree's own backfill is still going
+    assert pipeline._plan_due_now(doc, _local(8, 5)) is False
+    doc = _plan_doc()
+    doc["backfill"]["state"] = "running"
+    assert pipeline._plan_due_now(doc, _local(8, 5)) is False
+
+
+def test_a_failed_read_of_the_inbox_for_a_plan_without_her_worktree_waits_an_hour(
+    planned, sheet, planner, monkeypatch,
+):
+    planned.connections[UID]["sheet"]["worktree"] = "claimed"
+    sheet.check_result = SheetCheck("ok", "Her inbox", "", "claimed", "already", dashboard="ours",
+                                    dashboard_sheet_id=BOARD, time_zone=PLAN_TZ)
+    reads = []
+
+    def failing_read(spreadsheet_id, *, svc=None):
+        reads.append(spreadsheet_id)
+        raise SheetsUnavailable("Sheets inbox read failed after 3 attempts (timed out)")
+
+    monkeypatch.setattr(sheet_writer, "read_inbox", failing_read)
+    for minute in (5, 10, 15):
+        assert pipeline.fire(UID, email=EMAIL, now=_local(8, minute)).ok, "the mail is never the casualty"
+    assert len(reads) == 1 and planner.calls == [], "one full read an hour, not one a fire"
+    pipeline.fire(UID, email=EMAIL, now=_local(9, 5))
+    assert len(reads) == 2
+
+
+def test_the_disconnect_notice_never_waits_the_usual_thirty_seconds(planned, sheet, monkeypatch):
+    monkeypatch.setattr(gmail_oauth, "revoke", lambda token: True)
+    pipeline.disconnect(UID)
+    assert sheet.plan_timeouts == [pipeline.NOTICE_SOCKET_SECONDS]
+    assert pipeline.NOTICE_SOCKET_SECONDS < sheet_writer.SHEETS_TIMEOUT_SECONDS
+
+
+def test_a_suggestion_to_check_first_shows_its_chip_and_keeps_it_when_the_tab_is_made_again(
+    planned, sheet, planner,
+):
+    def with_caution(candidates):
+        fact = candidates.facts[0]
+        link = message_link(fact.link_message_id)
+        return daily_plan.Ok(suggestions=(
+            Suggestion(daily_plan.CAUTION_TEXT, "deadline", "asks you to change bank details",
+                       (fact.id,), (link,), caution=True),
+        ))
+
+    planner.answer = with_caution
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 5))
+    cells = _cells(sheet.plan_writes[-1])
+    assert (cells["B4"], cells["C4"], cells["G5"]) == (
+        "Check first", daily_plan.CAUTION_TEXT, "Nothing urgent today. 1 email to check before acting on it.")
+    (row,) = planned.connections[UID]["plan"]["rows"]
+    assert row["chip"] == "Check first" and row["caution"] is True
+
+    planned.connections[UID]["sheet"]["dashboard_made"] = "2026-12-02T03:00:00+00:00"
+    pipeline.fire(UID, email=EMAIL, now=_local(8, 40))
+    assert _cells(sheet.plan_writes[-1])["B4"] == "Check first" and len(planner.calls) == 1
+
+
+def test_a_sheet_in_a_semicolon_locale_records_why_it_has_no_dashboard(store, sheet):
+    sheet.check_result = SheetCheck("ok", "Her inbox", "", "ours", "already",
+                                    dashboard=dashboard.UNSUPPORTED_LOCALE)
+    stored = pipeline.set_sheet(UID, SID, email=EMAIL)["sheet"]
+    assert stored["dashboard"] == "unsupported_locale"
+    assert stored["dashboard_note"] == dashboard.UNSUPPORTED_LOCALE_NOTE
+
+
+def test_a_worktree_tab_made_again_is_filled_on_that_fire_though_its_content_did_not_change(
+    store, mailbox, model, grant, monkeypatch,
+):
+    """She deleted the Worktree tab. Set-up makes it again, empty; the build
+    then produces exactly the rows it produced for the deleted one. Skipping
+    the write because the hash is the same left the tab empty - and the
+    Dashboard's "No one is waiting on a reply from you" a false all-clear -
+    until some thread changed or the day turned."""
+    from inbox_triage_agent.tests.test_sheet_writer import current_sheet
+
+    grid = current_sheet()
+    _real_sheet(monkeypatch, grid)
+    store.connections[UID] = _connected_doc(checked_at=NOW - timedelta(hours=2))
+    mailbox.messages = {"w1": _message("w1")}
+    mailbox.history_added = ["w1"]
+    assert pipeline.fire(UID, email=EMAIL, now=NOW).worktree_rows == 1
+    before = [list(row) for row in grid.grid["Worktree"]]
+
+    grid.delete_tab("Worktree")
+    mailbox.history_added = []
+    sheet_doc = store.connections[UID]["sheet"]
+    sheet_doc["checked_at"] = NOW.isoformat()  # stamped from the real clock; two hours old to the next fire
+    later = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(hours=2))
+    assert later.ok and later.worktree_rows == 1, "filled on the fire that made it"
+    assert [list(row) for row in grid.grid["Worktree"]] == before
+    sheet_doc["checked_at"] = (NOW + timedelta(hours=2)).isoformat()
+    quiet = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(hours=4))
+    assert quiet.ok and quiet.worktree_rows == 0, "and left alone once it says this"
+
+
+def test_a_fire_with_no_time_for_the_plan_does_not_read_the_inbox_for_it(planned, sheet, planner, monkeypatch):
+    """Her own Worktree tab: the plan reads the Inbox itself. The time left is
+    looked at first, or a busy inbox would pay a full read on every fire."""
+    planned.connections[UID]["sheet"]["worktree"] = "claimed"
+    sheet.check_result = SheetCheck("ok", "Her inbox", "", "claimed", "already", dashboard="ours",
+                                    dashboard_sheet_id=BOARD, time_zone=PLAN_TZ)
+    monkeypatch.setattr(pipeline, "PLAN_MIN_TRY_SECONDS", pipeline.FIRE_BUDGET_SECONDS)
+    assert pipeline.fire(UID, email=EMAIL, now=_local(8, 5)).ok
+    assert "read_inbox" not in sheet.events and planner.calls == []

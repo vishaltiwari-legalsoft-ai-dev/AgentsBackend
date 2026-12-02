@@ -25,7 +25,7 @@ import pytest
 from googleapiclient.errors import HttpError
 
 import app  # noqa: F401 — registers the agent roots on sys.path
-from inbox_triage_agent import InboxOffline, sheet_layout, sheet_style, sheet_writer
+from inbox_triage_agent import InboxOffline, dashboard, sheet_layout, sheet_style, sheet_writer
 from inbox_triage_agent.sheet_layout import (
     AGENT_COLUMNS, CATEGORY_LABELS, COL_ACTION, COL_MESSAGE_ID, COL_STATUS, HEADERS,
     LEGACY_AGENT_COLUMNS, STATUS_OPTIONS, UPCOMING_FORMULA, UPCOMING_HEADERS, WORKTREE_HEADERS,
@@ -151,6 +151,19 @@ class FakeSheets:
         self.grid_rows: int | None = None
         #: row ranges a row write gave the plain look back to
         self.plain_rows: list[dict] = []
+        #: The spreadsheet's own time zone, as ``properties.timeZone``
+        self.time_zone: str | None = None
+        #: The spreadsheet's locale, as ``properties.locale`` (``None``: not sent)
+        self.locale: str | None = None
+        #: tab id -> chart ids on it; the protected range ids; tabs' indexes
+        self.charts: dict[int, list[int]] = {}
+        self.protected: dict[int, list[int]] = {}
+        self.index: dict[int, int] = {}
+        #: ``(tab, row, col)`` -> the text runs a cell carries (links)
+        self.runs: dict[tuple[str, int, int], list] = {}
+        #: hidden columns of tabs other than Inbox, by tab id
+        self.hidden_by_tab: dict[int, set[int]] = {}
+        self._next_object_id = 9_000_000
 
     # -- grid helpers ---------------------------------------------------- #
     def rows(self, tab: str) -> list[list[str]]:
@@ -171,9 +184,28 @@ class FakeSheets:
     def row(self, tab: str, row: int, width: int) -> list[str]:
         return [self.cell(tab, row, c) for c in range(width)]
 
+    def title_of(self, sheet_id: int) -> str:
+        return next(title for title, tab_id in self.tabs.items() if tab_id == sheet_id)
+
+    def delete_tab(self, title: str) -> None:
+        """She deleted a tab: it goes with everything on it."""
+        sheet_id = self.tabs.pop(title)
+        self.grid.pop(title, None)
+        self.charts.pop(sheet_id, None)
+        self.protected.pop(sheet_id, None)
+        self.rules.pop(sheet_id, None)
+        self.runs = {k: v for k, v in self.runs.items() if k[0] != title}
+
+    def rename_tab(self, old: str, new: str) -> None:
+        self.tabs[new] = self.tabs.pop(old)
+        self.grid[new] = self.grid.pop(old, [])
+        self.runs = {((new if k[0] == old else k[0]), k[1], k[2]): v for k, v in self.runs.items()}
+
     def _read(self, a1: str, render: str = "FORMATTED_VALUE") -> dict:
         m = _A1.match(a1)
         tab = m["tab"]
+        if tab and tab.startswith("'") and tab.endswith("'"):
+            tab = tab[1:-1].replace("''", "'")
         c1, c2 = _col(m["c1"]), _col(m["c2"] or m["c1"])
         grid = self.rows(tab)
         r1 = int(m["r1"]) - 1 if m["r1"] else 0
@@ -228,6 +260,10 @@ class FakeSheets:
                 "conditionalFormats": copy.deepcopy(self.rules.get(sheet_id, [])),
                 "bandedRanges": [{"bandedRangeId": b} for b in self.bandings.get(sheet_id, [])],
             }
+            if self.charts.get(sheet_id):
+                out["charts"] = [{"chartId": c} for c in self.charts[sheet_id]]
+            if self.protected.get(sheet_id):
+                out["protectedRanges"] = [{"protectedRangeId": p} for p in self.protected[sheet_id]]
             if title != "Inbox":
                 return out
             height = self.inbox_grid_rows()
@@ -254,7 +290,8 @@ class FakeSheets:
             return out
 
         return self._answer("get", kw, lambda: {
-            "properties": {"title": self.title},
+            "properties": {"title": self.title, **({"timeZone": self.time_zone} if self.time_zone else {}),
+                           **({"locale": self.locale} if self.locale else {})},
             "sheets": [sheet(t, i) for t, i in self.tabs.items()],
             "developerMetadata": copy.deepcopy(self.metadata),
         })
@@ -279,7 +316,29 @@ class FakeSheets:
                 return request["insertDimension"]["range"]["dimension"] == "ROWS"
             return "updateCells" in request and request["updateCells"]["start"]["rowIndex"] > 0
 
-        if any("addSheet" in r for r in requests):
+        inbox_id = self.tabs.get("Inbox")
+
+        def off_inbox(request) -> bool:
+            for key in ("updateCells", "updateDimensionProperties"):
+                body = request.get(key) or {}
+                where = body.get("start") or body.get("range") or {}
+                if body and where.get("sheetId") not in (None, inbox_id):
+                    return True
+            return False
+
+        def in_plan(request) -> bool:
+            """The cells and rows only today's plan writes: G3:G7 and B4:E8."""
+            if "updateCells" in request:
+                start = request["updateCells"]["start"]
+                return (start["columnIndex"] == dashboard.PLAN_DATE[0] - 1 and 2 <= start["rowIndex"] <= 6) or (
+                    start["columnIndex"] == 1 and start["rowIndex"] == dashboard.PLAN_FIRST_ROW - 1)
+            rng = (request.get("updateDimensionProperties") or {}).get("range") or {}
+            return rng.get("dimension") == "ROWS" and rng.get("startIndex", -1) >= dashboard.PLAN_FIRST_ROW - 1 \
+                and rng.get("endIndex", 99) <= dashboard.PLAN_LAST_ROW
+
+        if creates(dashboard.MARKER_KEY) or creates(dashboard.FORMAT_KEY):
+            name = "batchUpdate:dashboard"
+        elif any("addSheet" in r for r in requests):
             name = "batchUpdate:addSheet"
         elif creates(sheet_style.FORMAT_MARKER_KEY):
             # The layout batch writes a marker too — the Worktree tab's — so
@@ -287,6 +346,8 @@ class FakeSheets:
             name = "batchUpdate:format"
         elif any("sortRange" in r for r in requests):
             name = "batchUpdate:order"
+        elif any(off_inbox(r) for r in requests):
+            name = "batchUpdate:plan" if all(in_plan(r) for r in requests) else "batchUpdate:repair"
         elif any(moves_rows(r) for r in requests):
             name = "batchUpdate:rows"
         elif creates(sheet_layout.ORDER_MARKER_KEY):
@@ -363,11 +424,51 @@ class FakeSheets:
                     replies.append({})
                     continue
                 if "addSheet" in request:
-                    title = request["addSheet"]["properties"]["title"]
-                    self._next_sheet_id += 1
-                    self.tabs[title] = self._next_sheet_id
+                    props = request["addSheet"]["properties"]
+                    title = props["title"]
+                    # Case-insensitive, as Sheets is: on the throwaway sheet
+                    # (2026-12-02) addSheet "dashboard" and "DASHBOARD" were
+                    # both refused while a tab "Dashboard" existed.
+                    if title.lower() in {t.lower() for t in self.tabs}:
+                        refuse(f'A sheet with the name "{title}" already exists. Please enter another name.')
+                    if props.get("sheetId") is not None:
+                        if props["sheetId"] in self.tabs.values():
+                            refuse(f"Invalid requests[0].addSheet: Sheet with id {props['sheetId']} already exists.")
+                        new_id = int(props["sheetId"])
+                    else:
+                        self._next_sheet_id += 1
+                        new_id = self._next_sheet_id
+                    self.tabs[title] = new_id
+                    if "index" in props:
+                        self.index[new_id] = props["index"]
                     self.rows(title)
-                    replies.append({"addSheet": {"properties": {"title": title, "sheetId": self._next_sheet_id}}})
+                    replies.append({"addSheet": {"properties": {"title": title, "sheetId": new_id}}})
+                    continue
+                if "addChart" in request:
+                    chart = request["addChart"]["chart"]
+                    on = chart["position"]["overlayPosition"]["anchorCell"]["sheetId"]
+                    if on not in self.tabs.values():
+                        refuse(f"No grid with id: {on}")
+                    chart_id = chart.get("chartId")
+                    if chart_id is None:
+                        self._next_object_id += 1
+                        chart_id = self._next_object_id
+                    elif any(chart_id in ids for ids in self.charts.values()):
+                        refuse(f"Invalid requests[0].addChart: Chart ID {chart_id} already exists.")
+                    self.charts.setdefault(on, []).append(chart_id)
+                    replies.append({})
+                    continue
+                if "addProtectedRange" in request:
+                    protected = request["addProtectedRange"]["protectedRange"]
+                    on = protected["range"]["sheetId"]
+                    pid = protected.get("protectedRangeId")
+                    if pid is None:
+                        self._next_object_id += 1
+                        pid = self._next_object_id
+                    elif any(pid in ids for ids in self.protected.values()):
+                        refuse(f"Invalid requests[0].addProtectedRange: Protected range ID {pid} already exists.")
+                    self.protected.setdefault(on, []).append(pid)
+                    replies.append({})
                     continue
                 if "insertDimension" in request and (
                     request["insertDimension"]["range"]["dimension"] == "ROWS"
@@ -471,15 +572,32 @@ class FakeSheets:
                         grid[i] = row
                 elif "updateCells" in request:
                     start = request["updateCells"]["start"]
+                    on = start.get("sheetId", inbox_id)
+                    if on not in self.tabs.values():
+                        refuse(f"Invalid requests[0].updateCells: No grid with id: {on}")
+                    tab = self.title_of(on)
+                    fields = request["updateCells"].get("fields") or ""
                     for dr, row in enumerate(request["updateCells"]["rows"]):
                         for dc, value in enumerate(row["values"]):
                             entered = value.get("userEnteredValue") or {}
-                            assert set(entered) <= {"stringValue"}, "text only, never a formula"
-                            self.put("Inbox", start["rowIndex"] + dr, start["columnIndex"] + dc,
-                                     entered.get("stringValue", ""))
+                            if tab == "Inbox":
+                                assert set(entered) <= {"stringValue"}, "text only, never a formula"
+                            assert len(entered) <= 1
+                            stored = next(iter(entered.values()), "")
+                            at = (tab, start["rowIndex"] + dr, start["columnIndex"] + dc)
+                            self.put(*at, stored)
+                            if "textFormatRuns" in fields:
+                                if value.get("textFormatRuns"):
+                                    self.runs[at] = copy.deepcopy(value["textFormatRuns"])
+                                else:
+                                    self.runs.pop(at, None)
                 elif "updateDimensionProperties" in request:
                     rng = request["updateDimensionProperties"]["range"]
-                    self.hidden.update(range(rng["startIndex"], rng["endIndex"]))
+                    if rng["sheetId"] == inbox_id:
+                        self.hidden.update(range(rng["startIndex"], rng["endIndex"]))
+                    else:
+                        self.hidden_by_tab.setdefault(rng["sheetId"], set()).update(
+                            range(rng["startIndex"], rng["endIndex"]))
                 elif "setDataValidation" in request:
                     rng = request["setDataValidation"]["range"]
                     values = request["setDataValidation"]["rule"]["condition"]["values"]
@@ -493,14 +611,16 @@ class FakeSheets:
         snapshot = copy.deepcopy((self.grid, self.tabs, self.hidden, self.dropdowns, self.rules,
                                   self.bandings, self.metadata, self.styled, self.band_start,
                                   self.merges, self.hidden_rows, self.filtered_rows,
-                                  self.grid_rows, self.plain_rows))
+                                  self.grid_rows, self.plain_rows, self.charts, self.protected,
+                                  self.index, self.runs, self.hidden_by_tab))
         try:
             return _Req(apply())
         except _Refused as refused:
             (self.grid, self.tabs, self.hidden, self.dropdowns, self.rules,
              self.bandings, self.metadata, self.styled, self.band_start,
              self.merges, self.hidden_rows, self.filtered_rows,
-             self.grid_rows, self.plain_rows) = snapshot
+             self.grid_rows, self.plain_rows, self.charts, self.protected,
+             self.index, self.runs, self.hidden_by_tab) = snapshot
             return _Req(error=_http_error(400, str(refused)))
 
     def _values_get(self, **kw):
@@ -625,7 +745,7 @@ def test_check_maps_a_refused_write_to_not_editable_and_hides_the_title():
 def test_check_ok_also_sets_the_sheet_up():
     sheets = FakeSheets()
     assert _check(sheets) == sheet_writer.SheetCheck("ok", "Her inbox")
-    assert set(sheets.tabs) == {"Inbox", "Upcoming", "Worktree"}
+    assert set(sheets.tabs) == {"Inbox", "Upcoming", "Worktree", dashboard.DASHBOARD_TAB}
     assert sheets.row("Inbox", 0, len(HEADERS)) == list(HEADERS)
     assert sheets.row("Upcoming", 0, len(UPCOMING_HEADERS)) == list(UPCOMING_HEADERS)
     assert sheets.row("Worktree", 0, len(WORKTREE_HEADERS)) == list(WORKTREE_HEADERS)
@@ -653,7 +773,8 @@ def test_setup_on_a_fresh_sheet_creates_tabs_headers_layout_and_the_formula():
     assert sheets.names() == [
         "get", "batchUpdate:addSheet", "values.batchGet", "batchUpdate:layout",
         "values.batchUpdate", "values.update", "get", "batchUpdate:format",
-    ], "the look is its own batch, last, after the headers it styles exist"
+        "get", "batchUpdate:dashboard",
+    ], "the look is its own batch after the headers it styles exist; the Dashboard is made last, whole"
     read = next(c[1] for c in sheets.calls if c[0] == "values.batchGet")
     assert read["valueRenderOption"] == "FORMULA", "A2 must be compared as a formula"
     requests = _layout_requests(sheets)
@@ -745,8 +866,9 @@ def test_a_legacy_sheet_is_migrated_in_place_with_every_cell_kept():
     insert = requests[0]["insertDimension"]["range"]
     assert (insert["dimension"], insert["startIndex"], insert["endIndex"]) == ("COLUMNS", 5, 6)
     batches = [c[0] for c in sheets.calls if c[0].startswith("batchUpdate")]
-    assert batches == ["batchUpdate:addSheet", "batchUpdate:layout", "batchUpdate:format"], (
-        "the migration is one atomic batch; the look follows it, separately")
+    assert batches == [
+        "batchUpdate:addSheet", "batchUpdate:layout", "batchUpdate:format", "batchUpdate:dashboard",
+    ], "the migration is one atomic batch; the look follows it, separately; then the Dashboard"
     assert sheets.metadata and len(sheets.agent_rules("Inbox")) == len(sheet_style.inbox_rules(1))
 
     grid = sheets.grid["Inbox"]
@@ -1111,7 +1233,9 @@ def test_a_refused_formatting_pass_is_recorded_logged_without_the_id_and_rows_st
     text = caplog.text
     assert "formatting was not applied" in text and "HTTP 400" in text
     assert SID not in text and "googleapis" not in text
-    assert format_markers(sheets) == [] and sheets.rules == {}, "no marker: the next check retries"
+    assert format_markers(sheets) == [] and not any(
+        sheets.rules.get(sheets.tabs[tab]) for tab in ("Inbox", "Upcoming", "Worktree")
+    ), "no marker: the next check retries"
     assert sheet_writer.id_rows(SID, svc=sheets) == {}
     assert sheet_writer.write_rows(
         SID, [["2026-09-17 10:05", "f", "s", "c", "sum", "act", "", "l", "m1"]], svc=sheets
@@ -2766,3 +2890,554 @@ def test_the_drive_check_is_bounded_by_the_same_deadline_with_its_own_socket_tim
         with pytest.raises(sheet_writer.SheetsUnreachable, match=re.escape("Drive permissions failed after 1 attempt")):
             sheet_writer._run(req, what="permissions", service="Drive")
     assert req.executes == 1
+
+
+# --------------------------------------------------------------------------- #
+# The Dashboard tab — made whole, found by its marker, repaired hourly
+# --------------------------------------------------------------------------- #
+
+def _dashboard_markers(sheets: FakeSheets) -> list[dict]:
+    return [m for m in sheets.metadata if m["metadataKey"] == dashboard.MARKER_KEY]
+
+
+def _board_cell(sheets: FakeSheets, cell: tuple[int, int], tab: str = dashboard.DASHBOARD_TAB):
+    col, row = cell
+    return sheets.cell(tab, row - 1, col - 1)
+
+
+def test_a_fresh_sheet_gets_the_whole_dashboard_in_one_atomic_batch_leftmost_and_marked():
+    sheets = FakeSheets()
+    done = sheet_writer.setup(SID, svc=sheets)
+
+    assert (done.dashboard, done.dashboard_sheet_id, done.dashboard_created) == (
+        dashboard.OURS, dashboard.PREFERRED_SHEET_ID, True)
+    board = sheets.tabs[dashboard.DASHBOARD_TAB]
+    assert board == dashboard.PREFERRED_SHEET_ID and sheets.index[board] == 0, "leftmost"
+    assert sheets.names().count("batchUpdate:dashboard") == 1, "one batch, the tab with everything on it"
+    assert [m["metadataValue"] for m in _dashboard_markers(sheets)] == [str(board)]
+    assert [m["metadataValue"] for m in sheets.metadata if m["metadataKey"] == dashboard.FORMAT_KEY] == ["1"]
+    assert [m["metadataValue"] for m in format_markers(sheets)] == [sheet_style.FORMAT_VERSION] == ["2"], \
+        "the Inbox look is not re-versioned for the Dashboard"
+    assert sheets.charts[board] == [dashboard.CHART_DAILY_ID, dashboard.CHART_KINDS_ID]
+    assert sheets.protected[board] == [dashboard.PROTECTED_RANGE_ID]
+    assert sheets.hidden_by_tab[board] == set(range(6, 17)), "G..Q hidden"
+    assert sheets.hidden == {COL_MESSAGE_ID - 1}, "Inbox's own hidden column untouched"
+    wanted = dashboard.formula_cells(
+        inbox_id=sheets.tabs["Inbox"], upcoming_id=sheets.tabs["Upcoming"],
+        worktree_id=sheets.tabs["Worktree"],
+    )
+    for cell, want in wanted.items():
+        assert want.matches(_board_cell(sheets, cell)), cell
+    assert _board_cell(sheets, dashboard.TITLE) == "What needs you today"
+
+
+def test_an_hourly_check_on_a_healthy_dashboard_reads_it_in_the_header_read_and_writes_nothing():
+    sheets = current_sheet()
+    done = sheet_writer.setup(SID, svc=sheets)
+    assert sheets.names() == ["get", "values.batchGet", "batchUpdate:layout"], \
+        "no call of the Dashboard's own: its formulas ride in the header read"
+    read = next(kw for name, kw in sheets.calls if name == "values.batchGet")
+    assert read["ranges"][-1] == "'Dashboard'!A1:Q70" and read["valueRenderOption"] == "FORMULA"
+    assert (done.dashboard, done.dashboard_created) == (dashboard.OURS, False)
+
+
+def test_a_tab_she_named_dashboard_is_hers_and_is_never_read_or_written():
+    sheets = FakeSheets(tabs={"Inbox": 1, "Upcoming": 2, "Dashboard": 3})
+    sheets.put("Dashboard", 0, 0, "her own numbers")
+    before = copy.deepcopy(sheets.grid["Dashboard"])
+    check = _check(sheets)
+    assert check.status == "ok" and check.dashboard == dashboard.CLAIMED and check.dashboard_sheet_id is None
+    assert sheets.grid["Dashboard"] == before and not _dashboard_markers(sheets)
+    assert "batchUpdate:dashboard" not in sheets.names() and "batchUpdate:repair" not in sheets.names()
+    read = next(kw for name, kw in sheets.calls if name == "values.batchGet")
+    assert not any("Dashboard" in r for r in read["ranges"]), "not even read"
+    assert sheets.rules.get(3) is None and not sheets.charts.get(3)
+
+
+def test_the_marker_beats_the_title_a_renamed_dashboard_is_still_ours_and_only_its_broken_cell_is_rewritten():
+    sheets = current_sheet()
+    sheets.rename_tab(dashboard.DASHBOARD_TAB, "Her name for it")
+    board = sheets.tabs["Her name for it"]
+    sheets.put("Her name for it", 7, 6, "=IFERROR(MAX(0,COUNTA(#REF!)-1),0)")  # G8
+    sheets.calls.clear()
+
+    done = sheet_writer.setup(SID, svc=sheets)
+
+    assert (done.dashboard, done.dashboard_sheet_id, done.dashboard_created) == (dashboard.OURS, board, False)
+    assert dashboard.DASHBOARD_TAB not in sheets.tabs, "no second tab, and the name she gave it stays"
+    read = next(kw for name, kw in sheets.calls if name == "values.batchGet")
+    assert read["ranges"][-1] == "'Her name for it'!A1:Q70"
+    (repair,) = [kw for name, kw in sheets.calls if name == "batchUpdate:repair"]
+    (request,) = repair["body"]["requests"]
+    assert request["updateCells"]["start"] == {"sheetId": board, "rowIndex": 7, "columnIndex": 6}
+    assert _board_cell(sheets, dashboard.EMAILS_ON_SHEET, "Her name for it") == \
+        "=IFERROR(MAX(0,COUNTA(Inbox!I:I)-1),0)"
+
+
+def test_a_deleted_dashboard_is_made_again_on_the_next_check_with_one_fresh_marker():
+    sheets = current_sheet()
+    sheets.delete_tab(dashboard.DASHBOARD_TAB)
+    done = sheet_writer.setup(SID, svc=sheets)
+    assert done.dashboard == dashboard.OURS and done.dashboard_created is True
+    assert dashboard.DASHBOARD_TAB in sheets.tabs
+    assert [m["metadataValue"] for m in _dashboard_markers(sheets)] == [str(done.dashboard_sheet_id)], \
+        "the stale marker is replaced, not joined"
+    assert len(sheets.charts[done.dashboard_sheet_id]) == 2
+
+
+def test_an_inbox_under_a_new_id_has_every_formula_that_reads_it_entered_again_and_the_ids_recorded():
+    """The tab came back under another id (made again by an earlier check, or
+    by her): its #gid= link is rewritten because its text differs, and every
+    formula that reads Inbox is entered again although its text does not —
+    a formula keeps its text when its tab is deleted but stays bound to the
+    dead one (throwaway sheet, 2026-12-02). Then the record of which ids the
+    formulas were entered against says 4242, and the next check is quiet."""
+    sheets = current_sheet()
+    sheets.tabs["Inbox"] = 4242
+    sheets.calls.clear()
+    sheet_writer.setup(SID, svc=sheets)
+    assert _board_cell(sheets, (5, 15)) == '=HYPERLINK("#gid=4242","Open Inbox")'
+    wanted = dashboard.formula_cells(inbox_id=4242, upcoming_id=sheets.tabs["Upcoming"],
+                                     worktree_id=sheets.tabs["Worktree"])
+    reads_inbox = {cell for cell, want in wanted.items() if dashboard.reads_tab(want, "Inbox")}
+    assert _repaired_cells(sheets) == reads_inbox | {(5, 15)}, "Inbox's readers and its link, no others"
+    (wired,) = [m for m in sheets.metadata if m["metadataKey"] == dashboard.WIRED_KEY]
+    assert wired["metadataValue"] == (
+        f"inbox=4242;upcoming={sheets.tabs['Upcoming']};worktree={sheets.tabs['Worktree']}")
+    sheets.calls.clear()
+    sheet_writer.setup(SID, svc=sheets)
+    assert "batchUpdate:repair" not in sheets.names()
+
+
+def test_a_worktree_of_hers_leaves_the_dashboard_reading_nothing_of_it():
+    sheets = FakeSheets(tabs={"Inbox": 1, "Upcoming": 2, "Worktree": 3})
+    sheets.put("Worktree", 1, 2, "Overdue reply")
+    done = sheet_writer.setup(SID, svc=sheets)
+    assert done.worktree == sheet_writer.WORKTREE_CLAIMED and done.dashboard == dashboard.OURS
+    grid = sheets.grid[dashboard.DASHBOARD_TAB]
+    assert not any("Worktree!" in str(cell) for row in grid for cell in row)
+    assert _board_cell(sheets, (4, 12)) == "Unavailable: your sheet has its own Worktree tab"
+
+
+def test_with_the_dashboard_switched_off_nothing_new_is_made_or_repaired_and_nothing_is_removed(monkeypatch):
+    monkeypatch.setenv("INBOX_DASHBOARD", "0")
+    fresh = FakeSheets()
+    assert sheet_writer.setup(SID, svc=fresh).dashboard == dashboard.OFF
+    assert dashboard.DASHBOARD_TAB not in fresh.tabs and "batchUpdate:dashboard" not in fresh.names()
+
+    monkeypatch.delenv("INBOX_DASHBOARD")
+    sheets = current_sheet()
+    sheets.put(dashboard.DASHBOARD_TAB, 7, 6, "=BROKEN()")
+    monkeypatch.setenv("INBOX_DASHBOARD", "off")
+    done = sheet_writer.setup(SID, svc=sheets)
+    assert (done.dashboard, done.dashboard_sheet_id) == (dashboard.OURS, sheets.tabs[dashboard.DASHBOARD_TAB]), \
+        "an existing tab of the agent's is still reported, so a plan can still reach it"
+    assert sheets.names() == ["get", "values.batchGet", "batchUpdate:layout"], "not read, not repaired"
+    assert _board_cell(sheets, dashboard.EMAILS_ON_SHEET) == "=BROKEN()"
+
+
+def test_a_refused_creation_leaves_no_tab_and_no_marker_and_rows_still_flow():
+    sheets = FakeSheets()
+    sheets.fail["batchUpdate:dashboard"] = _http_error(400, "Invalid requests[150].addChart: bad")
+    check = _check(sheets)
+    assert check.status == "ok" and check.dashboard == dashboard.FAILED
+    assert dashboard.DASHBOARD_TAB not in sheets.tabs and not _dashboard_markers(sheets)
+    assert sheet_writer.write_rows(
+        SID, [["2026-09-17 10:05", "f", "s", "c", "sum", "act", "", "l", "m1"]], svc=sheets
+    ).new_rows == [2]
+    del sheets.fail["batchUpdate:dashboard"]
+    assert _check(sheets).dashboard_created is True, "the next check makes it"
+
+
+def test_an_atomic_refusal_inside_the_creation_batch_rolls_the_whole_tab_back():
+    """A chart id taken by an object the id read did not see: Sheets refuses
+    the batch, and none of it — not the tab, not a marker — is left."""
+    sheets = FakeSheets(tabs={"Inbox": 1, "Upcoming": 2})
+    sheets.charts = {2: [dashboard.CHART_DAILY_ID]}
+    real_get = sheets._get
+
+    def blind_get(**kw):  # the id read misses the chart her Upcoming tab holds
+        if kw.get("fields") == sheet_writer._DASHBOARD_IDS_FIELDS:
+            sheets.calls.append(("get", kw))
+            return _Req({"sheets": []})
+        return real_get(**kw)
+
+    sheets._get = blind_get
+    assert sheet_writer.setup(SID, svc=sheets).dashboard == dashboard.FAILED
+    assert dashboard.DASHBOARD_TAB not in sheets.tabs and not _dashboard_markers(sheets)
+    assert sheets.charts == {2: [dashboard.CHART_DAILY_ID]}
+
+
+def test_a_chart_id_she_already_uses_does_not_block_creation():
+    sheets = FakeSheets(tabs={"Inbox": 1, "Upcoming": 2})
+    sheets.charts = {2: [dashboard.CHART_DAILY_ID]}
+    sheets.protected = {1: [dashboard.PROTECTED_RANGE_ID]}
+    done = sheet_writer.setup(SID, svc=sheets)
+    assert done.dashboard_created is True
+    daily, kinds = sheets.charts[done.dashboard_sheet_id]
+    assert daily != dashboard.CHART_DAILY_ID and kinds == dashboard.CHART_KINDS_ID
+    assert sheets.protected[done.dashboard_sheet_id] != [dashboard.PROTECTED_RANGE_ID]
+
+
+def test_a_creation_whose_reply_was_lost_is_found_by_its_marker_and_not_sent_again():
+    sheets = FakeSheets()
+    real = sheets._batch_update
+
+    def applied_but_unanswered(**kw):
+        req = real(**kw)
+        if sheets.calls[-1][0] != "batchUpdate:dashboard":
+            return req
+        req.execute()
+        return _Req(error=TimeoutError("timed out"))
+
+    sheets._batch_update = applied_but_unanswered
+    done = sheet_writer.setup(SID, svc=sheets)
+    assert done.dashboard == dashboard.OURS and done.dashboard_created is True
+    assert sheets.names().count("batchUpdate:dashboard") == 1, "sent once"
+
+
+def test_a_dashboard_whose_look_is_of_another_version_is_restyled_once_without_new_charts():
+    sheets = current_sheet()
+    for entry in sheets.metadata:
+        if entry["metadataKey"] == dashboard.FORMAT_KEY:
+            entry["metadataValue"] = "0"
+    board = sheets.tabs[dashboard.DASHBOARD_TAB]
+    rules_before = len(sheets.rules[board])
+    sheets.calls.clear()
+    sheet_writer.setup(SID, svc=sheets)
+    assert sheets.names().count("batchUpdate:dashboard") == 1
+    assert len(sheets.rules[board]) == rules_before, "replaced, not doubled"
+    assert len(sheets.charts[board]) == 2
+    sheets.calls.clear()
+    sheet_writer.setup(SID, svc=sheets)
+    assert "batchUpdate:dashboard" not in sheets.names(), "once per version"
+
+
+def test_the_spreadsheets_own_time_zone_is_reported_by_the_check():
+    sheets = FakeSheets()
+    sheets.time_zone = "America/New_York"
+    assert _check(sheets).time_zone == "America/New_York"
+    assert _check(FakeSheets()).time_zone == ""
+
+
+def test_the_plan_is_one_text_only_batch_on_the_dashboard_and_waits_on_the_lease():
+    sheets = current_sheet()
+    board = sheets.tabs[dashboard.DASHBOARD_TAB]
+    lease = _Lease(sheets)
+    row = dashboard.PlanRow("Reply", "=HYPERLINK(\"http://evil\",\"x\")", "overdue reply, 5 days",
+                            sheet_layout.message_link("m1"))
+    requests = dashboard.plan_requests(board, date_iso="2026-12-02", state="ok",
+                                       headline="1 thing for today.", notice="", rows=[row])
+    sheet_writer.write_plan(SID, requests, svc=sheets, hold=lease)
+
+    assert sheets.names() == ["batchUpdate:plan"]
+    assert lease.asked == [(f"cover {sheet_writer.RETRIED_COVER_SECONDS:g}", 0)], "before the send"
+    assert _board_cell(sheets, (3, 4)) == "=HYPERLINK(\"http://evil\",\"x\")", "stored as text, never run"
+    assert _board_cell(sheets, (5, 4)) == "Open email"
+    assert sheets.runs[(dashboard.DASHBOARD_TAB, 3, 4)][0]["format"]["link"]["uri"] == \
+        sheet_layout.message_link("m1")
+    assert _board_cell(sheets, dashboard.PLAN_DATE) == "2026-12-02"
+
+
+def test_the_plan_writer_refuses_a_formula_before_anything_is_sent():
+    sheets = current_sheet()
+    bad = [{"updateCells": {"start": {"sheetId": 1, "rowIndex": 3, "columnIndex": 1},
+                            "rows": [{"values": [{"userEnteredValue": {"formulaValue": "=1"}}]}],
+                            "fields": "userEnteredValue"}}]
+    with pytest.raises(ValueError, match="text only"):
+        sheet_writer.write_plan(SID, bad, svc=sheets)
+    assert sheets.calls == []
+
+
+def test_a_plan_aimed_at_a_deleted_dashboard_is_refused_and_lands_nowhere_else():
+    sheets = current_sheet()
+    board = sheets.tabs[dashboard.DASHBOARD_TAB]
+    sheets.delete_tab(dashboard.DASHBOARD_TAB)
+    sheets.tabs["Dashboard"] = 7  # she made her own in its place
+    sheets.grid["Dashboard"] = [["hers"]]
+    with pytest.raises(sheet_writer.SheetsRefused):
+        sheet_writer.write_plan(SID, dashboard.notice_requests(board, "x"), svc=sheets)
+    assert sheets.grid["Dashboard"] == [["hers"]]
+
+
+# --------------------------------------------------------------------------- #
+# Adversarial pass, 2026-12-02 — defects reproduced live on the throwaway sheet
+# --------------------------------------------------------------------------- #
+
+def _repaired_cells(sheets: FakeSheets) -> set[tuple[int, int]]:
+    """``(column, row)`` of every Dashboard cell the hourly repair rewrote."""
+    out: set[tuple[int, int]] = set()
+    for name, kw in sheets.calls:
+        if name != "batchUpdate:repair":
+            continue
+        for request in kw["body"]["requests"]:
+            start = (request.get("updateCells") or {}).get("start")
+            if start:
+                out.add((start["columnIndex"] + 1, start["rowIndex"] + 1))
+    return out
+
+
+def _formulas_reading(tab: str, *, inbox_id: int, upcoming_id: int, worktree_id: int) -> set[tuple[int, int]]:
+    wanted = dashboard.formula_cells(inbox_id=inbox_id, upcoming_id=upcoming_id, worktree_id=worktree_id)
+    return {cell for cell, want in wanted.items() if want.kind == dashboard.FORMULA and f"{tab}!" in str(want.value)}
+
+
+def test_every_formula_reading_a_deleted_inbox_is_re_entered_when_set_up_makes_the_tab_again():
+    """DEFECT (live, throwaway sheet 2026-12-02). When a tab a formula reads is
+    deleted, Sheets does NOT turn the formula's text into ``#REF!``: a FORMULA
+    read still answers ``=IFERROR(MAX(0,COUNTA(Inbox!I:I)-1),0)``, but the
+    cell stays bound to the dead tab — a new tab of the same name is not
+    picked up, only re-entering the formula re-binds it. The hourly repair
+    compares TEXT, so after set-up re-made Inbox it rewrote only the #gid=
+    link (E15) and left G8/B13/B14/D13/D14/M2/P2/Q2/G60 dead: with 22 rows on
+    the restored Inbox the tab read G8=0, "Fills in as emails arrive" and
+    "0 emails in the last 7 days" through every later hourly check, until a
+    same-text rewrite of the cells brought back G8=22, B13=1, B15=7.
+
+    (``test_a_deleted_and_remade_inbox_tab_is_relinked_by_the_hourly_repair``
+    asserts exactly this defect — one rewritten request — and has to change
+    with the fix.)"""
+    sheets = current_sheet()
+    sheets.delete_tab("Inbox")  # she deleted it; this set-up makes it again under a new id
+    sheet_writer.setup(SID, svc=sheets)
+    reads_inbox = _formulas_reading(
+        "Inbox", inbox_id=sheets.tabs["Inbox"], upcoming_id=sheets.tabs["Upcoming"],
+        worktree_id=sheets.tabs["Worktree"],
+    )
+    assert reads_inbox, "the Dashboard reads Inbox"
+    still_dead = sorted(reads_inbox - _repaired_cells(sheets))
+    assert not still_dead, (
+        f"left bound to the deleted Inbox (same text, dead reference): "
+        f"{[dashboard.a1(c) for c in still_dead]}"
+    )
+
+
+def test_every_formula_reading_a_deleted_worktree_is_re_entered_when_set_up_makes_the_tab_again():
+    """DEFECT (live, throwaway sheet 2026-12-02), the Worktree side of the one
+    above — and the worse one, because it reads as an all-clear: with B12
+    bound to the dead Worktree, B12 is blank, G9 is 0, and D12 and the
+    waiting table say "No one is waiting on a reply from you" while the
+    re-made Worktree (refilled within the hour) lists threads waiting on her.
+    Live, after set-up re-made the Worktree, only E12 and B24 (the #gid=
+    links) were rewritten."""
+    sheets = current_sheet()
+    sheets.delete_tab("Worktree")
+    sheet_writer.setup(SID, svc=sheets)
+    reads_worktree = _formulas_reading(
+        "Worktree", inbox_id=sheets.tabs["Inbox"], upcoming_id=sheets.tabs["Upcoming"],
+        worktree_id=sheets.tabs["Worktree"],
+    )
+    assert reads_worktree, "the Dashboard reads Worktree"
+    still_dead = sorted(reads_worktree - _repaired_cells(sheets))
+    assert not still_dead, (
+        f"left bound to the deleted Worktree (same text, dead reference): "
+        f"{[dashboard.a1(c) for c in still_dead]}"
+    )
+
+
+@pytest.mark.parametrize("hers", ["dashboard", "DASHBOARD"])
+def test_a_tab_she_named_dashboard_in_another_case_is_hers_and_no_creation_is_tried(hers):
+    """DEFECT (live, throwaway sheet 2026-12-02): Sheets keeps tab titles unique
+    case-insensitively — addSheet "dashboard" and "DASHBOARD" were refused
+    while "Dashboard" existed. ``dashboard.standing`` matches the title
+    exactly, so a tab of hers called "dashboard" reads as no tab at all: every
+    hourly check sends the whole creation batch, Sheets refuses it, the
+    connection records ``failed`` (no panel sentence), and that repeats for as
+    long as her tab exists. It is her tab under the spec's own rule and should
+    be ``claimed``, with nothing sent."""
+    sheets = FakeSheets(tabs={"Inbox": 1, "Upcoming": 2, hers: 3})
+    check = _check(sheets)
+    assert check.status == "ok"
+    assert check.dashboard == dashboard.CLAIMED, f"got {check.dashboard!r}: a creation was tried and refused"
+    assert "batchUpdate:dashboard" not in sheets.names(), "no creation batch for a sheet that cannot take one"
+
+
+def test_an_hourly_check_on_a_semicolon_locale_sheet_never_rewrites_working_formulas_into_errors():
+    """DEFECT (live, throwaway sheet 2026-12-02). Under a locale whose argument
+    separator is ';' (de_DE), a FORMULA read answers the Dashboard's working
+    formulas with semicolons — G8 read back as
+    ``=IFERROR(MAX(0;COUNTA(Inbox!I:I)-1);0)``. The repair compares that with
+    its comma text, finds every formula "different", and re-enters them with
+    commas, which de_DE cannot parse: the next read showed ``#ERROR!`` in G8,
+    B12:B14 and D12:D14. The stored text then matches, so no later check
+    repairs it — not even after the locale went back to en_US (still
+    ``#ERROR!`` until the cells were re-entered by hand). A Dashboard that
+    worked is destroyed by the hourly check. (Creation on such a sheet is
+    refused outright: requests[169].addConditionalFormatRule "Invalid
+    ConditionValue" for the comma CUSTOM_FORMULA — so it fails every hour.)
+    The same rewrite turned Upcoming!A2 into ``#ERROR!`` (pre-existing)."""
+    sheets = current_sheet()
+    sheets.locale = "de_DE"
+    board = dashboard.DASHBOARD_TAB
+    read_back = {  # exactly as the throwaway sheet answered under de_DE
+        dashboard.EMAILS_ON_SHEET: "=IFERROR(MAX(0;COUNTA(Inbox!I:I)-1);0)",
+        (2, 15): '=IFERROR(SUM(M25:M31);"")',
+    }
+    for (col, row), text in read_back.items():
+        sheets.put(board, row - 1, col - 1, text)
+    sheets.calls.clear()
+    sheet_writer.setup(SID, svc=sheets)
+    rewritten = sorted(dashboard.a1(c) for c in _repaired_cells(sheets) & set(read_back))
+    assert not rewritten, f"working de_DE formulas re-entered with commas (they become #ERROR!): {rewritten}"
+
+
+# --------------------------------------------------------------------------- #
+# Fixes after the adversarial pass
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("hers", ["worktree", "WORKTREE"])
+def test_a_tab_she_named_worktree_in_another_case_is_hers_and_her_mail_still_flows(hers):
+    """Before: no exact "Worktree" → set-up asked for one → Sheets refused it
+    beside her "worktree" → the whole check raised and no mail was written."""
+    sheets = FakeSheets(tabs={"Inbox": 1, "Upcoming": 2, hers: 3})
+    sheets.put(hers, 0, 0, "her own list")
+    check = _check(sheets)
+    assert check.status == "ok" and check.worktree == sheet_writer.WORKTREE_CLAIMED
+    assert "Worktree" not in sheets.tabs and sheets.grid[hers] == [["her own list"]]
+    assert sheet_writer.write_rows(
+        SID, [["2026-09-17 10:05", "f", "s", "c", "sum", "act", "", "l", "m1"]], svc=sheets
+    ).new_rows == [2]
+
+
+def test_a_new_sheet_in_a_semicolon_locale_gets_no_dashboard_and_says_why():
+    sheets = FakeSheets()
+    sheets.locale = "de_DE"
+    check = _check(sheets)
+    assert check.status == "ok" and check.dashboard == dashboard.UNSUPPORTED_LOCALE
+    assert dashboard.DASHBOARD_TAB not in sheets.tabs and "batchUpdate:dashboard" not in sheets.names()
+    sheets.locale = "en_GB"
+    assert _check(sheets).dashboard_created is True, "a comma locale gets it on the next check"
+
+
+def test_the_upcoming_view_is_entered_again_when_its_inbox_was_made_again():
+    sheets = current_sheet()
+    sheets.delete_tab("Inbox")
+    sheet_writer.setup(SID, svc=sheets)
+    formula = [kw for name, kw in sheets.calls if name == "values.update" and kw["range"] == "Upcoming!A2"]
+    assert len(formula) == 1, "same text, but bound to the deleted Inbox until entered again"
+    sheets.calls.clear()
+    sheet_writer.setup(SID, svc=sheets)
+    assert "values.update" not in sheets.names()
+
+
+def test_the_upcoming_view_shown_with_semicolons_is_not_rewritten():
+    sheets = current_sheet()
+    sheets.put("Upcoming", 1, 0, dashboard.commas(UPCOMING_FORMULA).replace(", ", "; ").replace(",", ";"))
+    sheets.calls.clear()
+    sheet_writer.setup(SID, svc=sheets)
+    assert "values.update" not in sheets.names()
+
+
+def test_the_disconnect_notice_is_sent_on_a_client_with_a_short_socket_deadline(monkeypatch):
+    sheets = current_sheet()
+    built = []
+    monkeypatch.setattr(sheet_writer, "service", lambda timeout=sheet_writer.SHEETS_TIMEOUT_SECONDS: (
+        built.append(timeout), sheets)[1])
+    board = sheets.tabs[dashboard.DASHBOARD_TAB]
+    sheet_writer.write_plan(SID, dashboard.notice_requests(board, "x"), timeout=5.0)
+    assert built == [5.0]
+    sheet_writer.write_plan(SID, dashboard.notice_requests(board, "y"))
+    assert built == [5.0, sheet_writer.SHEETS_TIMEOUT_SECONDS]
+
+
+def test_the_upcoming_view_is_entered_again_when_inbox_is_under_another_id_than_the_one_recorded():
+    """Made again by a check that then failed, or by her: this pass did not
+    make it, so the recorded id is what tells."""
+    sheets = current_sheet()
+    sheets.tabs["Inbox"] = 4242
+    sheets.calls.clear()
+    sheet_writer.setup(SID, svc=sheets)
+    assert [kw["range"] for name, kw in sheets.calls if name == "values.update"] == ["Upcoming!A2"]
+    sheets.calls.clear()
+    sheet_writer.setup(SID, svc=sheets)
+    assert "values.update" not in sheets.names(), "once"
+
+
+# --------------------------------------------------------------------------- #
+# A defect of ours in the Dashboard never fails the check: rows still land
+# --------------------------------------------------------------------------- #
+
+def _defect(*args, **kwargs):
+    raise KeyError("a field the Dashboard did not expect")
+
+
+def _rows_still_land(sheets: FakeSheets) -> None:
+    assert sheet_writer.write_rows(
+        SID, [["2026-09-17 10:05", "f", "s", "c", "sum", "act", "", "l", "m1"]], svc=sheets
+    ).new_rows == [2]
+
+
+@pytest.mark.parametrize("broken", [
+    "standing", "comma_locale", "wired_ids", "formula_cells", "free_sheet_id", "creation_requests",
+])
+def test_an_unexpected_error_while_making_the_dashboard_is_a_failed_dashboard_not_a_failed_check(
+    broken, monkeypatch, caplog,
+):
+    sheets = FakeSheets()
+    with monkeypatch.context() as patch, caplog.at_level(logging.ERROR):
+        patch.setattr(dashboard, broken, _defect)
+        check = _check(sheets)
+    assert check.status == "ok" and check.worktree == sheet_writer.WORKTREE_OURS
+    assert (check.dashboard, check.dashboard_sheet_id, check.dashboard_created) == (dashboard.FAILED, None, False)
+    assert dashboard.DASHBOARD_TAB not in sheets.tabs and not _dashboard_markers(sheets)
+    assert sheets.cell("Upcoming", 1, 0) == UPCOMING_FORMULA, "the rest of set-up is whole"
+    assert [r for r in caplog.records if r.exc_info], "logged with its trace"
+    _rows_still_land(sheets)
+    assert _check(sheets).dashboard_created is True, "the next check makes it"
+
+
+@pytest.mark.parametrize("broken", [
+    "comma_locale", "wired_ids", "quote_tab", "formula_cells", "rewired_tabs", "repair_requests", "is_styled",
+])
+def test_an_unexpected_error_while_repairing_the_dashboard_leaves_it_ours_and_the_check_ok(
+    broken, monkeypatch, caplog,
+):
+    sheets = current_sheet()
+    board = sheets.tabs[dashboard.DASHBOARD_TAB]
+    col, row = dashboard.EMAILS_ON_SHEET
+    sheets.put(dashboard.DASHBOARD_TAB, row - 1, col - 1, "=BROKEN()")
+    with monkeypatch.context() as patch, caplog.at_level(logging.ERROR):
+        patch.setattr(dashboard, broken, _defect)
+        check = _check(sheets)
+    assert check.status == "ok"
+    assert (check.dashboard, check.dashboard_sheet_id, check.dashboard_created) == (dashboard.OURS, board, False), \
+        "as for a repair Sheets refused: the plan is still written to it"
+    assert _board_cell(sheets, dashboard.EMAILS_ON_SHEET) == "=BROKEN()"
+    assert [r for r in caplog.records if r.exc_info], "logged with its trace"
+    _rows_still_land(sheets)
+    _check(sheets)
+    assert _board_cell(sheets, dashboard.EMAILS_ON_SHEET) != "=BROKEN()", "the next check repairs it"
+
+
+def test_a_dashboard_range_sheets_will_not_read_is_dropped_from_the_shared_read_not_the_check():
+    """The Dashboard's cells ride in the read of the Inbox's own header, and
+    Sheets refuses the whole read for one range it cannot parse."""
+    sheets = current_sheet()
+    board = sheets.tabs[dashboard.DASHBOARD_TAB]
+    real = sheets._values_batch_get
+
+    def refuses_the_dashboard(**kw):
+        if any("Dashboard" in a1 for a1 in kw["ranges"]):
+            sheets.calls.append(("values.batchGet", kw))
+            return _Req(error=_http_error(400, "Unable to parse range: 'Dashboard'!A1:Q70"))
+        return real(**kw)
+
+    sheets._values_batch_get = refuses_the_dashboard
+    check = _check(sheets)
+    assert check.status == "ok" and (check.dashboard, check.dashboard_sheet_id) == (dashboard.OURS, board)
+    assert sheets.names() == ["get", "values.batchGet", "values.batchGet", "batchUpdate:layout"], \
+        "read again without it, and nothing is repaired from cells that were not read"
+    _rows_still_land(sheets)
+
+
+def test_what_belongs_to_the_inbox_still_fails_the_check(monkeypatch):
+    sheets = current_sheet()
+    sheets.fail["values.batchGet"] = _http_error(400, "Unable to parse range: Inbox!A1:Z1")
+    with pytest.raises(sheet_writer.SheetsRefused):
+        _check(sheets)
+    sheets.fail["values.batchGet"] = _http_error(403)
+    assert _check(sheets).status == "not_editable"
+    del sheets.fail["values.batchGet"]
+    monkeypatch.setattr(sheet_writer, "_layout_requests", _defect)
+    with pytest.raises(KeyError):
+        _check(sheets)
