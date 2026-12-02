@@ -448,7 +448,7 @@ def select(processes: list[Process]) -> list[Process]:
 
 def build(messages: list[ThreadMessage], *, today: date) -> Worktree:
     """Every open process, most in need of chasing first."""
-    untagged = sum(1 for m in messages if not str(m.thread_id or "").strip())
+    untagged = len({m.message_id for m in messages if not str(m.thread_id or "").strip()})
     processes: list[Process] = []
     sent_used = 0
     for thread_id, thread in group(messages).items():

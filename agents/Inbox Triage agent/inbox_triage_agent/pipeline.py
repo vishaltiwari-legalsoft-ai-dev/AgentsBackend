@@ -34,11 +34,12 @@ One fire, in order:
 5b. The **Worktree**: the sheet's rows grouped into one process per Gmail
    thread and written to their own tab — but only when something changed,
    and never in a way that touches an Inbox cell. It also carries the two
-   one-time backfills it needs: thread ids onto messages tracked before they
-   were stored, and **markers for mail the mailbox SENT** (id, thread, time
-   — never a subject, a recipient or a body), which is what makes "whose
-   move is it?" a read fact. Derived data: a failure here is recorded and
-   retried, never a failed fire.
+   backfills it needs: thread ids for rows on the sheet that have none (rows
+   from before they were stored, and every row after a disconnect, which
+   deletes the records), and **markers for mail the mailbox SENT** (id,
+   thread, time — never a subject, a recipient or a body), which is what
+   makes "whose move is it?" a read fact. Derived data: a failure here is
+   recorded and retried, never a failed fire.
 5c. **Today's plan**, on the Dashboard tab: once a day from 08:00 in the
    SPREADSHEET's own time zone, retried at 09:00 and 10:00 only after a
    failure worth retrying, made from the rows and processes the Worktree
@@ -187,6 +188,13 @@ SENT_BACKFILL_PAGES_PER_FIRE = 4
 #: (``messages.get(format="minimal")``, five quota units), so it is bounded
 #: tightly and checked against the deadline before every single message.
 SENT_STAMPS_PER_FIRE = 100
+#: Which sent walk a connection has had. A record of another version, or of
+#: none, has its walk made again, once: the new version is on it from that
+#: walk's first fire. 2 (2026-12-02): the walks of before could miss replies —
+#: in a thread the mail backfill reached after they had passed, and in any
+#: outage longer than the last-day listing below — and a missed reply is an
+#: "Overdue reply" on mail she has answered.
+SENT_WALK_VERSION = 2
 #: Once the historical walk is done, every build re-lists the last day of sent
 #: mail: one call, and it cannot miss a reply she sent since the last build.
 #: Cheaper and far more robust than a checkpoint that could skip a gap.
@@ -453,14 +461,25 @@ def _open_model_breaker(exc: ModelRefused, now: datetime) -> str:
 # --------------------------------------------------------------------------- #
 
 def _worktree_backfilling(doc: dict) -> bool:
-    """Is either one-time Worktree backfill still going, or a sent marker
-    still waiting for its timestamp? Read with defaults: a document from
-    before the Worktree has neither sub-map, which is "not started"."""
+    """Is either Worktree backfill still going, a sent marker still waiting
+    for its timestamp, or the sent walk one of before
+    :data:`SENT_WALK_VERSION`? Read with defaults: a document from before the
+    Worktree has neither sub-map, which is "not started".
+
+    And a thread walk that says ``done`` beside a Worktree with more untagged
+    messages than the walk gave up on is not done: the records it stood on
+    are gone, and the next build starts it over (:func:`_backfill_thread_ids`).
+    The build after a finished walk never leaves more untagged than
+    ``unresolved``, so this cannot stay true."""
     thread_backfill = doc.get("thread_backfill") or _fresh_thread_backfill()
     sent_backfill = doc.get("sent_backfill") or _fresh_sent_backfill()
-    return any(
-        sub.get("state") != BACKFILL_DONE for sub in (thread_backfill, sent_backfill)
-    ) or int(sent_backfill.get("unstamped") or 0) > 0
+    untagged = int((doc.get("worktree") or {}).get("untagged") or 0)
+    return (
+        any(sub.get("state") != BACKFILL_DONE for sub in (thread_backfill, sent_backfill))
+        or int(sent_backfill.get("unstamped") or 0) > 0
+        or sent_backfill.get("walk") != SENT_WALK_VERSION
+        or untagged > int(thread_backfill.get("unresolved") or 0)
+    )
 
 
 def _reserve_seconds(doc: dict) -> float:
@@ -739,6 +758,12 @@ def disconnect(user_id: str) -> Disconnected:
             "lease_until": None,
             "lease_owner": None,
             "backfill": _fresh_backfill(_utcnow()),
+            # The thread ids and the sent markers were the tracking rows just
+            # deleted: both walks start over on the next connection.
+            # ``worktree`` is kept: it records what is on the tab, and a
+            # disconnect leaves the tab as it is.
+            "thread_backfill": _fresh_thread_backfill(),
+            "sent_backfill": _fresh_sent_backfill(),
             **({"plan": plan} if plan is not None else {}),
         },
         clear=("refresh_token_enc", "gmail", "checkpoint"),
@@ -971,6 +996,8 @@ class _Work:
     #: Ids refused as theirs alone this fire, with the status, for the record.
     refused: dict[str, int] = field(default_factory=dict)
     unreached: bool = False
+    #: The mail backfill reached the end of its listing on this fire.
+    backfill_ended: bool = False
     #: ``(every open process, inbox rows, thread ids)`` from this fire's Worktree
     #: build — what today's plan is made from, so the plan reads nothing the
     #: build did not already read. ``None`` when no build ran.
@@ -1352,6 +1379,7 @@ def _fire_leased(
         backfill["state"] = BACKFILL_RUNNING
     if backfill.get("state") == BACKFILL_RUNNING:
         _backfill(work, backfill, now)
+        work.backfill_ended = backfill.get("state") == BACKFILL_DONE
 
     # 5. write — one atomic batch. New rows go in newest first; the rows to
     # rewrite are named by message id, because the row numbers in the id map
@@ -1387,7 +1415,7 @@ def _fire_leased(
     plan = _plan_pass(
         user_id, doc, work, progress={
             **doc, "backfill": backfill, "thread_backfill": thread_backfill,
-            "sent_backfill": sent_backfill,
+            "sent_backfill": sent_backfill, "worktree": worktree_state,
         },
         spreadsheet_id=spreadsheet_id, sheets=sheets, now=now, deadline=deadline, lease=lease,
     )
@@ -1746,8 +1774,13 @@ def _fresh_thread_backfill() -> dict:
 def _fresh_sent_backfill() -> dict:
     return {
         "state": BACKFILL_NOT_STARTED, "cursor": None, "pages": 0,
-        "markers": 0, "stamped": 0, "unstamped": 0,
+        "markers": 0, "stamped": 0, "unstamped": 0, "walk": SENT_WALK_VERSION,
     }
+
+
+def _restart(walk: dict) -> None:
+    """Make a walk again from the top. Its counts are running totals, kept."""
+    walk.update(state=BACKFILL_NOT_STARTED, cursor=None)
 
 
 def _worktree_pass(
@@ -1760,10 +1793,11 @@ def _worktree_pass(
     Runs only when it would change something: mail landed or a row was
     rewritten this fire, the tab is not the one last filled (she deleted it
     and set-up made it again, or another sheet was set), the last build is
-    over an hour old, one of the two one-time backfills is still going, or a sent marker is still waiting for
-    its timestamp — or ``force``, on the fire today's plan is due, so the plan
-    is made from rows read on this fire. Otherwise it costs nothing at all —
-    not a Firestore read, not a Gmail call, not a sheet read, not a write.
+    over an hour old, one of its two backfills is still going or was ended
+    under it (:func:`_worktree_backfilling`), the mail backfill ended on this
+    fire — or ``force``, on the fire today's plan is due, so the plan is made
+    from rows read on this fire. Otherwise it costs nothing at all — not a
+    Firestore read, not a Gmail call, not a sheet read, not a write.
 
     Nothing here can fail the fire. The Worktree is derived from rows that are
     already safely in the sheet, so a refusal is recorded on the connection
@@ -1788,7 +1822,7 @@ def _worktree_pass(
     built_at = _parse_iso(state.get("at"))
     stale = built_at is None or (now - built_at).total_seconds() >= WORKTREE_REFRESH_SECONDS
     remade = state.get("tab") != sheet.get("worktree_id")
-    if not (backfilling or changed or stale or force or remade):
+    if not (backfilling or changed or stale or force or remade or work.backfill_ended):
         return thread_backfill, sent_backfill, state
 
     try:
@@ -1835,9 +1869,28 @@ def _build_worktree(
     for facts in [*work.new_rows, *work.updated_rows.values()]:
         if facts.thread_id:
             thread_ids[facts.message_id] = facts.thread_id
+    # A row on the sheet counts whether or not it is tracked: a disconnect
+    # deletes every tracking row and leaves the sheet's, and a fire can die
+    # between writing a row and recording it. One recorded only as sent mail
+    # (a note to herself, listed before its row was read) is a row.
+    for message_id in work.id_map:
+        marker = markers.pop(message_id, None) or {}
+        thread_ids.setdefault(message_id, str(marker.get("thread_id") or ""))
+    built_at = _parse_iso(previous.get("at"))
+    gap = 0.0 if built_at is None else (now - built_at).total_seconds()
+    outdated = sent_backfill.get("walk") != SENT_WALK_VERSION
+    sent_backfill["walk"] = SENT_WALK_VERSION
+    if any(thread_ids.values()) and (
+        outdated or work.backfill_ended or gap > SENT_RECENT_LOOKBACK_SECONDS
+    ):
+        # The sent walk keeps only what joins a thread already known, so it is
+        # made again once the mail backfill has reached its last thread; and
+        # the last-day listing does not reach back over a longer gap between
+        # builds (a revoked grant, an outage).
+        _restart(sent_backfill)
     gmail_deadline = deadline - WORKTREE_WRITE_RESERVE_SECONDS
     _backfill_thread_ids(
-        user_id, work, thread_backfill, thread_ids,
+        user_id, work, thread_backfill, thread_ids, sent_backfill=sent_backfill,
         since=_thread_since(doc, now), deadline=gmail_deadline,
     )
     if thread_backfill.get("state") == BACKFILL_DONE:
@@ -1869,8 +1922,19 @@ def _build_worktree(
         "rows": len(values), "total": tree.total, "untagged": tree.untagged,
         "sent_used": tree.sent_used, "error": None,
         "tab": (doc.get("sheet") or {}).get("worktree_id"),
+        # Built while rows were still waiting for their thread id, or her
+        # replies to be found and dated.
+        "partial": _worktree_backfilling(
+            {"thread_backfill": thread_backfill, "sent_backfill": sent_backfill}
+        ),
     }
     same_tab = previous.get("tab") == state["tab"]
+    if state["partial"] and same_tab and previous.get("rows") and not (previous.get("partial") and values):
+        # A part never replaces a whole, nor nothing a part: the tab keeps what
+        # it has, or the Dashboard, which counts it, would say no one is waiting.
+        return thread_backfill, sent_backfill, {
+            **previous, "at": state["at"], "untagged": state["untagged"], "error": None,
+        }
     if same_tab and digest == previous.get("hash") and previous.get("rows") is not None:
         state["rows"] = int(previous.get("rows") or 0)
         # Nothing moved; the tab already says this.
@@ -1948,17 +2012,47 @@ def _ingest_sent(
        :data:`SENT_STAMPS_PER_FIRE` a fire, and the deadline is checked
        before every one.
 
-    Stage 1 is a one-time 90-day walk with its page token on the connection
-    document; once it is ``done`` every build re-lists the last day instead,
-    for one call, which cannot miss a reply she sent since the last build. A
+    Stage 1 is a 90-day walk with its page token on the connection document;
+    once it is ``done`` every build re-lists the last day instead, for one
+    call, which cannot miss a reply she sent since the last build. The walk is
+    made again whenever threads became known after it passed, or that last
+    day cannot reach back to the last build (:func:`_build_worktree`). A
     marker with no stamp yet is not used by the rules at all, so a thread
-    reads exactly as it did before rather than wrongly."""
+    reads exactly as it did before rather than wrongly.
+
+    What was learned is kept even when Gmail fails half-way: the page token
+    has moved past the pages that were read, so it is kept now or never."""
     known_threads = {thread for thread in thread_ids.values() if thread}
     if not known_threads:
         return  # nothing for sent mail to attach to yet
-    known_ids = set(thread_ids) | set(markers)
     found: dict[str, dict] = {}
+    try:
+        _find_sent(
+            work, sent, markers=markers, found=found, known_threads=known_threads,
+            known_ids=set(thread_ids) | set(markers), since=since, now=now, deadline=deadline,
+        )
+    finally:
+        work.sent_marked = sum(1 for fields in found.values() if "kind" in fields)
+        sent["markers"] = int(sent.get("markers") or 0) + work.sent_marked
+        sent["stamped"] = int(sent.get("stamped") or 0) + work.sent_stamped
+        sent["unstamped"] = sum(
+            1 for marker in markers.values()
+            if not marker.get("received_at") and not marker.get("gone")
+        )
+        if found:
+            firestore_repo.save_inbox_messages(user_id, found)
+            logger.info(
+                "a12: sent markers for user %s: %d new, %d stamped, %d still unstamped",
+                user_label(user_id), work.sent_marked, work.sent_stamped, sent["unstamped"],
+            )
 
+
+def _find_sent(
+    work: _Work, sent: dict, *, markers: dict[str, dict], found: dict[str, dict],
+    known_threads: set[str], known_ids: set[str], since: int, now: datetime, deadline: float,
+) -> None:
+    """The two stages of :func:`_ingest_sent`, into ``markers`` and ``found``
+    as each thing is learned."""
     if sent.get("state") != BACKFILL_DONE:
         sent["state"] = BACKFILL_RUNNING
         cursor = sent.get("cursor") or None
@@ -1979,9 +2073,6 @@ def _ingest_sent(
         pairs, _cursor, _estimate = gmail_client.list_sent_pairs(work.gmail, after_epoch=recent)
         _claim_sent(pairs, known_threads, known_ids, markers, found)
 
-    work.sent_marked = len(found)
-    sent["markers"] = int(sent.get("markers") or 0) + len(found)
-
     pending = [
         message_id for message_id, marker in markers.items()
         if not marker.get("received_at") and not marker.get("gone")
@@ -1999,18 +2090,6 @@ def _ingest_sent(
         markers[message_id]["received_at"] = _iso(received)
         found.setdefault(message_id, {})["received_at"] = _iso(received)
         work.sent_stamped += 1
-
-    sent["stamped"] = int(sent.get("stamped") or 0) + work.sent_stamped
-    sent["unstamped"] = sum(
-        1 for marker in markers.values()
-        if not marker.get("received_at") and not marker.get("gone")
-    )
-    if found:
-        firestore_repo.save_inbox_messages(user_id, found)
-        logger.info(
-            "a12: sent markers for user %s: %d new, %d stamped, %d still unstamped",
-            user_label(user_id), work.sent_marked, work.sent_stamped, sent["unstamped"],
-        )
 
 
 def _claim_sent(
@@ -2046,24 +2125,38 @@ def _thread_since(doc: dict, now: datetime) -> int:
 
 def _backfill_thread_ids(
     user_id: str, work: _Work, thread_backfill: dict, thread_ids: dict[str, str],
-    *, since: int, deadline: float,
+    *, sent_backfill: dict, since: int, deadline: float,
 ) -> None:
-    """Give the thread id to every message tracked before it was stored.
+    """Give the thread id to every message in ``thread_ids`` that has none:
+    tracked before it was stored, or on the sheet and not tracked at all.
 
     Gmail's own listing carries ``threadId`` on every entry, so this walks the
-    same 90-day window the mail backfill used, at 500 pairs a call, and writes
-    the ids onto the tracking documents that lack one. A bounded number of
+    same 90-day window the mail backfill used — archived mail included, at 500
+    pairs a call — and writes the ids onto the tracking documents. One that
+    did not exist is created with the thread id alone: no ``retry_due``, so no
+    fire re-asks it, and no ``kind``, so it is a row. A bounded number of
     pages per fire, the page token kept on the connection document, and
-    ``state`` only ``done`` once the listing runs out — so it resumes exactly
-    where it stopped and never runs twice.
+    ``state`` only ``done`` once nothing is missing or the listing runs out —
+    so it resumes exactly where it stopped.
 
-    Ids the listing never mentions (archived, deleted, or older than the
-    window) keep no thread id and are counted as ``unresolved``: they belong
-    to no process, and the count says so rather than a guess filling in."""
-    if thread_backfill.get("state") == BACKFILL_DONE:
-        return
-    thread_backfill["state"] = BACKFILL_RUNNING
+    Ids the listing never mentions (deleted, or older than the window) keep no
+    thread id and are counted as ``unresolved``: they belong to no process,
+    and the count says so rather than a guess filling in. They are also what
+    keeps ``done`` done: the walk starts over only when MORE than that many
+    are missing, which means records were lost, and the new count then
+    includes whatever this walk could not find either."""
     missing = {message_id for message_id, thread in thread_ids.items() if not thread}
+    if thread_backfill.get("state") == BACKFILL_DONE:
+        given_up = int(thread_backfill.get("unresolved") or 0)
+        if len(missing) <= given_up:
+            thread_backfill["unresolved"] = len(missing)  # fewer, once she deletes such a row
+            return
+        logger.warning(
+            "a12: %d message(s) of user %s have no thread id and %d were given up on: records "
+            "were lost, so the thread walk starts over", len(missing), user_label(user_id), given_up,
+        )
+        _restart(thread_backfill)
+    thread_backfill["state"] = BACKFILL_RUNNING
     if not missing:
         # Nothing left to resolve — a fresh connection whose every message
         # arrived with its thread id, or a walk that has caught up.
@@ -2072,32 +2165,36 @@ def _backfill_thread_ids(
 
     cursor = thread_backfill.get("cursor") or None
     found: dict[str, dict] = {}
-    for _ in range(THREAD_BACKFILL_PAGES_PER_FIRE):
-        if time.monotonic() >= deadline:
-            break
-        pairs, cursor, _estimate = gmail_client.list_inbox_pairs(
-            work.gmail, after_epoch=since, page_token=cursor,
-            max_results=gmail_client.LIST_THREAD_PAGE_MAX,
-        )
-        thread_backfill["pages"] = int(thread_backfill.get("pages") or 0) + 1
-        for message_id, thread_id in pairs:
-            if thread_id and message_id in missing:
-                found[message_id] = {"thread_id": thread_id}
-                thread_ids[message_id] = thread_id
-                missing.discard(message_id)
-        thread_backfill["cursor"] = cursor
-        if not cursor:
-            thread_backfill["state"] = BACKFILL_DONE
-            break
-
-    if found:
-        firestore_repo.save_inbox_messages(user_id, found)
-        thread_backfill["tagged"] = int(thread_backfill.get("tagged") or 0) + len(found)
-        work.threads_tagged = len(found)
-        logger.info(
-            "a12: thread ids backfilled for user %s: %d this fire, %d total",
-            user_label(user_id), len(found), thread_backfill["tagged"],
-        )
+    try:
+        for _ in range(THREAD_BACKFILL_PAGES_PER_FIRE):
+            if time.monotonic() >= deadline:
+                break
+            pairs, cursor, _estimate = gmail_client.list_mail_pairs(
+                work.gmail, after_epoch=since, page_token=cursor,
+                max_results=gmail_client.LIST_THREAD_PAGE_MAX,
+            )
+            thread_backfill["pages"] = int(thread_backfill.get("pages") or 0) + 1
+            for message_id, thread_id in pairs:
+                if thread_id and message_id in missing:
+                    found[message_id] = {"thread_id": thread_id}
+                    thread_ids[message_id] = thread_id
+                    missing.discard(message_id)
+            thread_backfill["cursor"] = cursor if missing else None
+            if not thread_backfill["cursor"]:
+                thread_backfill["state"] = BACKFILL_DONE
+                break
+    finally:
+        # Also when Gmail failed on a later page: the cursor has moved past
+        # the pages that were read, so their ids are kept now or never.
+        if found:
+            firestore_repo.save_inbox_messages(user_id, found)
+            thread_backfill["tagged"] = int(thread_backfill.get("tagged") or 0) + len(found)
+            work.threads_tagged = len(found)
+            _restart(sent_backfill)  # it dropped her replies in threads not known until now
+            logger.info(
+                "a12: thread ids backfilled for user %s: %d this fire, %d total",
+                user_label(user_id), len(found), thread_backfill["tagged"],
+            )
     if thread_backfill.get("state") == BACKFILL_DONE:
         thread_backfill["unresolved"] = len(missing)
 

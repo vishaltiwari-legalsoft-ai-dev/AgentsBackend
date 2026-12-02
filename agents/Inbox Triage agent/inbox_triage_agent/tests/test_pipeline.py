@@ -240,6 +240,8 @@ class FakeMailbox:
         self.history_expired = False
         self.history_id = "900"
         self.listing: list[str] = []
+        #: Mail she has archived: no longer under INBOX, still in all mail.
+        self.archived: list[str] = []
         #: ``message id -> thread id`` as the LISTING reports it; a message
         #: the listing never mentions is not in here.
         self.threads: dict[str, str] = {}
@@ -276,12 +278,22 @@ class FakeMailbox:
         next_token = str(start + max_results) if start + max_results < len(self.listing) else None
         return [(m, self.thread_of(m)) for m in page], next_token, len(self.listing)
 
-    def list_sent_pairs(self, svc, *, after_epoch, page_token=None, max_results=500):
-        self.events.append("list_sent")
+    def list_mail_pairs(self, svc, *, after_epoch, page_token=None, max_results=500):
+        """All mail but Spam and Trash: the inbox, what she archived, what she sent."""
+        self.events.append("list_mail")
+        pairs = [(m, self.thread_of(m)) for m in [*self.listing, *self.archived]] + list(self.sent)
         start = int(page_token or 0)
-        page = self.sent[start:start + max_results]
-        next_token = str(start + max_results) if start + max_results < len(self.sent) else None
-        return list(page), next_token, len(self.sent)
+        end = start + max_results
+        return pairs[start:end], (str(end) if end < len(pairs) else None), len(pairs)
+
+    def list_sent_pairs(self, svc, *, after_epoch, page_token=None, max_results=500):
+        """As Gmail's ``after:``, for every mail whose time the test gave."""
+        self.events.append("list_sent")
+        pairs = [p for p in self.sent if p[0] not in self.sent_times
+                 or self.sent_times[p[0]].timestamp() >= after_epoch]
+        start = int(page_token or 0)
+        next_token = str(start + max_results) if start + max_results < len(pairs) else None
+        return pairs[start:start + max_results], next_token, len(pairs)
 
     def stamp(self, svc, message_id):
         """``messages.get(format="minimal")`` — the time, and nothing else."""
@@ -482,7 +494,7 @@ def mailbox(monkeypatch) -> FakeMailbox:
     fake = FakeMailbox()
     monkeypatch.setattr(gmail_client, "service", lambda creds: "gmail-service")
     for name in ("profile", "history_since", "list_inbox", "list_inbox_pairs",
-                 "list_sent_pairs", "stamp", "fetch"):
+                 "list_mail_pairs", "list_sent_pairs", "stamp", "fetch"):
         monkeypatch.setattr(gmail_client, name, getattr(fake, name))
     return fake
 
@@ -910,6 +922,23 @@ def test_a_checked_sheet_stores_the_worktree_standing_set_up_reported(store, she
 def test_a_recheck_without_a_sheet_says_so(store):
     with pytest.raises(ValueError, match="No sheet"):
         pipeline.recheck_sheet(UID, email=EMAIL)
+
+
+def test_disconnect_starts_the_walks_whose_records_it_deletes_over_and_remembers_the_tab(connected):
+    """The thread ids and the sent markers are tracking rows. The Worktree
+    record is about the TAB, which a disconnect leaves as it is: its row
+    count is what blanks the rows left over by a shorter rewrite."""
+    tab = {"state": "ours", "rows": 200, "hash": "h", "tab": 7, "at": NOW.isoformat()}
+    connected.connections[UID].update(
+        thread_backfill={"state": "done", "cursor": None, "tagged": 522, "pages": 3, "unresolved": 4},
+        sent_backfill={"state": "done", "cursor": None, "pages": 1, "markers": 28, "stamped": 28, "unstamped": 0},
+        worktree=tab,
+    )
+    doc = pipeline.disconnect(UID).doc
+    assert doc["thread_backfill"] == {"state": "not_started", "cursor": None, "tagged": 0, "pages": 0, "unresolved": 0}
+    assert doc["sent_backfill"] == {"state": "not_started", "cursor": None, "pages": 0, "markers": 0, "stamped": 0,
+                                    "unstamped": 0, "walk": pipeline.SENT_WALK_VERSION}
+    assert doc["worktree"] == tab
 
 
 def test_disconnect_deletes_token_and_tracking_zeroes_counters_and_keeps_the_sheet(connected):
@@ -1915,7 +1944,7 @@ def test_the_thread_id_backfill_is_bounded_resumable_and_runs_exactly_once(
 
     mailbox.events.clear()
     pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=15))
-    assert "list_pairs" not in mailbox.events, "done means done; it never runs again"
+    assert "list_mail" not in mailbox.events, "done means done; it never runs again"
 
 
 def test_a_message_the_listing_never_mentions_is_counted_not_guessed(
@@ -1942,14 +1971,14 @@ def test_the_backfill_walks_the_same_window_the_mail_backfill_used(
     mailbox.listing = ["old0"]
     mailbox.threads = {"old0": "t0"}
     seen: list[int] = []
-    real_pairs = mailbox.list_inbox_pairs
+    real_pairs = mailbox.list_mail_pairs
 
-    def watched(svc, *, after_epoch, page_token=None, max_results=100):
+    def watched(svc, *, after_epoch, page_token=None, max_results=500):
         seen.append(after_epoch)
         return real_pairs(svc, after_epoch=after_epoch, page_token=page_token,
                           max_results=max_results)
 
-    monkeypatch.setattr(gmail_client, "list_inbox_pairs", watched)
+    monkeypatch.setattr(gmail_client, "list_mail_pairs", watched)
     pipeline.fire(UID, email=EMAIL, now=NOW)
     assert seen == [connected.connections[UID]["backfill"]["since_epoch"]]
 
@@ -1963,7 +1992,7 @@ def test_a_fresh_connection_has_nothing_to_backfill_and_says_so_at_once(
 
     pipeline.fire(UID, email=EMAIL, now=NOW)
 
-    assert "list_pairs" not in mailbox.events
+    assert "list_mail" not in mailbox.events
     state = connected.connections[UID]["thread_backfill"]
     assert (state["state"], state["tagged"], state["unresolved"]) == ("done", 0, 0)
 
@@ -3492,7 +3521,7 @@ def _done_backfills(doc: dict) -> None:
     """A connection whose two one-time Worktree backfills have finished."""
     doc["thread_backfill"] = {"state": "done", "cursor": None, "tagged": 0, "pages": 1, "unresolved": 0}
     doc["sent_backfill"] = {"state": "done", "cursor": None, "pages": 1, "markers": 0,
-                            "stamped": 0, "unstamped": 0}
+                            "stamped": 0, "unstamped": 0, "walk": pipeline.SENT_WALK_VERSION}
 
 
 # ---- summarise: the status decides --------------------------------------------
@@ -4207,7 +4236,7 @@ class _World:
         for name in STORE_SEAMS:
             monkeypatch.setattr(firestore_repo, name, getattr(self.store, name))
         for name in ("profile", "history_since", "list_inbox", "list_inbox_pairs",
-                     "list_sent_pairs", "stamp", "fetch"):
+                     "list_mail_pairs", "list_sent_pairs", "stamp", "fetch"):
             monkeypatch.setattr(gmail_client, name, getattr(self.mailbox, name))
         for name in ("check", "id_rows", "blank_action_ids", "write_rows",
                      "read_inbox", "write_worktree"):
@@ -5397,6 +5426,8 @@ def test_a_gmt_or_utc_sheet_zone_is_a_default_not_her_morning_and_the_zone_used_
 
 def test_a_user_whose_plan_is_not_ready_does_not_force_a_worktree_rebuild():
     doc = _plan_doc()
+    assert pipeline._plan_due_now(doc, _local(8, 5)) is False, "its sent walk is one of before the version"
+    doc["sent_backfill"]["walk"] = pipeline.SENT_WALK_VERSION
     assert pipeline._plan_due_now(doc, _local(8, 5)) is True
     doc["sent_backfill"]["unstamped"] = 4  # the Worktree's own backfill is still going
     assert pipeline._plan_due_now(doc, _local(8, 5)) is False
@@ -5503,3 +5534,407 @@ def test_a_fire_with_no_time_for_the_plan_does_not_read_the_inbox_for_it(planned
     monkeypatch.setattr(pipeline, "PLAN_MIN_TRY_SECONDS", pipeline.FIRE_BUDGET_SECONDS)
     assert pipeline.fire(UID, email=EMAIL, now=_local(8, 5)).ok
     assert "read_inbox" not in sheet.events and planner.calls == []
+
+
+# --------------------------------------------------------------------------- #
+# Pinned 2026-12-02, from a live connection: Disconnect deletes the tracking
+# rows; the sheet's rows stay. Connected again, nothing gave those rows their
+# thread ids back — the walk looked only at tracking rows and said "done" with
+# none — so the Worktree was emptied, the Dashboard said no one was waiting,
+# and the next plan would have been made with no threads.
+# --------------------------------------------------------------------------- #
+
+def _nov(day: int, hour: int = 9) -> datetime:
+    return datetime(2026, 11, day, hour, tzinfo=TEAM_TIMEZONE)
+
+
+@pytest.fixture()
+def lived_in(planned, mailbox, sheet, planner, consent, monkeypatch) -> FakeStore:
+    """A connection with a Worktree of four threads: one she answered
+    (a chase), one whose mail she has archived since. The sheet also holds
+    ``m1``, a row Gmail does not list at all. From here on a thread walk
+    reads two messages a fire, so it takes several."""
+    for mid, thread, day in (("a", "t1", 27), ("b", "t1", 28), ("c", "t2", 24), ("d", "t3", 26), ("e", "t4", 29)):
+        mailbox.messages[mid] = _message(mid, subject=f"About {thread}", thread=thread, at=_nov(day))
+    mailbox.history_added = list("abcde")
+    mailbox.sent, mailbox.sent_times = [("s1", "t2")], {"s1": _nov(25)}
+    planned.connections[UID]["sent_backfill"] = None
+    pipeline.fire(UID, email=EMAIL, now=_local(6, 5))
+    assert len(sheet.worktree) == 4 and worktree.STATUS_CHASING in sheet.worktree_column("Status")
+    mailbox.history_added = []
+    monkeypatch.setattr(pipeline, "_utcnow", lambda: _local(7, 30))  # connect's and disconnect's own clock
+    mailbox.listing, mailbox.archived = ["e", "b", "a", "c"], ["d"]
+    planner.answer = daily_plan.Empty(decided_by=daily_plan.EMPTY_BY_MODEL)
+    monkeypatch.setattr(gmail_client, "LIST_THREAD_PAGE_MAX", 2)
+    monkeypatch.setattr(pipeline, "THREAD_BACKFILL_PAGES_PER_FIRE", 1)
+    mailbox.events.clear()
+    return planned
+
+
+def _fires_until_the_plan(store, sheet, planner, *, holding=None) -> int:
+    """Fires every five minutes from 08:00. Until the plan is made, every one
+    must leave both walks "still going" on the record and the "still reading
+    your recent mail" notice on the Dashboard — and, with ``holding``, the
+    Worktree exactly so."""
+    for number in range(1, 12):
+        assert pipeline.fire(UID, email=EMAIL, now=_local(8, 0) + timedelta(minutes=5 * (number - 1))).ok
+        if planner.calls:
+            return number
+        assert pipeline._worktree_backfilling(store.connections[UID])
+        assert store.connections[UID]["plan"]["notice"] == dashboard.NOTICE_BACKFILL
+        assert _cells(sheet.plan_writes[-1])["G6"] == dashboard.NOTICE_BACKFILL
+        if holding is not None:
+            assert sheet.worktree == holding
+    raise AssertionError("the plan was never made")
+
+
+def _threads_of(call: dict) -> set[str]:
+    return {f.id for f in call["candidates"].facts if f.type == "thread"}
+
+
+def test_after_disconnect_and_connect_the_worktree_is_what_it_was_and_the_plan_waits_for_it(
+    lived_in, mailbox, sheet, model, planner,
+):
+    before = copy.deepcopy(sheet.worktree)
+    cost = (model.invocations, list(mailbox.fetched), dict(sheet.rows), len(sheet.inserted))
+
+    pipeline.disconnect(UID)
+    assert lived_in.messages == {}
+    pipeline.connect(UID, code="c", state="s", email=EMAIL)
+    fires = _fires_until_the_plan(lived_in, sheet, planner, holding=before)
+
+    assert fires == 3, "six messages in all mail, two a fire; the last fire also reads what she sent"
+    assert sheet.worktree == before, "the archived thread and the chase included"
+    assert _threads_of(planner.calls[0]) == {"thread:t1", "thread:t2", "thread:t3", "thread:t4"}
+    assert (model.invocations, mailbox.fetched, sheet.rows, len(sheet.inserted)) == cost, \
+        "no model call, no mail read again, no row written twice"
+    # What a row from before the disconnect is tracked with now — and what that does elsewhere: nothing.
+    assert lived_in.messages[f"{UID}__d"] == {"user_id": UID, "message_id": "d", "thread_id": "t3"}
+    assert lived_in.messages[f"{UID}__s1"]["received_at"] == _nov(25).isoformat()
+    assert lived_in.list_inbox_messages(UID, retry_due=True) == []
+    doc = lived_in.connections[UID]
+    assert doc["needs_review"] == 0
+    assert (doc["thread_backfill"]["state"], doc["thread_backfill"]["unresolved"]) == ("done", 1), "m1"
+    assert doc["worktree"]["untagged"] == 1
+
+    mailbox.events.clear()
+    for hour in (9, 12, 15, 18):
+        pipeline.fire(UID, email=EMAIL, now=_local(hour, 5))
+    assert "list_mail" not in mailbox.events and sheet.worktree == before
+
+
+@pytest.mark.parametrize("emptied", [True, False], ids=["tab-already-emptied", "tab-not-rebuilt-yet"])
+def test_a_connection_the_old_disconnect_broke_heals_itself_and_makes_no_plan_until_it_has(
+    lived_in, mailbox, sheet, model, planner, emptied,
+):
+    """The live document of 2026-12-02: both walks "done", no tracking rows,
+    every sheet row untagged. Nothing is fixed by hand; the next fires do it."""
+    before, calls = copy.deepcopy(sheet.worktree), model.invocations
+    lived_in.messages.clear()
+    lived_in.thread_index.clear()
+    doc = lived_in.connections[UID]
+    doc["gmail"]["connected_at"] = _local(7, 0).isoformat()
+    doc["thread_backfill"] = {"state": "done", "cursor": None, "tagged": 522, "pages": 2, "unresolved": 0}
+    doc["sent_backfill"] = {"state": "done", "cursor": None, "pages": 1, "markers": 28, "stamped": 28, "unstamped": 0}
+    doc["worktree"].update(at=_local(7, 55).isoformat(), untagged=0)
+    if emptied:
+        doc["worktree"].update(rows=0, total=0, untagged=6, hash=pipeline._worktree_hash([]))
+        sheet.worktree = []
+        assert pipeline._worktree_backfilling(doc), "seen on the document itself, before any read"
+
+    fires = _fires_until_the_plan(lived_in, sheet, planner, holding=None if emptied else before)
+
+    assert fires == 3 and sheet.worktree == before
+    assert _threads_of(planner.calls[0]) == {"thread:t1", "thread:t2", "thread:t3", "thread:t4"}
+    assert model.invocations == calls
+    mailbox.events.clear()
+    for hour in (9, 12, 15):
+        pipeline.fire(UID, email=EMAIL, now=_local(hour, 5))
+    assert "list_mail" not in mailbox.events and not pipeline._worktree_backfilling(lived_in.connections[UID])
+
+
+def test_an_emptied_worktree_fills_as_the_walk_goes_and_a_full_one_is_kept_until_it_ends(
+    lived_in, mailbox, sheet, monkeypatch,
+):
+    full = copy.deepcopy(sheet.worktree)
+    lived_in.messages.clear()
+    lived_in.thread_index.clear()
+    pipeline.fire(UID, email=EMAIL, now=_local(7, 10))
+    assert sheet.worktree == full, "two of six rows know their thread: not a Worktree to show"
+    assert lived_in.connections[UID]["worktree"]["rows"] == 4, "the record is of the tab, as it is"
+
+    lived_in.connections[UID]["worktree"].update(rows=0, hash=None)
+    sheet.worktree = []
+    seen = []
+    for minute in (15, 20):
+        pipeline.fire(UID, email=EMAIL, now=_local(7, minute))
+        seen.append(len(sheet.worktree))
+    assert 0 < seen[0] <= seen[1] == 4 and sheet.worktree == full
+
+    # Half-filled, the records lost again, and no time for a single page: the half stays.
+    lived_in.messages.clear()
+    lived_in.thread_index.clear()
+    lived_in.connections[UID]["worktree"]["partial"] = True
+    monkeypatch.setattr(pipeline, "THREAD_BACKFILL_PAGES_PER_FIRE", 0)
+    pipeline.fire(UID, email=EMAIL, now=_local(12, 25))
+    assert sheet.worktree == full and lived_in.connections[UID]["worktree"]["partial"] is True
+
+
+def test_a_healthy_connection_never_walks_again_and_a_lost_record_costs_one_page(lived_in, mailbox, sheet):
+    before = copy.deepcopy(sheet.worktree)
+    for hours in range(1, 30, 3):  # m1 is untagged all along: counted once, never asked about again
+        pipeline.fire(UID, email=EMAIL, now=_local(6, 5) + timedelta(hours=hours))
+    assert "list_mail" not in mailbox.events
+    assert lived_in.connections[UID]["thread_backfill"]["unresolved"] == 1
+    del sheet.grid[sheet.rows.pop("m1")]  # she deletes that row: nothing is given up on any more
+    pipeline.fire(UID, email=EMAIL, now=_local(6, 5) + timedelta(hours=29))
+    assert lived_in.connections[UID]["thread_backfill"]["unresolved"] == 0 and "list_mail" not in mailbox.events
+
+    # A fire that died between writing a row and recording it: on the sheet, tracked nowhere.
+    del lived_in.messages[f"{UID}__e"]
+    lived_in.thread_index.clear()
+    now = _local(6, 5) + timedelta(hours=30)
+    report = pipeline.fire(UID, email=EMAIL, now=now)
+    assert report.threads_tagged == 1 and mailbox.events.count("list_mail") == 1, "found on the first page: stop"
+    assert lived_in.connections[UID]["thread_backfill"]["state"] == "done"
+    assert [row[0] for row in sheet.worktree] == [row[0] for row in before]
+    mailbox.events.clear()
+    pipeline.fire(UID, email=EMAIL, now=now + timedelta(hours=2))
+    assert "list_mail" not in mailbox.events
+
+
+def test_a_row_that_was_first_recorded_as_sent_mail_is_still_a_row_and_restarts_nothing(lived_in, mailbox, sheet):
+    """A note to herself whose SENT copy was listed before its row was read."""
+    before = copy.deepcopy(sheet.worktree)
+    lived_in.messages[f"{UID}__e"] = {
+        "user_id": UID, "message_id": "e", "kind": "sent", "thread_id": "t4", "from_me": True,
+        "received_at": _nov(29).isoformat(),
+    }
+    lived_in.thread_index.clear()
+    for hour in (8, 10):
+        pipeline.fire(UID, email=EMAIL, now=_local(hour, 5))
+    assert "list_mail" not in mailbox.events and sheet.worktree == before, "one mail, not two"
+
+
+def test_a_revoked_grant_then_connect_keeps_the_worktree_and_learns_what_she_sent_meanwhile(
+    lived_in, mailbox, sheet, model, planner, grant, monkeypatch,
+):
+    """No Disconnect was pressed: the tracking rows are all there. Three days
+    pass. She answered one old thread and two new mails, the replies more than
+    a day before she connects again."""
+    grant["revoked"] = True
+    assert not pipeline.fire(UID, email=EMAIL, now=_local(7, 5)).ok
+    kept = copy.deepcopy(lived_in.messages)
+    assert set(kept) >= {f"{UID}__{m}" for m in "abcde"}
+    grant["revoked"] = False
+    december = lambda day, hour: datetime(2026, 12, day, hour, tzinfo=TEAM_TIMEZONE)  # noqa: E731
+    mailbox.messages["f"] = _message("f", subject="About t5", thread="t5", at=december(3, 9))
+    mailbox.messages["g"] = _message("g", subject="About t6", thread="t6", at=december(2, 18))
+    mailbox.listing = ["f", "g", "e", "b", "a", "c"]
+    mailbox.sent += [("s4", "t4"), ("s5", "t5"), ("s6", "t6")]
+    mailbox.sent_times.update(s4=december(3, 8), s5=december(3, 10), s6=december(2, 19))
+    monkeypatch.setattr(pipeline, "BACKFILL_PER_FIRE", 1)  # the mail listing takes one fire a message
+
+    pipeline.connect(UID, code="c", state="s", email=EMAIL)
+    def theirs() -> dict:
+        return dict(zip(sheet.worktree_column("Process"), sheet.worktree_column("Status")))
+
+    assert pipeline.fire(UID, email=EMAIL, now=_local(8, 0, day=5)).ok
+    assert theirs()["About t4"] == worktree.STATUS_WAITING_ON_THEM, "on the first fire: her reply of two days ago"
+    for minute in range(5, 60, 5):
+        if not planner.calls:
+            assert pipeline.fire(UID, email=EMAIL, now=_local(8, minute, day=5)).ok
+    assert len(planner.calls) == 1 and lived_in.connections[UID]["backfill"]["state"] == "done"
+    assert theirs() == {
+        "About t1": worktree.STATUS_OVERDUE_REPLY, "About t2": worktree.STATUS_CHASING,
+        "About t3": worktree.STATUS_OVERDUE_REPLY, "About t4": worktree.STATUS_WAITING_ON_THEM,
+        "About t5": worktree.STATUS_WAITING_ON_THEM, "About t6": worktree.STATUS_CHASING,
+    }
+    assert "list_mail" not in mailbox.events, "every row kept its thread id: no walk"
+    assert all(lived_in.messages[key] == doc for key, doc in kept.items())
+    assert mailbox.fetched[-2:] == ["f", "g"] and len(mailbox.fetched) == 7, "only the two new mails were read"
+
+
+def test_a_thread_the_mail_backfill_reaches_late_still_learns_that_she_answered_it(
+    connected, mailbox, sheet, monkeypatch,
+):
+    """A first connection. Sent mail is kept only where it joins a thread
+    already known, and the sent walk ended on the first fire — before the
+    backfill had reached most threads, so their replies were never marked."""
+    monkeypatch.setattr(pipeline, "BACKFILL_PER_FIRE", 1)
+    mailbox.messages = {
+        "new": _message("new", subject="New", thread="t1", at=datetime(2026, 9, 18, 9, tzinfo=TEAM_TIMEZONE)),
+        "old": _message("old", subject="Old", thread="t2", at=datetime(2026, 9, 10, 9, tzinfo=TEAM_TIMEZONE)),
+    }
+    mailbox.listing = ["new", "old"]
+    mailbox.sent, mailbox.sent_times = [("s1", "t2")], {"s1": datetime(2026, 9, 11, 9, tzinfo=TEAM_TIMEZONE)}
+    for minute in (0, 5, 10):
+        pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=minute))
+    assert connected.connections[UID]["backfill"]["state"] == "done"
+    assert dict(zip(sheet.worktree_column("Process"), sheet.worktree_column("Status")))["Old"] == \
+        worktree.STATUS_CHASING
+    assert not pipeline._worktree_backfilling(connected.connections[UID])
+    mailbox.events.clear()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=15))
+    assert "list_sent" not in mailbox.events, "once, when the mail backfill ends"
+
+
+def test_a_gmail_failure_in_the_middle_of_a_walk_loses_nothing_it_had_found(lived_in, mailbox, sheet, monkeypatch):
+    before = copy.deepcopy(sheet.worktree)
+    lived_in.messages.clear()
+    lived_in.thread_index.clear()
+    monkeypatch.setattr(pipeline, "THREAD_BACKFILL_PAGES_PER_FIRE", 4)
+    real, pages = mailbox.list_mail_pairs, []
+
+    def third_page_fails(svc, **kw):
+        pages.append(kw["page_token"])
+        if len(pages) == 3:
+            raise gmail_client.GmailUnavailable("Gmail mail listing was refused: HTTP 503")
+        return real(svc, **kw)
+
+    monkeypatch.setattr(gmail_client, "list_mail_pairs", third_page_fails)
+    assert pipeline.fire(UID, email=EMAIL, now=_local(7, 5)).ok, "never a failed fire"
+    assert {m["message_id"] for m in lived_in.messages.values()} == {"e", "b", "a", "c"}, "two pages, kept"
+    assert pipeline._worktree_backfilling(lived_in.connections[UID])
+
+    real_stamp, stamps = mailbox.stamp, []
+
+    def first_stamp_fails(svc, message_id):
+        stamps.append(message_id)
+        if len(stamps) == 1:
+            raise gmail_client.GmailUnavailable("Gmail message stamp was refused: HTTP 503")
+        return real_stamp(svc, message_id)
+
+    monkeypatch.setattr(gmail_client, "stamp", first_stamp_fails)
+    pipeline.fire(UID, email=EMAIL, now=_local(7, 10))
+    assert pages == [None, "2", "4", "4"], "the walk goes on from the page that failed"
+    assert lived_in.messages[f"{UID}__s1"]["kind"] == "sent", "the marker is kept, its time still to read"
+    assert lived_in.connections[UID]["sent_backfill"]["unstamped"] == 1
+    assert pipeline._worktree_backfilling(lived_in.connections[UID])
+
+    pipeline.fire(UID, email=EMAIL, now=_local(7, 15))
+    assert sheet.worktree == before and not pipeline._worktree_backfilling(lived_in.connections[UID])
+    assert lived_in.connections[UID]["thread_backfill"]["unresolved"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# Pinned 2026-12-02: one fresh sent walk for every connection there was. The
+# walks of before could miss replies (a thread reached after the walk had
+# passed, an outage longer than the last-day listing), and the next morning's
+# plan would have told people to answer mail they had answered.
+# --------------------------------------------------------------------------- #
+
+def _walked_before_the_version(store) -> None:
+    """A healthy connection as the code before ``walk`` left it."""
+    store.connections[UID]["sent_backfill"] = {
+        "state": "done", "cursor": None, "pages": 1, "markers": 1, "stamped": 1, "unstamped": 0}
+    store.connections[UID]["worktree"].pop("partial", None)
+
+
+def _sent_listings(mailbox, monkeypatch, *, page: int = 500) -> list[tuple[int, str | None]]:
+    """Every sent listing from here on, as ``(after, page token)``."""
+    asked: list[tuple[int, str | None]] = []
+
+    def listed(svc, *, after_epoch, page_token=None, max_results=500):
+        asked.append((after_epoch, page_token))
+        return mailbox.list_sent_pairs(svc, after_epoch=after_epoch, page_token=page_token, max_results=page)
+
+    monkeypatch.setattr(gmail_client, "list_sent_pairs", listed)
+    return asked
+
+
+def test_a_sent_walk_from_before_is_made_once_more_and_an_answered_thread_stops_being_overdue(
+    lived_in, mailbox, sheet, model, planner, monkeypatch,
+):
+    _walked_before_the_version(lived_in)
+    before, calls = copy.deepcopy(sheet.worktree), model.invocations
+    shown = lambda: dict(zip(sheet.worktree_column("Process"), sheet.worktree_column("Status")))  # noqa: E731
+    assert shown()["About t4"] == shown()["About t3"] == worktree.STATUS_OVERDUE_REPLY
+    # She had answered both, and nothing recorded it.
+    mailbox.sent += [("s3", "t3"), ("s4", "t4"), ("s2", "t2")]
+    mailbox.sent_times.update(s3=_nov(28), s4=_nov(30), s2=_nov(26))
+    asked = _sent_listings(mailbox, monkeypatch)
+    monkeypatch.setattr(pipeline, "SENT_STAMPS_PER_FIRE", 1)  # three replies, so three fires
+
+    fires = _fires_until_the_plan(lived_in, sheet, planner, holding=before)
+
+    assert fires == 3, "the tab kept whole and the plan waiting until the last reply has its time"
+    assert shown() == {
+        "About t1": worktree.STATUS_OVERDUE_REPLY, "About t2": worktree.STATUS_CHASING,
+        "About t3": worktree.STATUS_CHASING, "About t4": worktree.STATUS_WAITING_ON_THEM,
+    }
+    facts = {f.id: f.status for f in planner.calls[0]["candidates"].facts if f.type == "thread"}
+    assert facts == {"thread:t1": worktree.STATUS_OVERDUE_REPLY, "thread:t2": worktree.STATUS_CHASING,
+                     "thread:t3": worktree.STATUS_CHASING}, "no suggestion to answer t3 or t4"
+    assert model.invocations == calls and "list_mail" not in mailbox.events
+
+    for hour in (9, 12, 15, 18):
+        pipeline.fire(UID, email=EMAIL, now=_local(hour, 5))
+    whole = lived_in.connections[UID]["backfill"]["since_epoch"]
+    assert [after for after, _page in asked].count(whole) == 1 and len(asked) > 4, "once, then the last day only"
+    sent = lived_in.connections[UID]["sent_backfill"]
+    assert (sent["state"], sent["walk"], sent["unstamped"]) == ("done", pipeline.SENT_WALK_VERSION, 0)
+
+
+def test_the_second_sent_walk_goes_on_where_it_stopped_whatever_stops_it(
+    lived_in, mailbox, sheet, monkeypatch,
+):
+    """The version is on the record from the walk's first fire, so neither the
+    page limit nor a Gmail failure makes it begin again."""
+    _walked_before_the_version(lived_in)
+    before = copy.deepcopy(sheet.worktree)
+    mailbox.sent += [("s3", "t3"), ("s4", "t4")]
+    mailbox.sent_times.update(s3=_nov(28), s4=_nov(30))
+    monkeypatch.setattr(pipeline, "SENT_BACKFILL_PAGES_PER_FIRE", 1)
+    asked = _sent_listings(mailbox, monkeypatch, page=1)
+    listed, failed = gmail_client.list_sent_pairs, []
+
+    def second_page_fails_once(svc, **kw):
+        if kw["page_token"] == "1" and not failed:
+            failed.append(True)
+            raise gmail_client.GmailUnavailable("Gmail sent listing was refused: HTTP 503")
+        return listed(svc, **kw)
+
+    monkeypatch.setattr(gmail_client, "list_sent_pairs", second_page_fails_once)
+    for minute in (10, 15, 20):
+        pipeline.fire(UID, email=EMAIL, now=_local(7, minute))
+        assert sheet.worktree == before and pipeline._worktree_backfilling(lived_in.connections[UID])
+    pipeline.fire(UID, email=EMAIL, now=_local(7, 25))
+    assert failed and [page for _after, page in asked] == [None, "1", "2"]
+    assert sheet.worktree != before and not pipeline._worktree_backfilling(lived_in.connections[UID])
+
+
+def test_a_connection_made_since_is_not_walked_twice(lived_in, mailbox, monkeypatch):
+    assert pipeline._fresh_sent_backfill()["walk"] == pipeline.SENT_WALK_VERSION
+    assert lived_in.connections[UID]["sent_backfill"]["walk"] == pipeline.SENT_WALK_VERSION
+    asked = _sent_listings(mailbox, monkeypatch)
+    for hour in (8, 10, 12):
+        pipeline.fire(UID, email=EMAIL, now=_local(hour, 5))
+    assert len(asked) == 3
+    assert min(after for after, _page in asked) >= int((_local(8, 0) - timedelta(days=1)).timestamp())
+
+
+def test_the_one_time_sent_walk_costs_a_healthy_user_one_ordinary_rebuild(connected, mailbox, sheet):
+    """The read-count pin, for the fire that makes the walk: the 32 index
+    shards and the retry query, as any rebuild, and no tracking row. The next
+    quiet fire reads nothing but the retry query again."""
+    connected.connections[UID]["backfill"]["state"] = "done"
+    _history_of(connected, 2_000)
+    mailbox.messages = {"first": _message("first", thread="t0")}
+    mailbox.history_added = ["first"]
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    mailbox.history_added = []
+    _walked_before_the_version(connected)
+    mailbox.events.clear()
+
+    reads, rows_read = connected.reads, connected.full_reads
+    assert pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5)).ok
+    assert connected.reads - reads == firestore_repo.INBOX_THREAD_INDEX_SHARDS + 1
+    assert mailbox.events.count("list_sent") == 1
+
+    reads = connected.reads
+    mailbox.events.clear()
+    sheet.events.clear()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=10))
+    assert connected.reads - reads == 1 and connected.full_reads == rows_read
+    assert "list_sent" not in mailbox.events and "read_inbox" not in sheet.events
