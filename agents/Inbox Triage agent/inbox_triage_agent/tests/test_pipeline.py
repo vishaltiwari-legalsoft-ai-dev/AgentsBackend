@@ -9351,7 +9351,8 @@ def test_the_profiler_run_adds_no_read_of_any_kind_to_a_fire_that_builds_anyway(
     same one read of the Inbox tab, the same Gmail calls — the run costs one
     model call and the write of its own record."""
     _work_mailbox(connected, sheet)
-    connected.connections[UID]["profile"] = {"state": "ready", "at": NOW.isoformat(), "items": []}
+    connected.connections[UID]["profile"] = {"state": "ready", "at": NOW.isoformat(), "items": [],
+                                            "v": profile.PROFILE_VERSION}
     _asks(mailbox, "n1")
     assert pipeline.fire(UID, email=EMAIL, now=NOW).ok        # also builds the thread index, once
     _asks(mailbox, "n2")
@@ -9395,7 +9396,9 @@ def _ago(**delta) -> str:
     (None, None),                                                             # none stored yet
     ({"answered_at": "2026-09-01T00:00:00+00:00"}, None),                     # only her answer: still none
     ({"state": "requested"}, None),
-    ({"state": "ready", "at": _ago(days=40)}, "not_wanted"),                  # a proposal stands until asked again
+    ({"state": "ready", "at": _ago(days=40), "v": profile.PROFILE_VERSION}, "not_wanted"),  # stands until asked again
+    ({"state": "ready", "at": _ago(minutes=5), "v": profile.PROFILE_VERSION - 1}, None),  # made under older checks
+    ({"state": "ready", "at": _ago(minutes=5)}, None),                        # no version: not made by these checks
     ({"state": "not_enough", "at": _ago(days=6, hours=23)}, "not_wanted"),
     ({"state": "not_enough", "at": _ago(days=7)}, None),                      # looked at again after seven days
     ({"state": "not_enough", "at": "not a time"}, None),

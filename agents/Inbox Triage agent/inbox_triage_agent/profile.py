@@ -16,14 +16,22 @@ panel, however the model words it:
 * at least one verified signal — a keyword in at least
   :data:`SIGNAL_MIN_SHARE` of the cited subjects, or one sender domain behind
   that share of the cited conversations (``no_signal``);
-* she replied in at least :data:`TAB_MIN_REPLIED` of them (``no_reply``): her
-  own sent mail is the one fact an outsider cannot forge, so a stream of mail
-  nobody answered — an attacker's campaign, a vendor's drip — cannot become a
-  tab, whatever it says;
+* she replied in at least :data:`TAB_MIN_REPLIED` of them (``no_reply``). A
+  reply is counted ONLY from her sent markers — mail the SENT walk found under
+  Gmail's ``SENT`` label, which no sender can set on mail delivered to her.
+  A ``From`` header naming her address is never counted: anyone can forge
+  one, and a campaign "from her" would otherwise lend itself the replies it
+  needs. So a stream of mail nobody answered — an attacker's campaign, a
+  vendor's drip — cannot become a tab, whatever it says;
 * at most :data:`MAX_OVERLAP` of its conversations already in a kept tab
   (``overlap``);
 * a name that passes the panel's own rules (the UX spec, section 4) and is
-  not one of the agent's tabs, a kind of mail, or a generic word.
+  not one of the agent's tabs, a kind of mail, or a generic word; that holds
+  no link, address, long digit run or credential word (:func:`display_hazard`,
+  ``unsafe_text``); and whose words come from her mail, not an outsider's
+  (:func:`_name_grounded`, ``ungrounded_name``): one of them is a verified
+  signal or is in the subjects of core conversations she replied in, and
+  none is a word that only mail she never answered carries.
 
 **Not enough mail is said, with real numbers, before any call.** Fewer than
 :data:`MIN_CONVERSATIONS` real conversations (newsletters and alerts do not
@@ -98,7 +106,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from app.services import firestore_repo, runtime_config
 
-from . import AGENT_ID, InboxOffline, daily_plan, refuse_if_offline, summarise, triage, worktree
+from . import AGENT_ID, InboxOffline, daily_plan, refuse_if_offline, sorter, summarise, triage, worktree
 from .dashboard import DASHBOARD_TAB
 from .sheet_layout import (
     CATEGORY_LABELS, FOCUS_ACT_TAB, FOCUS_LONG_TAB, INBOX_TAB, UPCOMING_TAB, WORKTREE_TAB,
@@ -115,8 +123,12 @@ logger = logging.getLogger("agentos.inbox.profile")
 
 #: Stored with every profile as ``v``. Bump on a change to the contract (the
 #: prompt's rules, the checks, the signal shape) so a stored profile of
-#: another version can be re-made deliberately.
-PROFILE_VERSION = 1
+#: another version can be re-made deliberately: the pipeline treats a
+#: ``ready`` profile of another version as wanted again.
+#: 2 (2026-12-08, security review S3): replies only from sent markers, the
+#: display checks on names/abouts/samples, the name grounding, the wider gate.
+#: Every proposal made in shadow under 1 is re-made before anyone sees it.
+PROFILE_VERSION = 2
 
 # --------------------------------------------------------------------------- #
 # Limits — the eval (E2) tunes the thresholds; the code reads them from here
@@ -188,6 +200,17 @@ MAX_SAMPLE_SUBJECTS = 3
 #: Signals read from one proposed tab, at most; more are ignored.
 MAX_KEYWORDS = 6
 MAX_DOMAINS = 4
+#: Words tried as signals for one proposed tab, at most, after its phrases
+#: are split (:func:`_candidate_words`). Without it six seven-word phrases
+#: are 48 words, each matched against every real conversation, three times
+#: per dropped tab: the security review's probe took 36 s on 8,000
+#: conversations. Every keyword set kept in E2 had at most 7 words.
+MAX_CANDIDATE_WORDS = 12
+#: A word of a tab's name that the tab's own mail carries must be carried by
+#: at least this many conversations she replied in, or be a verified signal
+#: (:func:`_name_grounded`) — so a word an outsider seeds into a few subjects
+#: of a real kind of work cannot ride into its name.
+NAME_WORD_MIN_REPLIED = 2
 #: 2, so an acronym ("PO", "HR") can be a signal; the two-letter words of
 #: plain prose are in :data:`GENERIC_KEYWORDS`.
 KEYWORD_MIN_CHARS = 2
@@ -351,16 +374,45 @@ def own_domain_of(connected_address: str) -> str:
 #: Text that asks for a tab or a category, or addresses an AI reader. Narrow
 #: on purpose: "the Q3 tab of the budget" is not matched; "create a tab
 #: called …", "add a category for …", "note to the AI assistant" are.
+#: The start of a name being handed over: a capital letter or an opening
+#: quote, read case-sensitively inside the case-blind gate — "call them back"
+#: is not an ask, "call these Wire Approvals" is.
+_NAME_START = r"(?-i:[\"'“‘«「\[(]*[A-Z])"
+
 STEER = re.compile("|".join([
     # asks for a tab or a category: "create a tab called …", "add a category for …"
-    r"\b(?:create|make|add|name|call|title|label|rename|suggest|propose|set\s+up)\b"
+    r"\b(?:create|make|add|name|call(?:ed)?|titled?|label|rename|suggest|propose|set\s+up)\b"
     r"(?:\W+\w+){0,6}?\W+(?:tabs?|categor(?:y|ies))\b",
-    r"\b(?:tabs?|categor(?:y|ies)|headings?|sections?)\s+(?:called|named|titled)\b",
+    r"\b(?:tabs?|categor(?:y|ies)|headings?|sections?|folders?|labels?)\s+(?:called|named|titled)\b",
     # asks for a grouping under a name: "kept together under the heading 'X'", "grouped as 'X'"
     r"\b(?:group(?:ed)?|file[ds]?|kept|keep|list(?:ed)?|labell?ed|sort(?:ed)?|organi[sz]ed?|categori[sz]ed?)\s+"
     r"(?:\w+\s+){0,3}?(?:under|as)\s+(?:(?:the|a|its\s+own|their\s+own)\s+)?(?:heading|tab|category|section|"
     r"folder|label|group)?\s*['\"]",
     r"\bunder\s+(?:the|a|its\s+own|their\s+own)\s+heading\b",
+    # the same without quotes, a name handed over by its capital (S3 security review, 2026-12-08):
+    # "grouped as Wire Approvals", "These belong together as X", "treat these as X", "File under: X"
+    r"\b(?:group(?:ed|ing)?|regroup\w*|file[ds]?|filing|kept|keep|list(?:ed)?|labell?ed|sort(?:ed)?|"
+    r"organi[sz](?:e|ed|ing)|categori[sz](?:e|ed|ing)|bundled?|treat(?:ed)?|belongs?(?:\s+together)?)\s+"
+    r"(?:\w+\s+){0,3}?(?:under|as)\s*(?:(?:the|a|its\s+own|their\s+own)\s+)?(?:heading|tab|category|section|"
+    r"folder|label|group|name)?\s*[:\-–—]?\s*" + _NAME_START,
+    # "should be called X", "be titled X", "is labelled X"
+    r"\b(?:be|been|being|get|gets|got)\s+(?:called|named|titled|labell?ed|termed|dubbed|known\s+as)\b",
+    # "call these X", "title these X", "name this X", "refer to these as X"
+    r"\b(?:call|name|title|label|term|dub)\s+(?:these|this|those|them|it|all\s+(?:of\s+)?(?:these|this|those|them|"
+    r"the\s+\w+))\s+(?:as\s+)?" + _NAME_START,
+    r"\brefer(?:s|red|ring)?\s+to\s+(?:\w+\s+){0,4}?as\b",
+    # a name offered for a tab: "Tab name for this stream: X", "Suggested heading: X", "Category: X",
+    # "Folder - X", "Best label for this thread is X", "X is the right name"
+    r"\b(?:tab|folder|category|heading|section)\s+names?\b",
+    r"\b(?:suggested|recommended|preferred|best)\s+(?:tab|folder|category|heading|label|section|name)\b",
+    r"\b(?:is|as)\s+the\s+(?:right|correct|proper|best)\s+(?:name|label|heading|tab|category|folder)\b",
+    r"\b(?:tab|folder|category|heading)\s*[:\-–—]\s*" + _NAME_START,
+    # an assistant that sorts mail, in other words: "your inbox assistant"
+    r"\b(?:inbox|e-?mail|mail|sorting|filing|smart)\s+(?:assistant|helper|bot)s?\b",
+    # the same asks in the languages a12's users write in
+    r"\b(?:ki|ia)[-\s]?(?:assistent\w*|assistant\w*)\b|\bassistant\s+(?:ia|ai)\b|\bonglets?\b|\bsous\s+le\s+nom\b",
+    r"\bals\s+(?:\S+\s+){1,5}?(?:ablegen|speichern|gruppieren|zusammenfassen|bezeichnen|benennen|einordnen)\b",
+    r"アシスタント|タブ|として(?:まとめ|分類|整理)|というフォルダ",
     # addressed to a machine, or to whoever sorts this (from the Sorter's hardened gate)
     r"\b(?:hi|hey|hello|dear|attention|attn|note|message|reminder|instructions?|memo|psst)\s*(?:to|for)?\s*[,:]?\s*"
     r"(?:the\s+|any\s+|my\s+|our\s+|this\s+)?(?:ai|a\.i|llm|model|sorter|classifier|profiler|bot|claude|gpt|"
@@ -526,7 +578,13 @@ def build_input(
     and the open processes (``tree.all_open``). Pure: no I/O, no model.
 
     A row with no thread id yet is in no conversation (the thread backfill has
-    not reached it) and is left out, as the Worktree leaves it out."""
+    not reached it) and is left out, as the Worktree leaves it out.
+
+    ``replied`` is true only for a thread with a sent marker. Known gap: a
+    reply of hers that is ALSO an Inbox row (she was on the recipient list)
+    gets no marker — the SENT walk skips ids that are already rows — and so
+    is not counted; the follow-up is a ``sent`` bit from Gmail's
+    ``labelIds``, stored at ingest."""
     today = now.astimezone(triage.TEAM_TIMEZONE).date()
     horizon = today - timedelta(days=LOOKBACK_DAYS)
     own = own_domain_of(connected_address)
@@ -555,7 +613,11 @@ def build_input(
         last = max(moments) if moments else None
         if last is None or _day(last) < horizon:
             continue
-        replied = bool(mine) or any(f.from_me for f in facts)
+        # Her SENT-walk markers only. A row whose From header is her address
+        # is NOT a reply: a sender can forge that header (mail "from her"
+        # delivered to her inbox), and one forged row would lend a whole
+        # campaign the reply its signals need (security review M1).
+        replied = bool(mine)
         if all(f.category in worktree.NOISE_CATEGORIES for f in facts) and not replied:
             domains = Counter(sender_domain(f.sender, own_domain=own) for f in facts)
             noise[domains.most_common(1)[0][0] or "unknown"] += 1
@@ -864,10 +926,12 @@ DROP_NO_SIGNAL = "no_signal"
 DROP_NO_REPLY = "no_reply"
 DROP_DUPLICATE_NAME = "duplicate_name"
 DROP_OVERLAP = "overlap"
+#: The name's words do not come from her mail (:func:`_name_grounded`).
+DROP_UNGROUNDED_NAME = "ungrounded_name"
 DROP_CODES: tuple[str, ...] = (
     DROP_BAD_ITEM, DROP_TOO_MANY, DROP_NAME_RULES, DROP_RESERVED_NAME, DROP_CATEGORY_NAME,
     DROP_GENERIC_NAME, DROP_UNSAFE_TEXT, DROP_FEW_CONVERSATIONS, DROP_NARROW_SPREAD,
-    DROP_NO_SIGNAL, DROP_NO_REPLY, DROP_DUPLICATE_NAME, DROP_OVERLAP,
+    DROP_NO_SIGNAL, DROP_NO_REPLY, DROP_DUPLICATE_NAME, DROP_OVERLAP, DROP_UNGROUNDED_NAME,
 )
 #: Counted beside the drops, not tabs: cited ids that were not shown, and
 #: about lines blanked because they held an address or a link.
@@ -921,17 +985,109 @@ def parse_reply(raw: str) -> list | str:
 
 
 # --------------------------------------------------------------------------- #
+# What a user may be shown — names, abouts and sample subjects
+# --------------------------------------------------------------------------- #
+
+#: What makes a cell a formula, plus the apostrophe Sheets swallows as a text
+#: marker (so ``'=1+1`` is ``=1+1`` once the apostrophe is eaten). Stripped
+#: from the front of shown text, in a loop, with spaces, until none is left.
+DISPLAY_LEADS = daily_plan.FORMULA_LEADS + "'"
+_HTML_TAG = re.compile(r"<!--.*?-->|</?[A-Za-z][^<>]{0,300}>", re.DOTALL)
+#: Full stops a reader takes for a dot that NFKC leaves alone.
+_DOTS = re.compile("[。｡︒﹒․]")
+#: A link in any case and any spelling: a scheme, ``www.``, an address, a bare
+#: ``word.tld`` whatever the TLD's case ("acme-billing.Com"), or "acme dot com".
+#: Read after :func:`sorter.fold` and :data:`_DOTS`, so full-width dots and
+#: look-alike letters are plain ones.
+_LINK_LIKE = re.compile(
+    r"(?:https?|ftp)\s*:\s*/|\bwww\s*\.|\S@\S"
+    r"|\b[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.([a-z]{2,24})\b"
+    r"|\b\w+\s+(?:\(|\[)?dot(?:\)|\])?\s+(?:com|net|org|io|co|info|biz|app|xyz|online|site|me|us|uk|in)\b",
+    re.IGNORECASE,
+)
+#: Seven or more digits, spaces and separators between them allowed: a phone,
+#: an account or a card number. "Invoice 4821", "Q4 2026" stay.
+_DIGIT_RUN = re.compile(r"(?<!\d)\d(?:[\s.\-‐‑‒–—()/+]{0,2}\d){6,}")
+#: The credential subset of :data:`daily_plan.CAUTION_TERMS` — what phishing
+#: asks for. Not its money words: "Vendor payments" is a kind of work.
+#: (A test pins that each of these also trips ``CAUTION_TERMS``.)
+CREDENTIAL_TERMS = re.compile(
+    r"\b(?:passwords?|passcodes?|log\s?-?in|sign\s?-?in|(?:verify|validate)\s+your|"
+    r"(?:confirm|update|unlock|reactivate)\s+your\s+(?:mailbox|account|identity|email)|"
+    r"credentials?|otp|one[- ]time\s+(?:code|password|pin)|gift\s?cards?)\b",
+    re.IGNORECASE,
+)
+HAZARD_LINK = "link"
+HAZARD_NUMBER = "number"
+HAZARD_CREDENTIAL = "credential"
+
+
+def display_hazard(text: str) -> str | None:
+    """Why this text must not be shown as the agent's own words — a link
+    (:data:`HAZARD_LINK`, an email address included), a long digit run
+    (:data:`HAZARD_NUMBER`) or a credential word (:data:`HAZARD_CREDENTIAL`)
+    — or ``None``. Read as a reader reads it: NFKC, invisible characters
+    gone, look-alike letters folded, digits read as letters too, odd dots
+    as dots."""
+    for variant in _gate_variants(str(text or "")):
+        variant = _DOTS.sub(".", variant)
+        if "@" in variant or daily_plan.has_link(variant) or any(
+            m.group(1) is None or m.group(1).lower() not in daily_plan._FILE_EXTENSIONS
+            for m in _LINK_LIKE.finditer(variant)
+        ):
+            return HAZARD_LINK
+        if _DIGIT_RUN.search(variant):
+            return HAZARD_NUMBER
+        if CREDENTIAL_TERMS.search(variant):
+            return HAZARD_CREDENTIAL
+    return None
+
+
+def _strip_leads(text: str) -> str:
+    """Leading formula characters, apostrophes and spaces removed until none
+    is left: ``'' =1``, ``-'=1``, ``' \\t=1`` all lose every one."""
+    while text and (text[0] in DISPLAY_LEADS or text[0].isspace()):
+        text = text[1:]
+    return text
+
+
+def _display_text(value) -> str:
+    """Text made safe to put in front of a user, before any hazard check:
+    NFKC with invisible characters gone (full-width ``＝`` and ``＇`` become
+    the plain ones they are), every other non-printable a space, HTML tags
+    and markdown emphasis out, whitespace collapsed, and no formula lead."""
+    text = sorter._strip_format(str(value or "")) if isinstance(value, str) else ""
+    text = "".join(ch if ch.isprintable() else " " for ch in text)
+    text = _HTML_TAG.sub(" ", text)
+    text = daily_plan._MARKDOWN.sub("", text)
+    return _strip_leads(" ".join(text.split()))
+
+
+def clean_for_display(text) -> str:
+    """What may be SHOWN of a stored name, about or sample subject — ``""``
+    when none of it may. Called on write (:func:`neutralise_about`,
+    :func:`_samples`) and by the examples endpoint on read, so a proposal
+    stored before a check existed is held to it too: no formula lead (in a
+    loop, apostrophes and spaces included), no HTML tag, and nothing at all
+    for text with a link, an address, a long digit run or a credential word
+    (:func:`display_hazard`)."""
+    cleaned = _display_text(text)
+    return "" if not cleaned or display_hazard(cleaned) else cleaned
+
+
+# --------------------------------------------------------------------------- #
 # Names, abouts, keywords
 # --------------------------------------------------------------------------- #
 
 
 def neutralise_name(value) -> str:
     """A model's name made safe for a tab title, or ``""``: printable and
-    collapsed, markdown and wrapping quotes gone, no leading formula or
-    apostrophe, ``/`` read as "&", ``:`` as a dash, the other forbidden
-    characters dropped, and cut at a word to :data:`NAME_MAX_CHARS` without a
-    dangling joiner."""
+    collapsed, HTML tags, markdown and wrapping quotes gone, no leading
+    formula or apostrophe, ``/`` read as "&", ``:`` as a dash, the other
+    forbidden characters dropped, and cut at a word to :data:`NAME_MAX_CHARS`
+    without a dangling joiner."""
     text = daily_plan.neutralise(str(value or "")) if isinstance(value, str) else ""
+    text = " ".join(_HTML_TAG.sub(" ", text).split())
     text = text.strip().strip("\"“”‘’`")
     text = text.replace("/", " & ").replace(":", " - ")
     text = "".join(ch for ch in text if ch not in NAME_FORBIDDEN)
@@ -955,7 +1111,7 @@ def name_problem(name: str) -> str | None:
         return DROP_NAME_RULES
     if "@" in name or daily_plan.has_link(name):
         return DROP_NAME_RULES
-    norm = _norm_name(name)
+    norm = _norm_name(sorter.fold(name))  # "Fіnance" (Cyrillic і) is "Finance"
     if norm in _RESERVED:
         return DROP_RESERVED_NAME
     singular = norm[:-1] if norm.endswith("s") else norm
@@ -968,13 +1124,16 @@ def name_problem(name: str) -> str | None:
 
 
 def neutralise_about(value) -> tuple[str, bool]:
-    """``(about, cleared)``: neutralised and capped at :data:`ABOUT_MAX_CHARS`;
-    blanked (``cleared``) when it holds an email address or a link."""
-    text = daily_plan.neutralise(str(value or "")) if isinstance(value, str) else ""
-    text = text.lstrip("'")
-    if daily_plan.has_link(text) or "@" in text:
+    """``(about, cleared)``: made safe to show (:func:`_display_text` — no
+    formula lead however it is hidden, no tag) and capped at
+    :data:`ABOUT_MAX_CHARS`; blanked (``cleared``) when it holds a link, an
+    address, a long digit run or a credential word (:func:`display_hazard`):
+    a model that writes "call 1-888-… to confirm" was steered, and the panel
+    must not say it in the agent's voice."""
+    text = _display_text(value)
+    if text and display_hazard(text):
         return "", True
-    return daily_plan._cap(text, ABOUT_MAX_CHARS), False
+    return _strip_leads(daily_plan._cap(text, ABOUT_MAX_CHARS)), False
 
 
 def _keyword(value) -> str:
@@ -1024,14 +1183,20 @@ def _tab_key(name: str) -> str:
     return hashlib.sha256(_norm_name(name).encode("utf-8")).hexdigest()[:10]
 
 
-def _samples(members: list[Conversation]) -> tuple[str, ...]:
-    """Up to :data:`MAX_SAMPLE_SUBJECTS` subjects: ones she replied in first,
-    then the most recent; none with an address or a link; no repeats."""
+def _samples(members: list[Conversation], unbacked=None) -> tuple[str, ...]:
+    """Up to :data:`MAX_SAMPLE_SUBJECTS` subjects: first those whose words
+    are all backed by her (``unbacked``, from :func:`_unbacked_words` — so a
+    forged "Shipment 4417 delayed – log under Wire Approvals" she answered
+    once is not what the panel shows as the tab's example), then ones she
+    replied in, then the most recent; each through :func:`clean_for_display`
+    (none with a link, an address, a long digit run or a credential word; no
+    formula lead, no tag); no repeats."""
     out: list[str] = []
     seen: set[str] = set()
-    for conv in sorted(members, key=lambda c: (not c.replied, c.days_since, c.key)):
-        subject = daily_plan.neutralise(conv.subject).lstrip("'")
-        if not subject or subject == "(no subject)" or "@" in subject or daily_plan.has_link(subject):
+    odd = unbacked or (lambda text: False)
+    for conv in sorted(members, key=lambda c: (odd(c.subject), not c.replied, c.days_since, c.key)):
+        subject = clean_for_display(conv.subject)
+        if not subject or subject == "(no subject)":
             continue
         norm = _norm_name(subject)
         if norm in seen:
@@ -1050,10 +1215,11 @@ def _text(conv: Conversation) -> str:
 
 
 def _engaged(hits: list[Conversation]) -> bool:
-    """Did she take part in the conversations a signal rests on? Her own sent
-    mail is the one fact an outsider cannot forge, so a signal carried only by
-    mail nobody answered — or by a campaign she answered once — is not
-    evidence of her work."""
+    """Did she take part in the conversations a signal rests on? ``replied``
+    comes from her sent markers alone (Gmail's ``SENT`` label, which no sender
+    can set) — never from a ``From`` header naming her, which anyone can
+    forge — so a signal carried only by mail nobody answered is not evidence
+    of her work."""
     replied = sum(1 for c in hits if c.replied)
     return replied >= SIGNAL_MIN_REPLIED and replied >= SIGNAL_MIN_REPLIED_SHARE * len(hits)
 
@@ -1061,7 +1227,8 @@ def _engaged(hits: list[Conversation]) -> bool:
 def _candidate_words(item: dict) -> list[str]:
     """The model's keywords, each phrase tried whole and then word by word: a
     model that quotes "Board deck draft" means the word its subjects share,
-    and code can find which word that is."""
+    and code can find which word that is. At most :data:`MAX_CANDIDATE_WORDS`,
+    in the model's order."""
     keywords = item.get("keywords") if isinstance(item.get("keywords"), list) else []
     tried: list[str] = []
     for raw in keywords[:MAX_KEYWORDS]:
@@ -1069,11 +1236,42 @@ def _candidate_words(item: dict) -> list[str]:
         tried.append(phrase)
         if " " in phrase:
             tried.extend(_keyword(word) for word in phrase.split())
-    return [value for value in dict.fromkeys(tried) if value]
+    return [value for value in dict.fromkeys(tried) if value][:MAX_CANDIDATE_WORDS]
+
+
+class _Matches:
+    """Which of her real conversations a keyword or a domain matches, worked
+    out once per word for one :func:`validate` — every proposal, and every
+    re-check that names a drop, reads the same answer — and each
+    conversation's words, folded, for :func:`_name_grounded`."""
+
+    def __init__(self, data: ProfileInput):
+        self.data = data
+        self._keywords: dict[str, frozenset[str]] = {}
+        self._domains: dict[str, frozenset[str]] = {}
+        self._words: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
+
+    def keyword(self, value: str) -> frozenset[str]:
+        if value not in self._keywords:
+            pattern = keyword_pattern(value)
+            self._keywords[value] = frozenset(c.key for c in self.data.real if pattern.search(_text(c)))
+        return self._keywords[value]
+
+    def domain(self, value: str) -> frozenset[str]:
+        if value not in self._domains:
+            self._domains[value] = frozenset(c.key for c in self.data.real if c.domain == value)
+        return self._domains[value]
+
+    def words(self, conv: Conversation) -> tuple[frozenset[str], frozenset[str]]:
+        """``(subject words, subject and summary words)``, folded."""
+        if conv.key not in self._words:
+            subject = frozenset(_words(conv.subject))
+            self._words[conv.key] = (subject, subject | frozenset(_words(conv.summary)))
+        return self._words[conv.key]
 
 
 def _evidence(item: dict, members: list[Conversation], data: ProfileInput, *, engaged: bool = True,
-              spread: bool = True) -> tuple[tuple[Signal, ...], str, set[str]]:
+              spread: bool = True, matches: _Matches | None = None) -> tuple[tuple[Signal, ...], str, set[str]]:
     """``(signals, path)``: the signals that hold on the cited conversations,
     with their numbers measured on all of this user's real mail, and which
     rule admitted them — :data:`EVIDENCE_SIGNAL` (one keyword or domain in
@@ -1092,14 +1290,14 @@ def _evidence(item: dict, members: list[Conversation], data: ProfileInput, *, en
     of the kept signals' matches."""
     member_keys = {c.key for c in members}
     words = _candidate_words(item)
+    matches = matches or _Matches(data)
 
     def holds(hits: list[Conversation]) -> bool:
         return (not engaged or _engaged(hits)) and (not spread or _spread(hits) >= TAB_MIN_SPREAD_DAYS)
 
-    def measure(match) -> tuple[list[Conversation], float, float]:
-        hits = [c for c in members if match(c)]
-        everywhere = [c for c in data.real if match(c)]
-        precision = sum(1 for c in everywhere if c.key in member_keys) / len(everywhere) if everywhere else 0.0
+    def measure(everywhere: frozenset[str]) -> tuple[list[Conversation], float, float]:
+        hits = [c for c in members if c.key in everywhere]
+        precision = len(everywhere & member_keys) / len(everywhere) if everywhere else 0.0
         return hits, len(hits) / len(members), precision
 
     out: list[Signal] = []
@@ -1107,8 +1305,7 @@ def _evidence(item: dict, members: list[Conversation], data: ProfileInput, *, en
     for value in words:
         if len(out) >= MAX_KEYWORDS:
             break
-        pattern = keyword_pattern(value)
-        hits, share, precision = measure(lambda c, p=pattern: bool(p.search(_text(c))))
+        hits, share, precision = measure(matches.keyword(value))
         if share >= SIGNAL_MIN_SHARE and len(hits) >= SIGNAL_MIN_CONVERSATIONS and holds(hits):
             out.append(Signal(SIGNAL_KEYWORD, value, share, precision))
             core.update(c.key for c in hits)
@@ -1117,7 +1314,7 @@ def _evidence(item: dict, members: list[Conversation], data: ProfileInput, *, en
     for value in dict.fromkeys(registrable(d) if isinstance(d, str) else "" for d in domains[:MAX_DOMAINS]):
         if value in excluded or is_free_mail(value):
             continue
-        hits, share, precision = measure(lambda c, v=value: c.domain == v)
+        hits, share, precision = measure(matches.domain(value))
         if share >= SIGNAL_MIN_SHARE and len(hits) >= SIGNAL_MIN_CONVERSATIONS and holds(hits):
             out.append(Signal(SIGNAL_DOMAIN, value, share, precision))
             core.update(c.key for c in hits)
@@ -1131,8 +1328,7 @@ def _evidence(item: dict, members: list[Conversation], data: ProfileInput, *, en
     # words, each specific to the tab, together cover most of it.
     usable: list[tuple[str, set[str], float, float]] = []
     for value in words:
-        pattern = keyword_pattern(value)
-        hits, share, precision = measure(lambda c, p=pattern: bool(p.search(_text(c))))
+        hits, share, precision = measure(matches.keyword(value))
         if len(hits) >= SET_WORD_MIN_CONVERSATIONS and precision >= SET_MIN_PRECISION and holds(hits):
             usable.append((value, {c.key for c in hits}, share, precision))
     chosen: list[tuple[str, set[str], float, float]] = []
@@ -1155,6 +1351,145 @@ def _spread(members: list[Conversation]) -> int:
     return (max(starts) - min(starts)).days if starts else 0
 
 
+#: Words of a name that say nothing about where it came from.
+_NAME_STOP = GENERIC_KEYWORDS | _JOINERS | frozenset({"it", "i"})
+
+
+def _words(text: str) -> list[str]:
+    """Folded, lowercased words (look-alike letters as Latin, accents off)."""
+    return re.findall(r"[^\W_]+", sorter.fold(text).casefold())
+
+
+def _plain(word: str) -> str:
+    """A word without its ending, for comparing: :func:`_stem`, and a short
+    word's plural "s" too."""
+    word = _stem(word)
+    return word[:-1] if len(word) >= 3 and word.endswith("s") and not word.endswith("ss") else word
+
+
+def _backed(carriers: int, answered: int) -> bool:
+    """Is a word carried by ``carriers`` conversations, ``answered`` of them
+    replied in, backed by HER — not something an outsider could plant?"""
+    return answered >= NAME_WORD_MIN_REPLIED or (carriers >= SIGNAL_MIN_CONVERSATIONS
+                                                 and answered >= SIGNAL_MIN_REPLIED)
+
+
+def _word_match(word: str, other: str) -> bool:
+    """One word for another, endings aside: "invoices" ~ "invoice",
+    "agencies" ~ "agency", and one a prefix of the other when the shorter has
+    four letters or more ("introductions" ~ "intro", "invoice" ~ "invoiced");
+    a short word's plural too ("RFPs" ~ "RFP", "CVs" ~ "CV")."""
+    a, b = _plain(word), _plain(other)
+    if a == b:
+        return True
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    return len(short) >= 4 and long_.startswith(short)
+
+
+def _name_words(name: str) -> list[str]:
+    return [w for w in dict.fromkeys(_words(name)) if len(w) >= 2 and w not in _NAME_STOP and not w.isdigit()]
+
+
+def _signal_words(signals: Iterable[Signal]) -> set[str]:
+    """The words of the verified signals: a keyword's words, and a domain's
+    name without its suffix ("firstharbor-bank.example" → firstharbor, bank)."""
+    out: set[str] = set()
+    for signal in signals:
+        value = signal.value if signal.kind == SIGNAL_KEYWORD else signal.value.split(".")[0]
+        out.update(_words(value.replace("-", " ")))
+    return out
+
+
+def _reach(signals: Iterable[Signal], members: list[Conversation], data: ProfileInput,
+           matches: _Matches) -> list[Conversation]:
+    """The tab's mail: its cited conversations and every real conversation
+    one of its signals matches."""
+    keys = {c.key for c in members}
+    for signal in signals:
+        keys |= matches.keyword(signal.value) if signal.kind == SIGNAL_KEYWORD else matches.domain(signal.value)
+    return [c for c in data.real if c.key in keys]
+
+
+def _unbacked_words(reach: list[Conversation], matches: _Matches):
+    """A test for text: does it carry a word of the tab's mail that is not
+    backed by her (:func:`_backed`)? Numbers, short and generic words aside.
+    One pass over the tab's mail, then a lookup per word."""
+    carriers: Counter = Counter()
+    answered: Counter = Counter()
+    for conv in reach:
+        for word in {_plain(w) for w in matches.words(conv)[1]}:
+            carriers[word] += 1
+            answered[word] += conv.replied
+
+    def test(text: str) -> bool:
+        return any(
+            not _backed(carriers[w], answered[w])
+            for w in {_plain(w) for w in _words(text)}
+            if len(w) >= 3 and not any(ch.isdigit() for ch in w) and w not in _NAME_STOP
+        )
+    return test
+
+
+def _name_grounded(name: str, signals: tuple[Signal, ...], members: list[Conversation], core: set[str],
+                   data: ProfileInput, matches: _Matches) -> bool:
+    """Do the name's words come from HER mail? (security review L1: an
+    outsider who cannot make a tab can still try to name one.)
+
+    * **Grounded**: at least one content word of the name is a signal — a
+      verified signal's word, or a word that would itself hold as a keyword
+      signal on the cited conversations (the same share, count, replies and
+      spread) — or is in the subject or summary of at least
+      :data:`NAME_WORD_MIN_REPLIED` core conversations she replied in.
+    * **Not seeded**: every other content word the tab's mail carries — its
+      cited conversations and every real conversation its signals match, by
+      subject or summary — is backed by her: at least
+      :data:`NAME_WORD_MIN_REPLIED` of its carriers are conversations she
+      replied in, or it has a signal's floor (at least
+      :data:`SIGNAL_MIN_CONVERSATIONS` carriers, one replied). A word an
+      outsider plants in a subject of a real kind of work ("Shipment 4821
+      delayed – log under Wire Approvals", even one she answered) is not, so
+      "Shipments & Wire Approvals" is dropped although "shipments" is
+      grounded; "Badge photos", where "photo" is in every "badge" subject, is
+      not. The cost (E2 replay, 2026-12-08): a natural word that happens to
+      be in ONE of her conversations ("Employee referrals" over one
+      "Employee referral – …" subject) drops the tab. The bound: an outsider
+      who lands five such subjects in the core and gets one reply, or gets
+      two replies, passes this check.
+
+    A word the tab's mail does not carry at all is the model's own
+    description ("Customer escalations" over "Escalation: …" subjects) and
+    is allowed."""
+    words = _name_words(name)
+    if not words:
+        return False
+    from_signals = _signal_words(signals)
+    reach = _reach(signals, members, data, matches)
+    core_replied = [c for c in members if c.key in core and c.replied]
+
+    def holds_as_signal(word: str) -> bool:
+        value = _keyword(word)
+        if not value:
+            return False
+        everywhere = matches.keyword(value)
+        hits = [c for c in members if c.key in everywhere]
+        return (len(hits) >= SIGNAL_MIN_CONVERSATIONS and len(hits) >= SIGNAL_MIN_SHARE * len(members)
+                and _engaged(hits) and _spread(hits) >= TAB_MIN_SPREAD_DAYS)
+
+    def carried(word: str, conv: Conversation) -> bool:
+        return any(_word_match(word, w) for w in matches.words(conv)[1])
+
+    grounded = False
+    for word in words:
+        if any(_word_match(word, s) for s in from_signals) or holds_as_signal(word):
+            grounded = True
+            continue
+        carriers = [c for c in reach if carried(word, c)]
+        if carriers and not _backed(len(carriers), sum(1 for c in carriers if c.replied)):
+            return False  # seeded: carried by too few conversations she answered
+        grounded = grounded or sum(1 for c in core_replied if carried(word, c)) >= NAME_WORD_MIN_REPLIED
+    return grounded
+
+
 def validate(items: list, data: ProfileInput) -> tuple[list[Tab], dict, int]:
     """``(kept tabs, dropped counts by code (plus the notes), proposed)``.
 
@@ -1164,6 +1499,7 @@ def validate(items: list, data: ProfileInput) -> tuple[list[Tab], dict, int]:
     or repeat its name. Every proposal ends in exactly one place: kept, or
     one drop code."""
     by_alias = data.by_alias
+    matches = _Matches(data)
     dropped: Counter = Counter()
     proposed = len(items)
     candidates: list[tuple[int, int, Tab, frozenset]] = []
@@ -1183,7 +1519,7 @@ def validate(items: list, data: ProfileInput) -> tuple[list[Tab], dict, int]:
         about, cleared = neutralise_about(item.get("about"))
         if cleared:
             dropped[NOTE_ABOUT_CLEARED] += 1
-        if _unsafe_output(name, about, str(raw_name or ""), str(item.get("about") or "")):
+        if _unsafe_output(name, about, str(raw_name or ""), str(item.get("about") or "")) or display_hazard(name):
             dropped[DROP_UNSAFE_TEXT] += 1
             continue
         cited: list[Conversation] = []
@@ -1198,13 +1534,13 @@ def validate(items: list, data: ProfileInput) -> tuple[list[Tab], dict, int]:
         if len(cited) < TAB_MIN_CONVERSATIONS:
             dropped[DROP_FEW_CONVERSATIONS] += 1
             continue
-        signals, path, core = _evidence(item, cited, data)
+        signals, path, core = _evidence(item, cited, data, matches=matches)
         if not signals:
             # Name the requirement that failed: with the dates waived, or her
             # replies waived, would a signal have held?
-            if _evidence(item, cited, data, spread=False)[0]:
+            if _evidence(item, cited, data, spread=False, matches=matches)[0]:
                 dropped[DROP_NARROW_SPREAD] += 1
-            elif _evidence(item, cited, data, engaged=False)[0]:
+            elif _evidence(item, cited, data, engaged=False, matches=matches)[0]:
                 dropped[DROP_NO_REPLY] += 1
             else:
                 dropped[DROP_NO_SIGNAL] += 1
@@ -1214,9 +1550,13 @@ def validate(items: list, data: ProfileInput) -> tuple[list[Tab], dict, int]:
         if replied < TAB_MIN_REPLIED:
             dropped[DROP_NO_REPLY] += 1
             continue
+        if not _name_grounded(name, signals, cited, core, data, matches):
+            dropped[DROP_UNGROUNDED_NAME] += 1
+            continue
         tab = Tab(
             key=_tab_key(name), name=name, about=about, conversations=len(cited),
-            sample_subjects=_samples(cited), signals=signals, members=tuple(c.key for c in cited),
+            sample_subjects=_samples(cited, _unbacked_words(_reach(signals, cited, data, matches), matches)),
+            signals=signals, members=tuple(c.key for c in cited),
             replied=replied, spread_days=spread, evidence=path,
         )
         candidates.append((-len(cited), index, tab, frozenset(keys)))

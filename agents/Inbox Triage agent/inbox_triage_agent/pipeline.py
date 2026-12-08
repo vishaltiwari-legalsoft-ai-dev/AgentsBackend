@@ -3039,7 +3039,7 @@ def _profile_wanted(record: dict, now: datetime) -> bool:
         return age is None or age >= PROFILE_NOT_ENOUGH_RETRY_SECONDS
     if state == profiler.STATE_UNAVAILABLE:
         return record.get("retry") is True or age is None or age >= PROFILE_NO_RETRY_WAIT_SECONDS
-    return False
+    return state == profiler.STATE_READY and record.get("v") != profiler.PROFILE_VERSION  # made under older checks
 
 
 def _profile_hold(doc: dict, now: datetime) -> str | None:
