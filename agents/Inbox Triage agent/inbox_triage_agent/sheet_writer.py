@@ -45,6 +45,16 @@ costs the hourly check no call — and rewritten only where they differ.
 Today's plan reaches it through :func:`write_plan`, text only, addressed by
 sheet id.
 
+The focus tabs (``focus_tabs.py`` — "Act within 3 days") are the agent's
+too, and only made when set-up is asked for them: each made whole in one
+atomic batch, found again by its marker, never recreated once she deletes it,
+never written when a tab of that title is hers (:func:`_focus_once`). Their
+content reaches them through :func:`write_views` — text only, addressed by
+sheet id, and in the SAME batch as the Worktree's body when both changed, so
+a build costs one write call. That function refuses, before anything is sent,
+any request that is not cell text on a tab it was told is the agent's own
+view: nothing it sends can reach the Inbox tab.
+
 One structural write exists: a sheet still in the first release's layout
 (no Action column) gets the column INSERTED in place, with its header, in
 one atomic ``batchUpdate`` — every existing cell, hers included, shifts
@@ -79,7 +89,7 @@ from app.services.google_http import (
     within_deadline,  # noqa: F401 — re-exported: pipeline.fire enters it
 )
 
-from . import dashboard, offline, refuse_if_offline, sheet_style
+from . import dashboard, focus_tabs, offline, refuse_if_offline, sheet_style
 from .sheet_layout import (
     AGENT_COLUMNS, CATEGORY_LABELS, COL_ACTION, COL_CATEGORY, COL_DATE, COL_MESSAGE_ID,
     COL_STATUS, DATE_RANGE, HEADER_CURRENT, HEADER_EMPTY, HEADER_LEGACY, HEADERS,
@@ -234,6 +244,19 @@ WORKTREE_CLAIMED = "claimed"
 
 
 @dataclass(frozen=True)
+class FocusResult:
+    """What set-up found or did about one focus tab. ``state`` is one of
+    ``focus_tabs.OURS / CLAIMED / DELETED / FAILED``; the sheet id is given
+    only with ``ours``."""
+
+    key: str
+    state: str
+    sheet_id: int | None = None
+    #: The tab was made on this pass, so it holds no build yet.
+    created: bool = False
+
+
+@dataclass(frozen=True)
 class Setup:
     """What one set-up pass did beyond proving the sheet is writable."""
 
@@ -255,6 +278,8 @@ class Setup:
     #: The spreadsheet's own time zone (``properties.timeZone``), as Google
     #: names it; "" when the read did not carry one.
     time_zone: str = ""
+    #: One entry per focus tab set-up was asked for; empty when it was not.
+    focus: tuple[FocusResult, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -290,6 +315,8 @@ class SheetCheck:
     #: remembers which tab it last filled by it: a tab made again is empty
     #: however unchanged its content is.
     worktree_sheet_id: int | None = field(default=None, compare=False)
+    #: The focus tabs set-up was asked for, one :class:`FocusResult` each.
+    focus: tuple[FocusResult, ...] = field(default=(), compare=False)
 
 
 def service(timeout: float = SHEETS_TIMEOUT_SECONDS):
@@ -423,7 +450,7 @@ def _send_once(request, *, what: str, service: str = "Sheets"):
 
 def check(
     spreadsheet_id: str, *, caller_email: str, svc=None, drive=None, reorder: bool = False,
-    hold: Hold | None = None, ordering_known: str = "",
+    hold: Hold | None = None, ordering_known: str = "", focus: tuple[str, ...] = (),
 ) -> SheetCheck:
     """Is this the caller's sheet, and can the hub see and edit it?
 
@@ -451,7 +478,11 @@ def check(
     tab's order and does not want re-examined this pass — today only
     :data:`ORDER_FILTERED`. With it, set-up reads nothing about the rows and
     answers that state again; the pipeline owns how long a filtered answer
-    stands before it is looked at afresh."""
+    stands before it is looked at afresh.
+
+    ``focus`` names the focus tabs (``focus_tabs.Tab.key``) the caller's
+    switch allows for this user. Empty — the default — and set-up neither
+    looks for one nor makes one."""
     svc = svc or service()
     try:
         meta = _metadata(spreadsheet_id, svc)
@@ -467,7 +498,7 @@ def check(
     try:
         done = setup(
             spreadsheet_id, svc=svc, meta=meta, reorder=reorder, hold=hold,
-            ordering_known=ordering_known,
+            ordering_known=ordering_known, focus=focus,
         )
     except SheetsRefused as exc:
         if exc.status == 403:
@@ -477,7 +508,7 @@ def check(
         CHECK_OK, title, done.formatting, done.worktree, done.ordering, done.ordering_note,
         dashboard=done.dashboard, dashboard_sheet_id=done.dashboard_sheet_id,
         dashboard_created=done.dashboard_created, time_zone=done.time_zone,
-        worktree_sheet_id=done.worktree_sheet_id,
+        worktree_sheet_id=done.worktree_sheet_id, focus=done.focus,
     )
 
 
@@ -593,7 +624,7 @@ def _worktree_marker_requests(meta: dict, sheet_id: int) -> list[dict]:
 
 def setup(
     spreadsheet_id: str, *, svc=None, meta: dict | None = None, reorder: bool = False,
-    hold: Hold | None = None, ordering_known: str = "",
+    hold: Hold | None = None, ordering_known: str = "", focus: tuple[str, ...] = (),
 ) -> Setup:
     """Idempotent: the three tabs exist, row 1 carries the headers, row 1 is
     frozen, the Message ID column is hidden, Status has its dropdown, and
@@ -612,6 +643,10 @@ def setup(
     Last, the look (:mod:`sheet_style`) — once: on a new, just-migrated or
     just-given-a-Worktree sheet, or one the marker says was never formatted at
     this version. A refused formatting pass never raises.
+
+    After the Dashboard, the focus tabs named in ``focus``
+    (:func:`_focus_once`) — none by default. Like the Dashboard they are a
+    derived extra: nothing about them can fail the check.
 
     Very last, the row order (:func:`_order_once`) — once per sheet, and only
     when ``reorder`` is passed. A sort that could not be done never raises
@@ -804,6 +839,7 @@ def setup(
             )
         except Exception:  # noqa: BLE001 — a derived extra: never the check
             board = _dashboard_defect(dashboard_state, dashboard_id)
+    focused = _focus_once(spreadsheet_id, svc, meta, tabs=tabs, keys=focus, board=board) if focus else ()
     ordering, ordering_note = _order_once(
         spreadsheet_id, svc, meta, inbox_sheet_id=inbox_sheet_id, reorder=reorder, hold=hold,
         ordering_known=ordering_known,
@@ -813,7 +849,150 @@ def setup(
         ordering=ordering, ordering_note=ordering_note,
         dashboard=board.state, dashboard_sheet_id=board.sheet_id, dashboard_created=board.created,
         time_zone=str((meta.get("properties") or {}).get("timeZone") or ""),
+        focus=focused,
     )
+
+
+def _focus_once(
+    spreadsheet_id: str, svc, meta: dict, *, tabs: dict[str, int], keys: tuple[str, ...],
+    board: DashboardResult,
+) -> tuple[FocusResult, ...]:
+    """Every focus tab in ``keys``: found, made, or left alone — never fatal,
+    and never a read of its own. One :class:`FocusResult` per tab asked for.
+
+    * the agent's (its marker names a tab that exists): nothing to do but
+      give back rows or columns she deleted from it, which the metadata
+      set-up already read shows (:func:`focus_tabs.grid_repair_requests`).
+      No call at all on a tab that is whole.
+    * she deleted it (the marker is there, the tab is not): ``deleted``.
+      Nothing is created — now or ever.
+    * hers (a tab of that title no marker names): ``claimed``. Nothing is
+      created, read or written.
+    * none yet: ONE atomic batch makes the whole tab, marker last
+      (:func:`focus_tabs.creation_requests`), right of the agent's Dashboard,
+      or leftmost when it has none. Sent once: an answer that does not arrive
+      is settled by reading the marker back, never by sending again.
+
+    A refusal, an outage, or a defect of ours costs that tab this pass
+    (``failed``) and is logged — a defect with its trace; rows are still
+    written and the next hourly check tries again."""
+    taken = set(tabs.values()) | ({int(board.sheet_id)} if board.sheet_id is not None else set())
+    results: list[FocusResult] = []
+    for tab in focus_tabs.TABS:
+        if tab.key not in keys:
+            continue
+        try:
+            result = _focus_tab_once(spreadsheet_id, svc, meta, tab, tabs=tabs, taken=taken, board=board)
+        except Exception:  # noqa: BLE001 — a derived extra: never the check
+            logger.exception(
+                "a12: the %s step of set-up failed with an internal error; rows are still "
+                "written and it is tried again on the next check", tab.key,
+            )
+            result = FocusResult(tab.key, focus_tabs.FAILED)
+        if result.sheet_id is not None:
+            taken.add(int(result.sheet_id))
+        results.append(result)
+    return tuple(results)
+
+
+def _index_right_of_dashboard(meta: dict, board: DashboardResult) -> int:
+    """Where a new focus tab goes: immediately right of the agent's Dashboard
+    wherever she has put it, and leftmost when the agent has none. A
+    Dashboard made on this pass is leftmost (``dashboard.creation_requests``)
+    and is not in ``meta`` yet."""
+    if board.state != dashboard.OURS or board.sheet_id is None:
+        return 0
+    for sheet in (meta or {}).get("sheets") or []:
+        properties = sheet.get("properties") or {}
+        if properties.get("sheetId") is not None and int(properties["sheetId"]) == int(board.sheet_id):
+            return int(properties.get("index") or 0) + 1
+    return 1
+
+
+def _focus_tab_once(
+    spreadsheet_id: str, svc, meta: dict, tab: "focus_tabs.Tab", *, tabs: dict[str, int],
+    taken: set[int], board: DashboardResult,
+) -> FocusResult:
+    state, sheet_id = focus_tabs.standing(meta, tabs, tab)
+    if state == focus_tabs.CLAIMED:
+        logger.warning(
+            "a12: this sheet already has a tab with the %s tab's title that the agent did not "
+            "create; it is left untouched and nothing is written to it", tab.key,
+        )
+        return FocusResult(tab.key, focus_tabs.CLAIMED)
+    if state == focus_tabs.DELETED:
+        logger.info("a12: the %s tab was deleted from this sheet; it is not made again", tab.key)
+        return FocusResult(tab.key, focus_tabs.DELETED)
+    if state == focus_tabs.OURS:
+        grid = next(
+            ((s.get("properties") or {}).get("gridProperties") or {} for s in meta.get("sheets") or []
+             if (s.get("properties") or {}).get("sheetId") == sheet_id), {},
+        )
+        repair = focus_tabs.grid_repair_requests(
+            int(sheet_id), rows=grid.get("rowCount"), columns=grid.get("columnCount"),
+        )
+        if repair:
+            try:
+                _run(
+                    svc.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": repair}),
+                    what="focus tab grid repair",
+                )
+                logger.info("a12: the %s tab was given back the rows or columns it had lost", tab.key)
+            except SheetsUnavailable as exc:
+                logger.warning(
+                    "a12: the %s tab's grid was not repaired (%s); it is retried on the next check",
+                    tab.key, exc,
+                )
+        return FocusResult(tab.key, focus_tabs.OURS, int(sheet_id))
+
+    # Past every id a tab holds and every id a marker of the agent's still
+    # names: a deleted tab's marker keeps its id, and a new tab under that id
+    # would be taken for the deleted one.
+    new_id = focus_tabs.free_sheet_id(tab, taken, meta)
+    requests = focus_tabs.creation_requests(
+        meta, tab, sheet_id=new_id, index=_index_right_of_dashboard(meta, board),
+    )
+    _raw_only(requests, what="a focus tab")
+
+    def on_the_sheet() -> tuple[str, int | None]:
+        after = _metadata(spreadsheet_id, svc)
+        after_tabs = {
+            str(s["properties"]["title"]): int(s["properties"]["sheetId"])
+            for s in after.get("sheets") or [] if s.get("properties")
+        }
+        return focus_tabs.standing(after, after_tabs, tab)
+
+    try:
+        try:
+            _send_once(
+                svc.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": requests}),
+                what="focus tab creation",
+            )
+        except SheetsUnsure:
+            if on_the_sheet() != (focus_tabs.OURS, new_id):
+                raise
+            logger.warning("a12: the %s tab creation's reply was lost, but the sheet shows it made", tab.key)
+        except SheetsRefused:
+            # Atomic: nothing of THIS batch landed. But two set-up passes can
+            # read the sheet before either makes the tab — a poll's hourly
+            # check and "Check sheet" on the panel — and Sheets then refuses
+            # the second batch whole (the id and the title are taken). The tab
+            # exists and its marker names it: that is not a failure, and the
+            # loser must not report one over the winner's ``ours``. Settled
+            # the way a lost reply is: by reading the marker back.
+            state, made_id = on_the_sheet()
+            if state != focus_tabs.OURS:
+                raise
+            logger.info("a12: the %s tab was made by another set-up pass; it is the agent's", tab.key)
+            return FocusResult(tab.key, focus_tabs.OURS, int(made_id))
+    except SheetsUnavailable as exc:
+        logger.warning(
+            "a12: the %s tab was not created (%s); nothing was left behind, rows are still "
+            "written and it is tried again on the next check", tab.key, exc,
+        )
+        return FocusResult(tab.key, focus_tabs.FAILED)
+    logger.info("a12: %s tab created", tab.key)
+    return FocusResult(tab.key, focus_tabs.OURS, new_id, created=True)
 
 
 #: Read only when a Dashboard of the agent's must have its look applied again
@@ -1413,17 +1592,83 @@ def write_worktree(
     return len(rows)
 
 
-def _raw_only(requests: list[dict]) -> None:
-    """The plan's cells carry the model's words, so nothing in them may be
-    entered as anything but text: every ``updateCells`` value must be a
-    ``stringValue`` (or nothing). A request that is not is a programming
-    error, raised before anything is sent."""
+def _raw_only(requests: list[dict], *, what: str = "the plan") -> None:
+    """The plan's cells carry the model's words, and a view's carry subject
+    lines and sender names, so nothing in them may be entered as anything but
+    text: every ``updateCells`` value must be a ``stringValue`` (or nothing).
+    A request that is not is a programming error, raised before anything is
+    sent."""
     for request in requests:
         for row in (request.get("updateCells") or {}).get("rows") or []:
             for value in row.get("values") or []:
                 entered = set(value.get("userEnteredValue") or {})
                 if entered - {"stringValue"}:
-                    raise ValueError("the plan writes text only; a non-text cell value was refused")
+                    raise ValueError(f"{what} writes text only; a non-text cell value was refused")
+
+
+def _views_only(requests: list[dict], sheet_ids: set[int]) -> None:
+    """A view write is cell text on the agent's own view tabs and nothing
+    else: every request must be an ``updateCells`` that starts at a cell of a
+    sheet in ``sheet_ids``. No other kind of request, no ``range`` form (which
+    clears what it does not name), and no request without a sheet id — which
+    Sheets would read as the first tab. Raised before anything is sent.
+
+    One exception, and exactly it: ``{"clearBasicFilter": {"sheetId": id}}``
+    for an id in ``sheet_ids`` — the filter she may have set on a tab the
+    agent is about to rewrite whole (``focus_tabs.content_requests``). Any
+    other shape of that request, or any other sheet, is refused like the
+    rest; a filter on the Inbox tab can never be reached from here."""
+    for request in requests:
+        if set(request) == {"clearBasicFilter"}:
+            cleared = request["clearBasicFilter"]
+            own = isinstance(cleared, dict) and set(cleared) == {"sheetId"} and (
+                type(cleared["sheetId"]) is int and cleared["sheetId"] in sheet_ids
+            )
+            if own:
+                continue
+            raise ValueError(
+                "a view write reaches only the agent's own view tabs; a request for another "
+                "tab was refused"
+            )
+        update = request.get("updateCells")
+        if len(request) != 1 or not isinstance(update, dict) or "range" in update:
+            raise ValueError("a view write is only cell text; another kind of request was refused")
+        if (update.get("start") or {}).get("sheetId") not in sheet_ids:
+            raise ValueError(
+                "a view write reaches only the agent's own view tabs; a request for another "
+                "tab was refused"
+            )
+
+
+def write_views(
+    spreadsheet_id: str, requests: list[dict], *, sheet_ids: set[int], svc=None,
+    hold: Hold | None = None,
+) -> None:
+    """The agent's view tabs — the Worktree's body and every focus tab that
+    changed — as ONE ``batchUpdate``: at most one write call for a build,
+    whatever number of tabs it touches, and atomic, so they never disagree.
+
+    ``sheet_ids`` are the tabs this write is for, each one the agent's own
+    by its marker. Before anything is sent the requests are checked against
+    them (:func:`_views_only`) and for text (:func:`_raw_only`): cells are
+    addressed by sheet id, never by title, so a tab she renamed is still
+    found, a tab she made in its place is never written to (an id that is
+    gone refuses the whole batch), and the Inbox tab cannot be reached at
+    all. Every rectangle is replaced whole, so the batch says the same thing
+    however often it is sent and goes through the shared retry — and only
+    the lease's holder sends it: ``hold`` is made to outlast every retry
+    first."""
+    if not requests:
+        return
+    _views_only(requests, {int(sheet_id) for sheet_id in sheet_ids})
+    _raw_only(requests, what="a view")
+    svc = svc or service()
+    if hold is not None:
+        hold.cover(RETRIED_COVER_SECONDS)
+    _run(
+        svc.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": requests}),
+        what="views write",
+    )
 
 
 def write_plan(

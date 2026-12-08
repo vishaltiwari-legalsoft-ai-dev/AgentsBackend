@@ -236,6 +236,52 @@ def _round_robin(items: list) -> list:
     return items[offset:] + items[:offset]
 
 
+#: How many log labels the revoked-connections line carries at most.
+REVOKED_REPORT_LABELS = 10
+#: The hour (since the epoch) this process last made the report in.
+_revoked_reported_hour: int | None = None
+
+
+def _revoked_report_due(now: float | None = None) -> bool:
+    """Is this the first poll slot of the hour? Stateless, like
+    :func:`_rotation_offset`: twelve five-minute polls an hour, and the report
+    rides on the first — so it costs one query an hour, not one a poll, and
+    no document is kept just to remember when it last ran."""
+    seconds = time.time() if now is None else now
+    slots = max(1, 3600 // pipeline.POLL_INTERVAL_SECONDS)
+    return int(seconds // pipeline.POLL_INTERVAL_SECONDS) % slots == 0
+
+
+def _report_revoked() -> None:
+    """Say, at WARNING and at most once an hour, how many connections have
+    had their Gmail grant revoked for over a day (``pipeline.revoked_connections``).
+
+    Such a user is on no list this cron polls — it reads the CONNECTED ones —
+    so every poll answers 200 while their sheet goes stale; on 2026-12-08 the
+    largest inbox had been in that state for eight days. The line is what an
+    alert reads: counts and log labels, never an address.
+
+    Never fails the poll: a report that cannot be made is logged and the
+    poll goes on. A second poll landing in the same slot of the same process
+    (a Scheduler retry) does not say it twice."""
+    global _revoked_reported_hour
+    try:
+        if not _revoked_report_due():
+            return
+        hour = int(time.time() // 3600)
+        if _revoked_reported_hour == hour:
+            return
+        _revoked_reported_hour = hour
+        count, oldest_hours, labels = pipeline.revoked_connections()
+        if count:
+            logger.warning(
+                "a12 revoked connections: n=%d oldest_hours=%d users=%s",
+                count, oldest_hours, ",".join(labels[:REVOKED_REPORT_LABELS]),
+            )
+    except Exception:  # noqa: BLE001 — an ops line must never cost a poll
+        logger.exception("a12 cron could not count the revoked connections")
+
+
 @router.post("/inbox/cron/poll", dependencies=[Depends(require_cron_caller("INBOX_CRON_KEY"))])
 def cron_poll(
     response: Response,
@@ -303,6 +349,10 @@ def cron_poll(
             status_code=503,
             detail="Inbox Triage could not read who is connected; nothing was polled.",
         ) from exc
+
+    # Who is NOT on that list and should be: grants revoked over a day ago.
+    # Once an hour, one bounded query, and never a reason for this poll to fail.
+    _report_revoked()
 
     # Lost access: revoke and clear their grant, the same as a disconnect, so
     # regaining access never silently resumes polling. First, on its own small

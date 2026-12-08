@@ -25,7 +25,9 @@ import pytest
 from googleapiclient.errors import HttpError
 
 import app  # noqa: F401 — registers the agent roots on sys.path
-from inbox_triage_agent import InboxOffline, dashboard, sheet_layout, sheet_style, sheet_writer
+from inbox_triage_agent import (
+    InboxOffline, dashboard, focus_tabs, sheet_layout, sheet_style, sheet_writer,
+)
 from inbox_triage_agent.sheet_layout import (
     AGENT_COLUMNS, CATEGORY_LABELS, COL_ACTION, COL_MESSAGE_ID, COL_STATUS, HEADERS,
     LEGACY_AGENT_COLUMNS, STATUS_OPTIONS, UPCOMING_FORMULA, UPCOMING_HEADERS, WORKTREE_HEADERS,
@@ -112,6 +114,11 @@ def _a1_of(merge: dict) -> str:
     return sheet_layout.a1_range(merge)
 
 
+#: What Sheets answers a write that reaches outside the tab's grid - its own
+#: words, as the throwaway sheet answered them on 2026-12-08 (HTTP 400).
+OUTSIDE_THE_GRID = "Invalid requests[0].updateCells: Attempting to write column: 5, beyond the last requested column of: 4"
+
+
 class FakeSheets:
     """A spreadsheet as a grid per tab (row 0 is sheet row 1), with the
     Inbox tab's hidden columns and dropdown columns tracked by index — an
@@ -164,6 +171,13 @@ class FakeSheets:
         #: hidden columns of tabs other than Inbox, by tab id
         self.hidden_by_tab: dict[int, set[int]] = {}
         self._next_object_id = 9_000_000
+        #: tab id -> [rows, columns] for a tab created with a stated grid (the
+        #: focus tabs); a write outside it is refused, as Sheets refuses it
+        self.grids: dict[int, list[int]] = {}
+        #: tab id -> the tab colour it was created with
+        self.tab_colors: dict[int, dict] = {}
+        #: tab id -> the basic filter on it (hers), as ``setBasicFilter`` set it
+        self.filters: dict[int, dict] = {}
 
     # -- grid helpers ---------------------------------------------------- #
     def rows(self, tab: str) -> list[list[str]]:
@@ -194,6 +208,7 @@ class FakeSheets:
         self.charts.pop(sheet_id, None)
         self.protected.pop(sheet_id, None)
         self.rules.pop(sheet_id, None)
+        self.grids.pop(sheet_id, None)
         self.runs = {k: v for k, v in self.runs.items() if k[0] != title}
 
     def rename_tab(self, old: str, new: str) -> None:
@@ -264,6 +279,11 @@ class FakeSheets:
                 out["charts"] = [{"chartId": c} for c in self.charts[sheet_id]]
             if self.protected.get(sheet_id):
                 out["protectedRanges"] = [{"protectedRangeId": p} for p in self.protected[sheet_id]]
+            if sheet_id in self.index:
+                out["properties"]["index"] = self.index[sheet_id]
+            if sheet_id in self.grids:
+                rows, columns = self.grids[sheet_id]
+                out["properties"]["gridProperties"] = {"rowCount": rows, "columnCount": columns}
             if title != "Inbox":
                 return out
             height = self.inbox_grid_rows()
@@ -336,7 +356,24 @@ class FakeSheets:
             return rng.get("dimension") == "ROWS" and rng.get("startIndex", -1) >= dashboard.PLAN_FIRST_ROW - 1 \
                 and rng.get("endIndex", 99) <= dashboard.PLAN_LAST_ROW
 
-        if creates(dashboard.MARKER_KEY) or creates(dashboard.FORMAT_KEY):
+        focus_ids = {
+            int(m["metadataValue"]) for m in self.metadata
+            if m["metadataKey"].startswith(sheet_layout.FOCUS_MARKER_PREFIX)
+            and str(m["metadataValue"]).isdigit()
+        }
+
+        def on_focus(request) -> bool:
+            body = next(iter(request.values()))
+            where = body.get("start") or body.get("range") or body
+            return isinstance(where, dict) and where.get("sheetId") in focus_ids
+
+        if any(creates(tab.marker_key) for tab in focus_tabs.TABS):
+            name = "batchUpdate:focus"
+        elif any("appendDimension" in r for r in requests):
+            name = "batchUpdate:focus-grid"
+        elif any(on_focus(r) for r in requests):
+            name = "batchUpdate:views"
+        elif creates(dashboard.MARKER_KEY) or creates(dashboard.FORMAT_KEY):
             name = "batchUpdate:dashboard"
         elif any("addSheet" in r for r in requests):
             name = "batchUpdate:addSheet"
@@ -441,6 +478,11 @@ class FakeSheets:
                     self.tabs[title] = new_id
                     if "index" in props:
                         self.index[new_id] = props["index"]
+                    grid = props.get("gridProperties") or {}
+                    if grid.get("rowCount") and grid.get("columnCount"):
+                        self.grids[new_id] = [grid["rowCount"], grid["columnCount"]]
+                    if props.get("tabColorStyle"):
+                        self.tab_colors[new_id] = props["tabColorStyle"]
                     self.rows(title)
                     replies.append({"addSheet": {"properties": {"title": title, "sheetId": new_id}}})
                     continue
@@ -468,6 +510,28 @@ class FakeSheets:
                     elif any(pid in ids for ids in self.protected.values()):
                         refuse(f"Invalid requests[0].addProtectedRange: Protected range ID {pid} already exists.")
                     self.protected.setdefault(on, []).append(pid)
+                    replies.append({})
+                    continue
+                if "setBasicFilter" in request:
+                    wanted = request["setBasicFilter"]["filter"]
+                    self.filters[wanted["range"]["sheetId"]] = copy.deepcopy(wanted)
+                    replies.append({})
+                    continue
+                if "clearBasicFilter" in request:
+                    # As the throwaway sheet answered on 2026-12-08: taken on a
+                    # tab with no filter, and nothing happens; refused for a
+                    # sheet id that does not exist.
+                    cleared = request["clearBasicFilter"]["sheetId"]
+                    if cleared not in self.tabs.values():
+                        refuse(f"Invalid requests[0].clearBasicFilter: No grid with id: {cleared}")
+                    self.filters.pop(cleared, None)
+                    replies.append({})
+                    continue
+                if "appendDimension" in request:
+                    grow = request["appendDimension"]
+                    if grow["sheetId"] not in self.grids:
+                        refuse(f"Invalid requests[0].appendDimension: No grid with id: {grow['sheetId']}")
+                    self.grids[grow["sheetId"]][0 if grow["dimension"] == "ROWS" else 1] += grow["length"]
                     replies.append({})
                     continue
                 if "insertDimension" in request and (
@@ -577,6 +641,12 @@ class FakeSheets:
                         refuse(f"Invalid requests[0].updateCells: No grid with id: {on}")
                     tab = self.title_of(on)
                     fields = request["updateCells"].get("fields") or ""
+                    if on in self.grids:
+                        rows = request["updateCells"]["rows"]
+                        last_row = start["rowIndex"] + len(rows)
+                        last_col = start["columnIndex"] + max((len(r["values"]) for r in rows), default=0)
+                        if last_row > self.grids[on][0] or last_col > self.grids[on][1]:
+                            refuse(OUTSIDE_THE_GRID)
                     for dr, row in enumerate(request["updateCells"]["rows"]):
                         for dc, value in enumerate(row["values"]):
                             entered = value.get("userEnteredValue") or {}
@@ -612,7 +682,8 @@ class FakeSheets:
                                   self.bandings, self.metadata, self.styled, self.band_start,
                                   self.merges, self.hidden_rows, self.filtered_rows,
                                   self.grid_rows, self.plain_rows, self.charts, self.protected,
-                                  self.index, self.runs, self.hidden_by_tab))
+                                  self.index, self.runs, self.hidden_by_tab, self.grids,
+                                  self.tab_colors, self.filters))
         try:
             return _Req(apply())
         except _Refused as refused:
@@ -620,7 +691,8 @@ class FakeSheets:
              self.bandings, self.metadata, self.styled, self.band_start,
              self.merges, self.hidden_rows, self.filtered_rows,
              self.grid_rows, self.plain_rows, self.charts, self.protected,
-             self.index, self.runs, self.hidden_by_tab) = snapshot
+             self.index, self.runs, self.hidden_by_tab, self.grids, self.tab_colors,
+             self.filters) = snapshot
             return _Req(error=_http_error(400, str(refused)))
 
     def _values_get(self, **kw):
@@ -3441,3 +3513,380 @@ def test_what_belongs_to_the_inbox_still_fails_the_check(monkeypatch):
     monkeypatch.setattr(sheet_writer, "_layout_requests", _defect)
     with pytest.raises(KeyError):
         _check(sheets)
+
+
+# --------------------------------------------------------------------------- #
+# The focus tabs (v2, S1) — made whole once, found by their marker, written
+# together with the Worktree in one batch, and never anywhere near Inbox
+# --------------------------------------------------------------------------- #
+
+ACT = focus_tabs.ACT
+WANTED = (ACT.key,)
+
+
+def _focus_markers(sheets: FakeSheets) -> list[dict]:
+    return [m for m in sheets.metadata if m["metadataKey"] == ACT.marker_key]
+
+
+def _focus(done) -> sheet_writer.FocusResult:
+    (result,) = done.focus
+    return result
+
+
+def _inbox_shape(sheets: FakeSheets) -> tuple:
+    """Everything of the Inbox tab a new tab must leave exactly as it was."""
+    inbox = sheets.tabs["Inbox"]
+    return copy.deepcopy((
+        sheets.grid["Inbox"], inbox, sheets.hidden, sheets.dropdowns, sheets.rules.get(inbox),
+        sheets.bandings.get(inbox), sheets.merges, sheets.hidden_rows, sheets.filtered_rows,
+        sheets.protected.get(inbox), sheets.charts.get(inbox),
+    ))
+
+
+def test_unless_asked_for_set_up_makes_no_focus_tab_and_says_nothing_of_one():
+    sheets = FakeSheets()
+    done = sheet_writer.setup(SID, svc=sheets)
+    assert done.focus == () and ACT.title not in sheets.tabs and not _focus_markers(sheets)
+    assert "batchUpdate:focus" not in sheets.names()
+    assert _check(current_sheet()).focus == ()
+
+
+def test_a_focus_tab_is_made_once_in_one_batch_right_of_the_dashboard_and_marked():
+    sheets = FakeSheets()
+    done = sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+
+    assert _focus(done) == sheet_writer.FocusResult("act", focus_tabs.OURS, 712200, created=True)
+    tab = sheets.tabs["Act within 3 days"]
+    assert tab == ACT.preferred_sheet_id == 712200
+    assert sheets.names().count("batchUpdate:focus") == 1, "one batch, the tab with everything on it"
+    assert sheets.index[tab] == sheets.index[sheets.tabs[dashboard.DASHBOARD_TAB]] + 1 == 1
+    assert sheets.grids[tab] == [110, 7] and sheets.tab_colors[tab] == {"rgbColor": sheet_style.rgb("#1746A2")}
+    assert [m["metadataValue"] for m in _focus_markers(sheets)] == ["712200"]
+    assert len(sheets.protected[tab]) == 1
+    assert sheets.row("Act within 3 days", 2, 7) == list(sheet_layout.FOCUS_HEADERS)
+    assert sheets.cell("Act within 3 days", 0, 0) == "Getting your list ready."
+    assert len(sheets.rules[tab]) == 5 and not any(sheet_style.is_agent_rule(r) for r in sheets.rules[tab])
+    assert [m["metadataValue"] for m in format_markers(sheets)] == [sheet_style.FORMAT_VERSION] == ["2"], \
+        "the Inbox look is not re-versioned for it"
+
+
+def test_adding_the_tab_to_a_live_sheet_leaves_the_inbox_tab_exactly_as_it_was():
+    sheets = _fill(current_sheet(), [_row("a", "2026-09-29 10:00", status="Done", notes="hers")])
+    sheets.merges = [{"sheetId": 1, "startRowIndex": 5, "endRowIndex": 6, "startColumnIndex": 10, "endColumnIndex": 12}]
+    sheets.filtered_rows = {1}
+    before = _inbox_shape(sheets)
+    done = sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    assert _focus(done).created is True
+    (kw,) = [kw for name, kw in sheets.calls if name == "batchUpdate:focus"]
+    inbox = sheets.tabs["Inbox"]
+    assert f"'sheetId': {inbox}" not in repr(kw["body"]["requests"]), "no request names the Inbox tab"
+    assert _inbox_shape(sheets) == before
+    assert sheets.names() == ["get", "values.batchGet", "batchUpdate:layout", "batchUpdate:focus"], \
+        "no read of its own: the tab is decided on the metadata set-up already read"
+
+
+def test_a_second_check_finds_the_tab_by_its_marker_and_costs_no_call():
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    sheets.calls.clear()
+    done = sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    assert _focus(done) == sheet_writer.FocusResult("act", focus_tabs.OURS, 712200, created=False)
+    assert sheets.names() == ["get", "values.batchGet", "batchUpdate:layout"], "exactly a check without it"
+    assert len(_focus_markers(sheets)) == 1 and list(sheets.tabs).count("Act within 3 days") == 1
+
+
+def test_a_renamed_focus_tab_is_followed_and_no_second_one_is_made():
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    sheets.rename_tab("Act within 3 days", "Do now")
+    done = sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    assert _focus(done) == sheet_writer.FocusResult("act", focus_tabs.OURS, 712200, created=False)
+    assert "Act within 3 days" not in sheets.tabs and sheets.tabs["Do now"] == 712200
+
+
+def test_a_focus_tab_she_deleted_is_never_made_again():
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    sheets.delete_tab("Act within 3 days")
+    sheets.calls.clear()
+    for _ in range(2):
+        done = sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+        assert _focus(done) == sheet_writer.FocusResult("act", focus_tabs.DELETED, None, created=False)
+    assert "Act within 3 days" not in sheets.tabs and "batchUpdate:focus" not in sheets.names()
+    assert [m["metadataValue"] for m in _focus_markers(sheets)] == ["712200"], "the marker is what remembers"
+
+
+@pytest.mark.parametrize("hers", [
+    "Act within 3 days", "ACT WITHIN 3 DAYS", "Act within 3 days ", "Act\u00a0within 3  days",
+])
+def test_a_tab_of_hers_with_the_same_title_is_claimed_and_nothing_is_created_or_written(hers):
+    sheets = FakeSheets(tabs={"Inbox": 1, "Upcoming": 2, hers: 9})
+    sheets.put(hers, 0, 0, "her own list")
+    before = copy.deepcopy(sheets.grid[hers])
+    check = sheet_writer.check(SID, caller_email=CALLER, svc=sheets, drive=FakeDrive(), focus=WANTED)
+    assert check.status == "ok" and check.focus == (sheet_writer.FocusResult("act", focus_tabs.CLAIMED),)
+    assert sheets.grid[hers] == before and not _focus_markers(sheets)
+    assert "batchUpdate:focus" not in sheets.names() and "batchUpdate:views" not in sheets.names()
+    assert not sheets.rules.get(9) and not sheets.protected.get(9)
+
+
+def test_without_a_dashboard_of_the_agents_the_tab_goes_leftmost():
+    sheets = FakeSheets(tabs={"Inbox": 1, "Upcoming": 2, "Dashboard": 3})  # hers
+    done = sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    assert done.dashboard == dashboard.CLAIMED and _focus(done).created is True
+    assert sheets.index[sheets.tabs["Act within 3 days"]] == 0
+
+
+def test_the_tab_sits_right_of_a_dashboard_she_moved():
+    sheets = current_sheet()
+    sheets.index[sheets.tabs[dashboard.DASHBOARD_TAB]] = 3
+    sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    assert sheets.index[sheets.tabs["Act within 3 days"]] == 4
+
+
+def test_a_sheet_id_another_tab_holds_is_stepped_over():
+    sheets = FakeSheets(tabs={"Inbox": 1, "Upcoming": 2, "Her tab": 712200})
+    done = sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    assert _focus(done).sheet_id == 712201 == sheets.tabs["Act within 3 days"]
+    assert [m["metadataValue"] for m in _focus_markers(sheets)] == ["712201"]
+
+
+def test_a_refused_focus_creation_leaves_no_tab_and_no_marker_and_the_check_is_still_ok():
+    sheets = FakeSheets()
+    sheets.fail["batchUpdate:focus"] = _http_error(400, "Invalid requests[9].addConditionalFormatRule: bad")
+    check = sheet_writer.check(SID, caller_email=CALLER, svc=sheets, drive=FakeDrive(), focus=WANTED)
+    assert check.status == "ok" and check.focus == (sheet_writer.FocusResult("act", focus_tabs.FAILED),)
+    assert "Act within 3 days" not in sheets.tabs and not _focus_markers(sheets)
+    _rows_still_land(sheets)
+    del sheets.fail["batchUpdate:focus"]
+    assert _focus(sheet_writer.setup(SID, svc=sheets, focus=WANTED)).created is True, "the next check makes it"
+
+
+def test_a_focus_creation_whose_reply_was_lost_is_found_by_its_marker_and_not_sent_again():
+    sheets = FakeSheets()
+    real = sheets._batch_update
+
+    def applied_but_unanswered(**kw):
+        req = real(**kw)
+        if sheets.calls[-1][0] != "batchUpdate:focus":
+            return req
+        req.execute()
+        return _Req(error=TimeoutError("timed out"))
+
+    sheets._batch_update = applied_but_unanswered
+    done = sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    assert _focus(done) == sheet_writer.FocusResult("act", focus_tabs.OURS, 712200, created=True)
+    assert sheets.names().count("batchUpdate:focus") == 1, "sent once"
+
+
+def test_a_focus_creation_that_got_no_answer_and_did_not_land_is_failed_and_tried_next_check():
+    sheets = FakeSheets()
+    sheets.fail["batchUpdate:focus"] = TimeoutError("timed out")
+    done = sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    assert _focus(done) == sheet_writer.FocusResult("act", focus_tabs.FAILED)
+    assert sheets.names().count("batchUpdate:focus") == 1, "never sent a second time on a guess"
+    del sheets.fail["batchUpdate:focus"]
+    assert _focus(sheet_writer.setup(SID, svc=sheets, focus=WANTED)).created is True
+
+
+@pytest.mark.parametrize("broken", ["standing", "free_sheet_id", "creation_requests"])
+def test_a_defect_of_ours_in_the_focus_step_costs_the_tab_and_never_the_check(broken, monkeypatch, caplog):
+    sheets = FakeSheets()
+    with monkeypatch.context() as patch, caplog.at_level(logging.ERROR):
+        patch.setattr(focus_tabs, broken, _defect)
+        check = sheet_writer.check(SID, caller_email=CALLER, svc=sheets, drive=FakeDrive(), focus=WANTED)
+    assert check.status == "ok" and check.worktree == sheet_writer.WORKTREE_OURS
+    assert check.dashboard == dashboard.OURS, "the Dashboard, made before it, is whole"
+    assert check.focus == (sheet_writer.FocusResult("act", focus_tabs.FAILED),)
+    assert "Act within 3 days" not in sheets.tabs and not _focus_markers(sheets)
+    assert [r for r in caplog.records if r.exc_info], "logged with its trace"
+    _rows_still_land(sheets)
+    assert _focus(sheet_writer.setup(SID, svc=sheets, focus=WANTED)).created is True, "the next check makes it"
+
+
+def test_a_key_set_up_does_not_know_is_ignored_not_fatal():
+    sheets = FakeSheets()
+    done = sheet_writer.setup(SID, svc=sheets, focus=("act", "no-such-tab"))
+    assert [r.key for r in done.focus] == ["act"]
+
+
+def test_a_grid_she_shrank_is_grown_back_at_the_hourly_check_and_a_whole_one_costs_nothing():
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    sheets.grids[712200] = [40, 5]
+    sheets.calls.clear()
+    done = sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    assert _focus(done).state == focus_tabs.OURS and sheets.grids[712200] == [110, 7]
+    assert sheets.names().count("batchUpdate:focus-grid") == 1
+    sheets.calls.clear()
+    sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    assert "batchUpdate:focus-grid" not in sheets.names()
+
+    sheets.grids[712200] = [40, 7]
+    sheets.fail["batchUpdate:focus-grid"] = _http_error(400, "no")
+    assert _focus(sheet_writer.setup(SID, svc=sheets, focus=WANTED)).state == focus_tabs.OURS, \
+        "a refused repair is tried again next hour; the tab is still the agent's"
+
+
+def _a_view(sheets: FakeSheets, *, stamp="Updated Tue 8 Dec at 3:40 pm (GMT+5:30)") -> list[dict]:
+    grid = [
+        ["1 conversation to act on within 3 days.", "", "", "", "", "", ""],
+        [sheet_layout.FOCUS_ACT_HOW, "", "", "", "", "", ""],
+        list(sheet_layout.FOCUS_HEADERS),
+        ["Today", "=HYPERLINK(\"http://evil\",\"x\")", "Lease", "Riya Shah", "Reply needed", "Tue 8 Dec",
+         sheet_layout.message_link("m1")],
+    ]
+    return focus_tabs.content_requests(712200, grid, stamp=stamp)
+
+
+def test_the_views_are_one_text_only_batch_with_the_worktree_and_wait_on_the_lease():
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    worktree_id = sheets.tabs["Worktree"]
+    inbox_before = _inbox_shape(sheets)
+    sheets.calls.clear()
+    lease = _Lease(sheets)
+    body = [["Lease", "Reply needed", "Waiting on us", "Reply", "today", "", "1", "link"]]
+    requests = sheet_layout.worktree_requests(worktree_id, body, previous_rows=3) + _a_view(sheets)
+
+    sheet_writer.write_views(SID, requests, sheet_ids={worktree_id, 712200}, svc=sheets, hold=lease)
+
+    assert sheets.names() == ["batchUpdate:views"], "one call for both tabs, and not a read"
+    assert lease.asked == [(f"cover {sheet_writer.RETRIED_COVER_SECONDS:g}", 0)], "before the send"
+    assert sheets.row("Worktree", 1, 8) == body[0] and sheets.row("Worktree", 3, 8) == [""] * 8
+    tab = "Act within 3 days"
+    assert sheets.cell(tab, 3, 1) == "=HYPERLINK(\"http://evil\",\"x\")", "stored as text, never run"
+    assert sheets.cell(tab, 3, 6) == "Open email"
+    assert sheets.runs[(tab, 3, 6)][0]["format"]["link"]["uri"] == sheet_layout.message_link("m1")
+    assert sheets.cell(tab, 0, 6) == "Updated Tue 8 Dec at 3:40 pm (GMT+5:30)"
+    assert _inbox_shape(sheets) == inbox_before
+
+
+@pytest.mark.parametrize("bad,why", [
+    ([{"updateCells": {"start": {"sheetId": 712200, "rowIndex": 3, "columnIndex": 1},
+                       "rows": [{"values": [{"userEnteredValue": {"formulaValue": "=1"}}]}],
+                       "fields": "userEnteredValue"}}], "text only"),
+    ([{"updateCells": {"start": {"sheetId": 1, "rowIndex": 3, "columnIndex": 1},
+                       "rows": [{"values": [{"userEnteredValue": {"stringValue": "x"}}]}],
+                       "fields": "userEnteredValue"}}], "only the agent's own view tabs"),
+    ([{"updateCells": {"start": {"rowIndex": 3, "columnIndex": 1},
+                       "rows": [{"values": [{"userEnteredValue": {"stringValue": "x"}}]}],
+                       "fields": "userEnteredValue"}}], "only the agent's own view tabs"),
+    ([{"deleteSheet": {"sheetId": 712200}}], "only cell text"),
+    ([{"updateCells": {"range": {"sheetId": 712200}, "fields": "*"}}], "only cell text"),
+])
+def test_the_view_writer_refuses_anything_but_text_on_its_own_tabs_before_anything_is_sent(bad, why):
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    sheets.calls.clear()
+    with pytest.raises(ValueError, match=why):
+        sheet_writer.write_views(SID, bad, sheet_ids={712200}, svc=sheets)
+    assert sheets.calls == []
+
+
+def test_a_view_aimed_at_a_deleted_tab_is_refused_whole_and_lands_nowhere():
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    worktree_id = sheets.tabs["Worktree"]
+    sheets.put("Worktree", 1, 0, "what was there")
+    sheets.delete_tab("Act within 3 days")
+    sheets.tabs["Act within 3 days"] = 7  # she made her own in its place
+    sheets.grid["Act within 3 days"] = [["hers"]]
+    requests = sheet_layout.worktree_requests(worktree_id, [["new"] * 8]) + _a_view(sheets)
+    with pytest.raises(sheet_writer.SheetsRefused):
+        sheet_writer.write_views(SID, requests, sheet_ids={worktree_id, 712200}, svc=sheets)
+    assert sheets.grid["Act within 3 days"] == [["hers"]]
+    assert sheets.cell("Worktree", 1, 0) == "what was there", "atomic: the Worktree part did not land either"
+
+
+def test_nothing_to_write_is_not_a_call():
+    sheets = FakeSheets()
+    sheet_writer.write_views(SID, [], sheet_ids=set(), svc=sheets)
+    assert sheets.calls == []
+
+
+# --------------------------------------------------------------------------- #
+# Fix pass, 2026-12-08 — her filter on the agent's tab, the creation race, ids
+# --------------------------------------------------------------------------- #
+
+def test_a_content_write_clears_a_filter_she_set_on_the_agents_tab_and_never_one_on_inbox():
+    """Defect 8. A basic filter hides row numbers: left in place, it would hide
+    today's conversations by yesterday's rows."""
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    inbox = sheets.tabs["Inbox"]
+    hers = {"range": {"sheetId": inbox, "startRowIndex": 0}}
+    sheets.filters = {712200: {"range": {"sheetId": 712200, "startRowIndex": 2}}, inbox: copy.deepcopy(hers)}
+    sheets.calls.clear()
+
+    sheet_writer.write_views(SID, _a_view(sheets), sheet_ids={712200}, svc=sheets)
+
+    assert sheets.names() == ["batchUpdate:views"], "the same one call"
+    assert 712200 not in sheets.filters and sheets.filters[inbox] == hers
+    assert sheets.cell("Act within 3 days", 3, 0) == "Today"
+
+    sheet_writer.write_views(SID, _a_view(sheets), sheet_ids={712200}, svc=sheets)
+    assert sheets.cell("Act within 3 days", 3, 0) == "Today", "harmless on a tab that has no filter"
+
+
+@pytest.mark.parametrize("bad", [
+    {"clearBasicFilter": {"sheetId": 1}},                                  # Inbox
+    {"clearBasicFilter": {}},                                              # no id: Sheets reads the first tab
+    {"clearBasicFilter": {"sheetId": 712200, "extra": True}},
+    {"clearBasicFilter": {"sheetId": True}},
+    {"clearBasicFilter": {"sheetId": 712200}, "deleteSheet": {"sheetId": 712200}},
+    {"setBasicFilter": {"filter": {"range": {"sheetId": 712200}}}},
+])
+def test_the_view_writer_lets_through_exactly_one_filter_request_and_only_on_its_own_tabs(bad):
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    sheets.calls.clear()
+    with pytest.raises(ValueError):
+        sheet_writer.write_views(SID, [bad, *_a_view(sheets)], sheet_ids={712200}, svc=sheets)
+    assert sheets.calls == []
+    sheet_writer._views_only([{"clearBasicFilter": {"sheetId": 712200}}], {712200})
+
+
+def test_a_creation_that_lost_the_race_to_another_set_up_pass_reads_the_marker_back_and_is_ours():
+    """Defect 11. Two passes read the sheet before either made the tab; Sheets
+    refuses the second batch whole. The tab exists and its marker names it."""
+    sheets = FakeSheets()
+    real = sheets._batch_update
+    raced = []
+
+    def the_other_pass_lands_first(**kw):
+        created = any(
+            ((r.get("createDeveloperMetadata") or {}).get("developerMetadata") or {}).get("metadataKey")
+            == ACT.marker_key for r in kw["body"]["requests"])
+        if created and not raced:
+            raced.append(True)
+            real(**copy.deepcopy(kw)).execute()  # the winner: the very same batch, a moment earlier
+        return real(**kw)
+
+    sheets._batch_update = the_other_pass_lands_first
+    done = sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+
+    assert raced and sheets.names().count("batchUpdate:focus") == 2, "ours was sent once, after the winner's"
+    assert _focus(done) == sheet_writer.FocusResult("act", focus_tabs.OURS, 712200, created=False), \
+        "not failed: and not 'created' either — the winner reports that, once"
+    assert list(sheets.tabs).count("Act within 3 days") == 1 and len(_focus_markers(sheets)) == 1
+
+
+def test_a_creation_sheets_refuses_for_any_other_reason_is_still_failed():
+    sheets = FakeSheets()
+    sheets.fail["batchUpdate:focus"] = _http_error(400, "Invalid requests[3].repeatCell: bad")
+    done = sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    assert _focus(done) == sheet_writer.FocusResult("act", focus_tabs.FAILED)
+    assert sheets.names().count("batchUpdate:focus") == 1, "sent once"
+    assert sheets.names()[-2:] == ["batchUpdate:focus", "get"], \
+        "then the sheet was asked what is on it, and nothing was sent again"
+
+
+def test_a_new_focus_tab_never_takes_an_id_a_marker_of_the_agents_still_names():
+    """Defect 13."""
+    sheets = FakeSheets(tabs={"Inbox": 1, "Upcoming": 2})
+    sheets.metadata.append({"metadataId": 900, "metadataKey": "agentos.a12.focus.later",
+                            "metadataValue": "712200"})  # a tab she deleted; its marker stays
+    done = sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    assert _focus(done) == sheet_writer.FocusResult("act", focus_tabs.OURS, 712201, created=True)
+    assert [m["metadataValue"] for m in _focus_markers(sheets)] == ["712201"]

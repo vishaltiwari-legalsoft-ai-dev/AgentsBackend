@@ -7,6 +7,7 @@ and the failure modes are asserted from what the fakes recorded."""
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 from datetime import datetime, timedelta, timezone
 
@@ -17,7 +18,8 @@ import app  # noqa: F401 — registers the agent roots on sys.path
 from app.config import settings
 from app.services import firestore_repo
 from inbox_triage_agent import (
-    daily_plan, dashboard, gmail_client, gmail_oauth, pipeline, sheet_writer, summarise, worktree,
+    daily_plan, dashboard, focus_tabs, gmail_client, gmail_oauth, pipeline, sheet_layout,
+    sheet_writer, summarise, worktree,
 )
 from inbox_triage_agent.gmail_client import HistoryExpired, Message, MessageGone
 from inbox_triage_agent.gmail_oauth import RevokedGrant, Tokens
@@ -158,6 +160,17 @@ class FakeStore:
 
     def list_connected_inbox_user_ids(self):
         return [uid for uid, d in self.connections.items() if (d.get("gmail") or {}).get("connected")]
+
+    def list_revoked_inbox_connections(self, limit=200):
+        """As the real query: ``gmail.connected == False`` — a document a
+        disconnect cleared has no ``gmail`` at all and does not match."""
+        self.events.append("revoked")
+        found = [
+            {"user_id": uid, "revoked_at": d["gmail"].get("revoked_at")}
+            for uid, d in sorted(self.connections.items())
+            if isinstance(d.get("gmail"), dict) and d["gmail"].get("connected") is False
+        ]
+        return found[:limit]
 
     def list_inbox_messages(self, user_id, *, retry_due=None):
         found = [
@@ -352,6 +365,18 @@ class FakeSheet:
         self.plan_error: Exception | None = None
         #: the socket deadline each plan write asked for (None: the usual)
         self.plan_timeouts: list[float | None] = []
+        #: the focus tabs each check was asked for (``()``: not asked at all)
+        self.focus_asked: list[tuple] = []
+        #: every view batch (Worktree body + focus tabs), as sent
+        self.view_writes: list[list[dict]] = []
+        #: what the next view write raises instead of writing, when set
+        self.view_error: Exception | None = None
+        #: sheet id -> {(row, col): text} of each focus tab, as written
+        self.focus_cells: dict[int, dict[tuple[int, int], str]] = {}
+        #: the Worktree tab's own sheet id, when a test gives the tab one
+        self.worktree_id: int | None = None
+        #: sheet ids whose basic filter a view batch cleared, in order
+        self.filters_cleared: list[int] = []
 
     def write_plan(self, spreadsheet_id, requests, *, svc=None, hold=None, timeout=None):
         """As the real writer: text only, the lease made to outlast the send."""
@@ -387,14 +412,67 @@ class FakeSheet:
     def worktree_column(self, name: str) -> list[str]:
         return [row[WORKTREE_HEADERS.index(name)] for row in self.worktree]
 
-    def check(self, spreadsheet_id, *, caller_email, reorder=False, hold=None, ordering_known=""):
+    def write_views(self, spreadsheet_id, requests, *, sheet_ids, svc=None, hold=None):
+        """As the real writer: its own guards, the lease made to outlast the
+        send, one atomic batch — and the cells kept, so a test reads the tab."""
+        if not requests:
+            return
+        sheet_writer._views_only(requests, {int(i) for i in sheet_ids})
+        sheet_writer._raw_only(requests, what="a view")
+        if hold is not None:
+            hold.cover(sheet_writer.RETRIED_COVER_SECONDS)
+        if self.view_error is not None:
+            raise self.view_error
+        self.events.append("write_views")
+        self.view_writes.append(copy.deepcopy(requests))
+        for request in requests:
+            if "clearBasicFilter" in request:
+                self.filters_cleared.append(request["clearBasicFilter"]["sheetId"])
+                continue
+            update = request["updateCells"]
+            start = update["start"]
+            lines = [
+                [(cell.get("userEnteredValue") or {}).get("stringValue", "") for cell in row["values"]]
+                for row in update["rows"]
+            ]
+            if start["sheetId"] == self.worktree_id:
+                self.worktree = [line for line in lines if any(line)]
+                continue
+            cells = self.focus_cells.setdefault(start["sheetId"], {})
+            for dr, line in enumerate(lines):
+                for dc, value in enumerate(line):
+                    cells[(start["rowIndex"] + dr + 1, start["columnIndex"] + dc + 1)] = value
+
+    def focus_row(self, sheet_id: int, row: int) -> list[str]:
+        """Row ``row`` (1-based) of a focus tab, as it stands."""
+        cells = self.focus_cells.get(sheet_id, {})
+        return [cells.get((row, col), "") for col in range(1, len(sheet_layout.FOCUS_HEADERS) + 1)]
+
+    def focus_column(self, sheet_id: int, name: str) -> list[str]:
+        """One column of a focus tab's conversation rows, top to bottom."""
+        col = sheet_layout.FOCUS_HEADERS.index(name) + 1
+        cells = self.focus_cells.get(sheet_id, {})
+        out = []
+        for row in range(sheet_layout.FOCUS_FIRST_ROW, focus_tabs.LAST_ROW + 1):
+            if not cells.get((row, 1), "") or not cells.get((row, 2), ""):
+                break
+            out.append(cells.get((row, col), ""))
+        return out
+
+    def check(self, spreadsheet_id, *, caller_email, reorder=False, hold=None, ordering_known="",
+              focus=()):
         self.checks += 1
+        self.focus_asked.append(tuple(focus))
         self.checked_for.append(caller_email)
         self.reorders.append(reorder)
         self.known.append(ordering_known)
         #: what a poll hands the writer so the sort can prove the lease
         self.check_holds.append(hold)
-        return self.check_result
+        if not self.check_result.focus:
+            return self.check_result
+        # As the real set-up: only the focus tabs it was asked for are answered.
+        return dataclasses.replace(
+            self.check_result, focus=tuple(f for f in self.check_result.focus if f.key in focus))
 
     def top_to_bottom(self) -> list[str]:
         """The message ids in sheet order, first data row first."""
@@ -475,7 +553,7 @@ STORE_SEAMS = (
     "list_inbox_messages", "save_inbox_messages", "delete_inbox_messages", "get_users_by_ids",
     "get_inbox_thread_index", "save_inbox_thread_index",
     "take_inbox_lease", "renew_inbox_lease", "release_inbox_lease",
-    "list_connected_inbox_user_ids",
+    "list_connected_inbox_user_ids", "list_revoked_inbox_connections",
     "get_inbox_model_breaker", "open_inbox_model_breaker", "claim_inbox_model_probe",
     "close_inbox_model_breaker",
 )
@@ -505,7 +583,7 @@ def sheet(monkeypatch) -> FakeSheet:
     monkeypatch.setattr(sheet_writer, "service", lambda: "sheets-service")
     monkeypatch.setattr(sheet_writer, "service_account_email", lambda: "hub@project.iam.gserviceaccount.com")
     for name in ("check", "id_rows", "blank_action_ids", "write_rows",
-                 "read_inbox", "write_worktree", "write_plan"):
+                 "read_inbox", "write_worktree", "write_plan", "write_views"):
         monkeypatch.setattr(sheet_writer, name, getattr(fake, name))
     from marketing_research_agent import sources_registry
 
@@ -966,6 +1044,8 @@ def test_status_for_a_user_who_never_connected_is_enabled_with_nulls(store, shee
         "model_breaker": {"open": False, "open_until": None, "reason": None, "since": None,
                           "status": None},
         "deferred": {"at": None, "reason": None, "count": 0},
+        "focus": {"act": {"title": "Act within 3 days", "state": "off", "rows": 0, "total": 0,
+                          "slipped": 0, "updated_at": None, "error": None, "note": None}},
         "rows_24h": 0, "needs_review": 0, "generated_at": NOW.isoformat(),
     }
 
@@ -5938,3 +6018,653 @@ def test_the_one_time_sent_walk_costs_a_healthy_user_one_ordinary_rebuild(connec
     pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=10))
     assert connected.reads - reads == 1 and connected.full_reads == rows_read
     assert "list_sent" not in mailbox.events and "read_inbox" not in sheet.events
+
+
+# --------------------------------------------------------------------------- #
+# The focus tabs (v2, S1) — "Act within 3 days": behind a staged switch, built
+# from the Worktree build's open conversations, written in the Worktree's own
+# batch, and never able to stop the mail
+# --------------------------------------------------------------------------- #
+
+from inbox_triage_agent import Rollout, parse_rollout, user_label  # noqa: E402
+
+FOCUS_ID = focus_tabs.ACT.preferred_sheet_id
+WT_ID = 31
+RIYA = '"Riya Shah" <riya@rathorelegal.in>'
+
+
+@pytest.mark.parametrize("raw,mode,prefixes,invalid", [
+    (None, "off", (), ()), ("", "off", (), ()), (" OFF ", "off", (), ()), ("on", "on", (), ()),
+    ("On", "on", (), ()),
+    ("users:aaaaaaaaaaaa,bbbbbbbbbbbb", "users", ("aaaaaaaaaaaa", "bbbbbbbbbbbb"), ()),
+    ("USERS: aaaaaaaaaaaa , ,aaaaaaaaaaaa", "users", ("aaaaaaaaaaaa",), ()),
+    ("users:short,aaaaaaaaaaaa", "users", ("aaaaaaaaaaaa",), ("short",)),
+    ("users:", "users", (), ()),
+    ("true", "off", (), ("true",)), ("1", "off", (), ("1",)), ("all", "off", (), ("all",)),
+])
+def test_a_staged_switch_is_off_on_or_a_list_of_user_id_prefixes_and_fails_closed(raw, mode, prefixes, invalid):
+    assert parse_rollout(raw) == Rollout(mode=mode, prefixes=prefixes, invalid=invalid)
+
+
+def test_a_staged_switch_covers_exactly_the_users_it_names(monkeypatch):
+    listed = parse_rollout("users:aaaaaaaaaaaa")
+    assert listed.allows("aaaaaaaaaaaaffff") and listed.allows("aaaaaaaaaaaa")
+    assert not listed.allows("bbbbbbbbbbbbaaaa") and not listed.allows("") and not listed.allows("aaaaaaaaaaa")
+    assert parse_rollout("on").allows("anyone") and not parse_rollout("off").allows("anyone")
+    assert not parse_rollout("users:short").allows("short-user"), "too short a prefix covers nobody"
+    assert not parse_rollout("yes").allows("anyone"), "a word it does not know is off, never on"
+
+    monkeypatch.delenv("INBOX_FOCUS_TABS", raising=False)
+    assert pipeline._focus_keys("aaaaaaaaaaaaffff") == (), "off in code until the environment says otherwise"
+    monkeypatch.setenv("INBOX_FOCUS_TABS", "users:aaaaaaaaaaaa")
+    assert pipeline._focus_keys("aaaaaaaaaaaaffff") == ("act",), "read on every fire: no restart"
+    assert pipeline._focus_keys("bbbbbbbbbbbbaaaa") == ()
+
+
+@pytest.fixture()
+def focused(connected, sheet, monkeypatch):
+    """The switch on, the walks done, and set-up having found the agent's
+    "Act within 3 days" tab and its Worktree tab."""
+    monkeypatch.setenv("INBOX_FOCUS_TABS", "on")
+    doc = connected.connections[UID]
+    doc["backfill"]["state"] = "done"
+    _done_backfills(doc)
+    doc["sheet"]["worktree_id"] = WT_ID
+    doc["focus"] = {"act": {"state": "ours", "sheet_id": FOCUS_ID}}
+    sheet.worktree_id = WT_ID
+    sheet.check_result = SheetCheck(
+        "ok", "Her inbox", "", "ours", "already", worktree_sheet_id=WT_ID,
+        focus=(sheet_writer.FocusResult("act", "ours", FOCUS_ID),),
+    )
+    return connected
+
+
+def _sent(batch: list[dict]) -> list[tuple[str, int]]:
+    """A view batch as ``(kind of request, sheet id)``, in the order sent."""
+    out = []
+    for request in batch:
+        (kind, body), = request.items()
+        out.append((kind, (body.get("start") or body)["sheetId"]))
+    return out
+
+
+#: What a content write of the focus tab is: her filter cleared, then the rectangle.
+FOCUS_WRITE = [("clearBasicFilter", FOCUS_ID), ("updateCells", FOCUS_ID)]
+
+
+def _asks(mailbox, *ids, sender=RIYA):
+    for message_id in ids:
+        mailbox.messages[message_id] = _message(message_id, thread="t-" + message_id, sender=sender)
+    mailbox.history_added = list(ids)
+
+
+def test_with_the_switch_off_a_fire_is_exactly_the_fire_it_was(connected, mailbox, sheet, monkeypatch):
+    monkeypatch.delenv("INBOX_FOCUS_TABS", raising=False)
+    doc = connected.connections[UID]
+    doc["sheet"]["checked_at"] = (NOW - timedelta(hours=2)).isoformat()  # the hourly check runs
+    doc["focus"] = {"act": {"state": "ours", "sheet_id": FOCUS_ID, "hash": "h", "rows": 4}}  # it was on once
+    _asks(mailbox, "a")
+
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+
+    assert report.ok and report.worktree_rows == 1
+    assert sheet.focus_asked == [()], "set-up is not asked for a tab"
+    assert "write_views" not in sheet.events and sheet.events.count("write_worktree") == 1
+    assert connected.connections[UID]["focus"] == {"act": {"state": "ours", "sheet_id": FOCUS_ID, "hash": "h", "rows": 4}}, \
+        "nothing written, nothing deleted"
+    assert not any("focus" in event for event in connected.events if event.startswith("save:"))
+    assert pipeline.status_payload(UID, now=NOW)["focus"]["act"]["state"] == "off"
+
+
+def test_the_switch_asks_set_up_for_the_tab_only_for_the_users_it_names_and_records_what_set_up_found(
+    store, mailbox, sheet, model, grant, monkeypatch,
+):
+    canary, other = "aaaaaaaaaaaa-canary", "bbbbbbbbbbbb-other"
+    monkeypatch.setenv("INBOX_FOCUS_TABS", "users:aaaaaaaaaaaa")
+    for uid in (canary, other):
+        store.connections[uid] = _connected_doc(checked_at=NOW - timedelta(hours=2))
+    sheet.check_result = SheetCheck(
+        "ok", "Her inbox", "", "ours", "already", worktree_sheet_id=WT_ID,
+        focus=(sheet_writer.FocusResult("act", "ours", FOCUS_ID, created=True),),
+    )
+    pipeline.fire(canary, email=EMAIL, now=NOW)
+    pipeline.fire(other, email=EMAIL, now=NOW)
+    assert sheet.focus_asked == [("act",), ()]
+    record = store.connections[canary]["focus"]["act"]
+    assert (record["state"], record["sheet_id"]) == ("ours", FOCUS_ID)
+    assert "focus" not in store.connections[other]
+
+
+def test_a_changed_build_writes_the_worktree_and_the_focus_tab_in_one_call(focused, mailbox, sheet, caplog):
+    _asks(mailbox, "a")
+    with caplog.at_level("INFO", logger="agentos.inbox.pipeline"):
+        report = pipeline.fire(UID, email=EMAIL, now=NOW)
+
+    assert report.ok and report.new_rows == 1 and report.worktree_rows == 1
+    assert sheet.events.count("write_views") == 1 and "write_worktree" not in sheet.events, \
+        "one Sheets write for both tabs"
+    assert sheet.events.count("read_inbox") == 1, "and no read beyond the build's own"
+    (batch,) = sheet.view_writes
+    assert _sent(batch) == [("updateCells", WT_ID), *FOCUS_WRITE]
+    assert sheet.worktree_column("Process") == ["Paralegal search"]
+    assert sheet.focus_row(FOCUS_ID, 1) == [
+        "1 conversation to act on within 3 days.", "", "", "", "", "",
+        "Updated Fri 18 Sep at 2:30 pm (GMT+5:30)"]
+    assert sheet.focus_row(FOCUS_ID, 2)[0] == sheet_layout.FOCUS_ACT_HOW
+    assert sheet.focus_row(FOCUS_ID, 3) == list(sheet_layout.FOCUS_HEADERS)
+    assert sheet.focus_row(FOCUS_ID, 4) == [
+        "Today", "Send Rathore Legal a shortlist of two paralegals by 18 Sep.", "Paralegal search",
+        "Riya Shah", "Action required", "Fri 18 Sep", "Open email"]
+    assert sheet.focus_row(FOCUS_ID, 5) == [""] * 7 and sheet.focus_row(FOCUS_ID, 6)[0].startswith("Rows older than 14")
+    link = batch[2]["updateCells"]["rows"][3]["values"][6]
+    assert link["textFormatRuns"][0]["format"]["link"]["uri"] == message_link("a")
+
+    record = focused.connections[UID]["focus"]["act"]
+    assert (record["state"], record["sheet_id"], record["rows"], record["total"], record["slipped"],
+            record["error"]) == ("ours", FOCUS_ID, 1, 1, 0, None)
+    assert record["hash"] and record["at"] == record["written_at"] == NOW.isoformat()
+    assert f"a12 focus: user={user_label(UID)} act=1 slipped=0 shown=1 state=ours" in caplog.text
+    assert "Paralegal" not in caplog.text and "Riya" not in caplog.text, "codes and counts only"
+
+
+def test_nothing_changed_is_no_write_and_an_hour_on_the_whole_tab_is_written_again(
+    focused, mailbox, sheet, monkeypatch,
+):
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    mailbox.history_added = []
+
+    sheet.events.clear()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert sheet.events == ["id_rows"], "the common fire: no build, no read, no write"
+
+    # A build that finds nothing moved (forced, as on the fire a plan is due): a read, and no write.
+    monkeypatch.setattr(pipeline, "_plan_due_now", lambda doc, now: True)
+    sheet.events.clear()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=10))
+    assert sheet.events == ["id_rows", "read_inbox"]
+    monkeypatch.setattr(pipeline, "_plan_due_now", lambda doc, now: False)
+
+    # An hour on the rows are the same — and the WHOLE rectangle is sent again
+    # in the one call, not the stamp alone: whatever she typed on the tab in
+    # the meantime is replaced, as its protection note says it will be.
+    cells = sheet.focus_cells[FOCUS_ID]
+    cells[(4, 3)] = "something she typed over a conversation"
+    cells[(40, 2)] = "a note of hers under the list"
+    sheet.events.clear()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=65))
+    assert sheet.events == ["id_rows", "read_inbox", "write_views"] and len(sheet.view_writes) == 2
+    assert _sent(sheet.view_writes[-1]) == FOCUS_WRITE, "one call; the Worktree, unchanged, is not in it"
+    rectangle = sheet.view_writes[-1][1]["updateCells"]
+    assert rectangle["start"] == {"sheetId": FOCUS_ID, "rowIndex": 0, "columnIndex": 0}
+    assert len(rectangle["rows"]) == focus_tabs.LAST_ROW
+    assert sheet.focus_row(FOCUS_ID, 1)[6] == "Updated Fri 18 Sep at 3:35 pm (GMT+5:30)"
+    assert sheet.focus_row(FOCUS_ID, 4)[2] == "Paralegal search" and sheet.focus_row(FOCUS_ID, 40) == [""] * 7
+    record = focused.connections[UID]["focus"]["act"]
+    assert record["written_at"] == (NOW + timedelta(minutes=65)).isoformat()
+
+    # And not again until another hour has passed, however many builds are made.
+    monkeypatch.setattr(pipeline, "_plan_due_now", lambda doc, now: True)
+    sheet.events.clear()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=70))
+    assert sheet.events == ["id_rows", "read_inbox"]
+
+
+def test_midnight_turns_today_into_overdue_and_that_is_one_rewrite_of_both_tabs(focused, mailbox, sheet):
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    mailbox.history_added = []
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(days=1))
+    assert sheet.events.count("write_views") == 2 and "write_worktree" not in sheet.events
+    assert _sent(sheet.view_writes[-1]) == [("updateCells", WT_ID), *FOCUS_WRITE]
+    assert sheet.focus_row(FOCUS_ID, 1)[0] == "1 conversation to act on within 3 days. 1 is overdue."
+    assert sheet.focus_column(FOCUS_ID, "When") == ["Overdue 1 day"]
+
+
+def test_the_tab_is_built_from_every_open_conversation_not_from_the_rows_the_worktree_tab_holds(
+    focused, mailbox, sheet, monkeypatch,
+):
+    monkeypatch.setattr(worktree, "MAX_PROCESSES", 1)
+    monkeypatch.setattr(worktree, "RECENT_RESERVED", 1)
+    _asks(mailbox, "a", "b", "c")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert len(sheet.worktree) == 1, "the Worktree tab keeps what fits"
+    assert len(sheet.focus_column(FOCUS_ID, "When")) == 3
+    assert focused.connections[UID]["focus"]["act"]["total"] == 3
+
+
+def test_a_worktree_tab_of_hers_is_still_never_written_and_the_focus_tab_is_built_all_the_same(
+    focused, mailbox, sheet,
+):
+    doc = focused.connections[UID]
+    doc["sheet"]["worktree"] = "claimed"
+    doc["sheet"].pop("worktree_id")
+    sheet.check_result = SheetCheck(
+        "ok", "Her inbox", "", "claimed", "already",
+        focus=(sheet_writer.FocusResult("act", "ours", FOCUS_ID),),
+    )
+    _asks(mailbox, "a")
+
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+
+    assert report.ok and report.new_rows == 1 and report.worktree_rows == 0
+    assert "write_worktree" not in sheet.events and sheet.worktree == []
+    (batch,) = sheet.view_writes
+    assert _sent(batch) == FOCUS_WRITE, "her Worktree is in no request"
+    assert sheet.focus_column(FOCUS_ID, "Conversation") == ["Paralegal search"]
+    assert focused.connections[UID]["worktree"]["state"] == "claimed"
+    assert focused.connections[UID]["worktree"].get("error") is None
+
+    # And quiet fires cost nothing; an hour on it is the stamp alone.
+    mailbox.history_added = []
+    sheet.events.clear()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert sheet.events == ["id_rows"]
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=65))
+    assert len(sheet.view_writes) == 2 and _sent(sheet.view_writes[-1]) == FOCUS_WRITE
+
+
+def test_the_worktree_reserve_is_also_held_for_a_focus_tab_beside_a_worktree_of_hers(focused):
+    doc = focused.connections[UID]
+    doc["sheet"]["worktree"] = "claimed"
+    assert pipeline._reserve_seconds(doc) == 20.0, "no focus tab: nothing for a tab that is hers"
+    assert pipeline._reserve_seconds(doc, focus=True) == 32.0, "the build's read and one write"
+
+
+@pytest.mark.parametrize("state", ["claimed", "deleted", "failed"])
+def test_a_focus_tab_that_is_not_the_agents_is_never_written_and_costs_no_build(focused, mailbox, sheet, state):
+    focused.connections[UID]["focus"] = {"act": {"state": state, "sheet_id": None}}
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert "write_views" not in sheet.events and sheet.events.count("write_worktree") == 1
+    mailbox.history_added = []
+    sheet.events.clear()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert sheet.events == ["id_rows"], "a tab that is not written forces no build"
+    assert focused.connections[UID]["focus"]["act"] == {"state": state, "sheet_id": None}
+
+
+def test_a_tab_made_on_this_check_is_filled_on_the_same_fire_whatever_the_record_said(
+    focused, mailbox, sheet,
+):
+    doc = focused.connections[UID]
+    doc["sheet"]["checked_at"] = (NOW - timedelta(hours=2)).isoformat()
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW - timedelta(hours=3))
+    before = dict(doc["focus"]["act"])
+    assert before["hash"]
+    sheet.check_result = SheetCheck(
+        "ok", "Her inbox", "", "ours", "already", worktree_sheet_id=WT_ID,
+        focus=(sheet_writer.FocusResult("act", "ours", FOCUS_ID, created=True),),
+    )
+    mailbox.history_added = []
+    sheet.focus_cells.clear()  # the new tab is empty
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert sheet.focus_column(FOCUS_ID, "Conversation") == ["Paralegal search"], "the same rows, written again"
+
+
+def _boom(*args, **kwargs):
+    raise KeyError("a field the focus tab did not expect")
+
+
+def test_a_defect_in_the_focus_build_costs_the_tab_and_never_the_mail(focused, mailbox, sheet, monkeypatch, caplog):
+    _asks(mailbox, "a")
+    with monkeypatch.context() as patch, caplog.at_level("ERROR"):
+        patch.setattr(focus_tabs, "content", _boom)
+        report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.ok and report.new_rows == 1 and report.worktree_rows == 1
+    assert sheet.events.count("write_worktree") == 1 and "write_views" not in sheet.events
+    assert [m for m in focused.messages.values() if m["message_id"] == "a"], "the row is recorded"
+    assert focused.connections[UID]["last_poll"]["ok"] is True
+    record = focused.connections[UID]["focus"]["act"]
+    assert (record["state"], record["error"]) == ("ours", pipeline.FOCUS_INTERNAL_ERROR)
+    assert [r for r in caplog.records if r.exc_info], "logged with its trace"
+
+    # The next build is whole again, and says so.
+    _asks(mailbox, "b")
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert focused.connections[UID]["focus"]["act"]["error"] is None
+    assert len(sheet.focus_column(FOCUS_ID, "When")) == 2
+
+
+def test_a_tab_that_stops_being_built_says_since_when_once_and_recovers(focused, mailbox, sheet, monkeypatch):
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    with monkeypatch.context() as patch:
+        patch.setattr(focus_tabs, "content", _boom)
+        _asks(mailbox, "b")
+        pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+        assert _sent(sheet.view_writes[-1]) == [("updateCells", WT_ID), ("updateCells", FOCUS_ID)], \
+            "the notice — one cell, and no filter touched — rides in the Worktree's batch: still one write"
+        assert sheet.focus_row(FOCUS_ID, 1)[6] == (
+            "Not updated since Fri 18 Sep at 2:30 pm (GMT+5:30). The agent is retrying.")
+        assert sheet.focus_column(FOCUS_ID, "When") == ["Today"], "the rows are left as they were"
+        _asks(mailbox, "c")
+        pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=10))
+        assert sheet.events.count("write_views") == 2 and sheet.events.count("write_worktree") == 1, \
+            "said once, not on every fire"
+        note = pipeline.status_payload(UID, now=NOW)["focus"]["act"]["note"]
+        assert note == ('The agent could not update your "Act within 3 days" tab. It shows what was true '
+                        "on Fri 18 Sep at 2:30 pm (GMT+5:30). An internal error (logged).")
+    _asks(mailbox, "d")  # the next build, whatever causes it, is whole again
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=15))
+    assert sheet.focus_row(FOCUS_ID, 1)[6] == "Updated Fri 18 Sep at 2:45 pm (GMT+5:30)"
+    assert len(sheet.focus_column(FOCUS_ID, "When")) == 4
+    assert focused.connections[UID]["focus"]["act"]["stale_noted"] is False
+    assert pipeline.status_payload(UID, now=NOW)["focus"]["act"]["note"] is None
+
+
+def test_a_batch_sheets_refuses_does_not_cost_the_worktree_its_write(focused, mailbox, sheet):
+    _asks(mailbox, "a")
+    sheet.view_error = sheet_writer.SheetsRefused("Sheets views write was refused: HTTP 400", status=400)
+
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+
+    assert report.ok and report.new_rows == 1 and report.worktree_rows == 1
+    assert sheet.events.count("write_worktree") == 1, "the Worktree is written on its own, the old way"
+    assert sheet.worktree_column("Process") == ["Paralegal search"]
+    assert focused.connections[UID]["worktree"]["error"] is None
+    record = focused.connections[UID]["focus"]["act"]
+    assert record["error"] == "Sheets views write was refused: HTTP 400" and not record.get("hash")
+    assert SID not in json.dumps(focused.connections[UID]["focus"])
+    assert focused.connections[UID]["last_poll"]["ok"] is True
+
+    sheet.view_error = None
+    _asks(mailbox, "b")
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert focused.connections[UID]["focus"]["act"]["error"] is None
+    assert len(sheet.focus_column(FOCUS_ID, "When")) == 2
+
+
+def test_sheets_out_of_reach_is_recorded_on_both_tabs_and_the_mail_is_still_recorded(focused, mailbox, sheet):
+    _asks(mailbox, "a")
+    sheet.view_error = sheet_writer.SheetsUnreachable("Sheets views write failed after 3 attempts (timed out)")
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.ok and report.new_rows == 1
+    assert "write_worktree" not in sheet.events, "a Sheets that cannot be reached is not asked again"
+    doc = focused.connections[UID]
+    assert doc["worktree"]["error"] == doc["focus"]["act"]["error"] == \
+        "Sheets views write failed after 3 attempts (timed out)"
+    assert doc["last_poll"]["ok"] is True and [m for m in focused.messages.values() if m["message_id"] == "a"]
+
+
+def test_a_lease_lost_before_the_views_are_sent_writes_neither_tab(focused, mailbox, sheet):
+    _asks(mailbox, "a")
+    sheet.view_error = pipeline.LeaseLost(pipeline.SKIPPED_LEASE_LOST)
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.ok and "write_worktree" not in sheet.events and sheet.view_writes == []
+    assert focused.connections[UID]["worktree"]["error"] == pipeline.SKIPPED_LEASE_LOST
+
+
+def test_while_the_ninety_day_read_runs_the_tab_says_the_list_is_not_final(focused, mailbox, sheet):
+    doc = focused.connections[UID]
+    doc["backfill"]["state"] = "running"
+    mailbox.listing = [f"gone{i}" for i in range(300)]  # more than one fire reads: still running after it
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert focused.connections[UID]["backfill"]["state"] == "running"
+    assert sheet.focus_row(FOCUS_ID, 2)[0] == sheet_layout.FOCUS_ACT_HOW_READING
+    assert sheet.focus_column(FOCUS_ID, "When") == ["Today"]
+
+
+def test_a_part_never_replaces_a_whole_on_the_focus_tab(focused, mailbox, sheet, monkeypatch):
+    """A build made while her replies are still being found is written when
+    the tab has nothing better — saying it is not final — and never over a
+    whole one: a row she has already answered must not come back as hers."""
+    real = pipeline._worktree_backfilling
+    monkeypatch.setattr(pipeline, "_worktree_backfilling", lambda doc: True)
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert sheet.focus_row(FOCUS_ID, 2)[0] == sheet_layout.FOCUS_ACT_HOW_READING
+    assert focused.connections[UID]["focus"]["act"]["partial"] is True
+
+    monkeypatch.setattr(pipeline, "_worktree_backfilling", real)
+    _asks(mailbox, "b")
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert sheet.focus_row(FOCUS_ID, 2)[0] == sheet_layout.FOCUS_ACT_HOW, "the whole build replaces the part"
+    assert len(sheet.focus_column(FOCUS_ID, "When")) == 2
+    whole = dict(sheet.focus_cells[FOCUS_ID])
+    record = dict(focused.connections[UID]["focus"]["act"])
+
+    monkeypatch.setattr(pipeline, "_worktree_backfilling", lambda doc: True)
+    _asks(mailbox, "c")
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=10))
+    assert sheet.focus_cells[FOCUS_ID] == whole
+    after = focused.connections[UID]["focus"]["act"]
+    assert (after["hash"], after["written_at"], after["partial"]) == (
+        record["hash"], record["written_at"], False)
+
+
+def test_today_is_the_sheets_own_day_for_who_is_on_the_tab_what_it_says_and_the_stamp(focused, mailbox, sheet):
+    focused.connections[UID]["sheet"]["time_zone"] = "America/Los_Angeles"
+    _asks(mailbox, "a")  # due 18 Sep
+    evening_in_la = datetime(2026, 9, 18, 4, 0, tzinfo=timezone.utc)  # 21:00 on the 17th there
+    pipeline.fire(UID, email=EMAIL, now=evening_in_la)
+    assert sheet.focus_column(FOCUS_ID, "When") == ["Tomorrow"]
+    assert sheet.focus_row(FOCUS_ID, 1)[6] == "Updated Thu 17 Sep at 9:00 pm (GMT-7)"
+    assert sheet.worktree_column("Waiting since") == ["1 day"], "the Worktree's own clock is not touched"
+
+
+def test_status_carries_each_focus_tab_with_defaults_and_the_sentence_for_one_that_is_not_written(
+    focused, mailbox, sheet, monkeypatch,
+):
+    payload = pipeline.status_payload(UID, now=NOW)["focus"]
+    assert payload == {"act": {"title": "Act within 3 days", "state": "ours", "rows": 0, "total": 0,
+                               "slipped": 0, "updated_at": None, "error": None, "note": None}}
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert pipeline.status_payload(UID, now=NOW)["focus"]["act"] == {
+        "title": "Act within 3 days", "state": "ours", "rows": 1, "total": 1, "slipped": 0,
+        "updated_at": NOW.isoformat(), "error": None, "note": None}
+
+    record = focused.connections[UID]["focus"]["act"]
+    for state, note in (("claimed", focus_tabs.note_for(focus_tabs.ACT, "claimed")),
+                        ("deleted", focus_tabs.note_for(focus_tabs.ACT, "deleted")), ("failed", None)):
+        record["state"] = state
+        got = pipeline.status_payload(UID, now=NOW)["focus"]["act"]
+        assert (got["state"], got["note"]) == (state, note)
+    assert "tab" not in got and "hash" not in got and "sheet_id" not in got
+
+    focused.connections[UID].pop("focus")
+    assert pipeline.status_payload(UID, now=NOW)["focus"]["act"]["state"] is None, "set-up has not looked yet"
+    focused.connections[UID]["focus"] = "not a map"
+    assert pipeline.status_payload(UID, now=NOW)["focus"]["act"]["state"] is None, "an odd record still renders"
+    monkeypatch.setenv("INBOX_FOCUS_TABS", "off")
+    assert pipeline.status_payload(UID, now=NOW)["focus"]["act"]["state"] == "off"
+
+
+def test_a_disconnect_keeps_what_the_focus_tabs_record(focused, mailbox, sheet):
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    before = dict(focused.connections[UID]["focus"]["act"])
+    pipeline.disconnect(UID)
+    assert focused.connections[UID]["focus"]["act"] == before
+
+
+def test_revoked_connections_are_counted_only_once_a_day_old_and_named_by_label_only(store):
+    def revoked(hours):
+        return {"gmail": {"connected": False, "address": "x@firm.com",
+                          "revoked_at": (NOW - timedelta(hours=hours)).isoformat()}}
+
+    store.connections = {
+        "u-live": _connected_doc(), "u-week": revoked(8 * 24 + 1), "u-day": revoked(30),
+        "u-fresh": revoked(2), "u-left": {"sheet": {"id": SID}}, "u-odd": {"gmail": {"connected": False}},
+    }
+    count, oldest, labels = pipeline.revoked_connections(now=NOW)
+    assert (count, oldest) == (2, 193)
+    assert labels == [user_label("u-week"), user_label("u-day")], "oldest first"
+    assert store.events.count("revoked") == 1, "one bounded query"
+    store.connections = {"u-live": _connected_doc()}
+    assert pipeline.revoked_connections(now=NOW) == (0, 0, [])
+
+
+# --------------------------------------------------------------------------- #
+# Tester's adversarial pass, 2026-12-08 (S1, before the switch is turned on).
+# The parametrised cases marked RED below fail on purpose: each is a defect
+# with its reproduction, left for ``senior-python-backend``. Nothing here was
+# weakened to pass.
+# --------------------------------------------------------------------------- #
+
+def _raising_tab(*_args, **_kwargs):
+    """A focus tab whose rule raises: ``Tab.view`` is bound at import, so it is
+    reached through ``by_key``."""
+    return dataclasses.replace(focus_tabs.ACT, view=_boom)
+
+
+#: Every seam the focus tabs added to a fire, by ``(module, attribute)``. The
+#: contract (pipeline docstring, step 5b; ``_focus_build``): "a defect there
+#: costs that tab, is logged with its trace, and the fire goes on".
+FOCUS_SEAMS = [
+    # -- held: the mail is written and recorded whatever these raise ---------
+    pytest.param(pipeline, "rollout", _boom, id="the-switch-parser"),
+    pytest.param(focus_tabs, "by_key", _raising_tab, id="the-rule-(view)"),
+    pytest.param(focus_tabs, "content", _boom, id="content"),
+    pytest.param(focus_tabs, "content_hash", _boom, id="content-hash"),
+    pytest.param(focus_tabs, "content_requests", _boom, id="content-requests"),
+    pytest.param(pipeline, "worktree_requests", _boom, id="worktree-requests-for-the-batch"),
+    pytest.param(sheet_writer, "write_views", _boom, id="the-batch-itself-a-defect-of-ours"),
+    # -- RED: these stop the fire between the row write and its record -------
+    pytest.param(pipeline, "_sheet_zone", _boom, id="RED-the-sheets-zone"),
+    pytest.param(focus_tabs, "clock_text", _boom, id="RED-the-stamp-words-(raised-again-in-the-handler)"),
+    pytest.param(pipeline, "_focus_due", _boom, id="RED-is-a-build-due"),
+    pytest.param(pipeline, "_focus_settle", _boom, id="RED-settle"),
+    pytest.param(pipeline, "_focus_targets", _boom, id="RED-targets-(raised-before-the-lease)"),
+]
+
+
+@pytest.mark.parametrize("module,name,broken", FOCUS_SEAMS)
+def test_tester_no_defect_at_any_focus_seam_may_stop_the_mail(
+    focused, mailbox, sheet, monkeypatch, module, name, broken,
+):
+    """One healthy fire fills the tab; then the seam is broken and new mail
+    arrives. Whatever the seam does, the fire must not raise, the new row
+    must be on the sheet AND on the record, and the poll must read ok — a fire
+    that dies after ``write_rows`` leaves a row no tracking document knows,
+    a checkpoint that never moves and a ``last_poll`` that never changes, on
+    every fire until the defect is fixed."""
+    _asks(mailbox, "a")
+    assert pipeline.fire(UID, email=EMAIL, now=NOW).ok
+    _asks(mailbox, "b")
+    later = NOW + timedelta(minutes=65)
+    monkeypatch.setattr(module, name, broken)
+    try:
+        report = pipeline.fire(UID, email=EMAIL, now=later)
+    except Exception as exc:  # noqa: BLE001 — the defect: say where the fire stood
+        on_sheet = "b" in sheet.rows
+        recorded = f"{UID}__b" in focused.messages
+        pytest.fail(
+            f"a defect in {module.__name__.rsplit('.', 1)[-1]}.{name} stopped the fire "
+            f"({type(exc).__name__}): row on the sheet={on_sheet}, recorded={recorded}, "
+            f"last_poll={focused.connections[UID]['last_poll']['at']} (this fire: {later.isoformat()})"
+        )
+    assert report.ok and report.new_rows == 1
+    assert "b" in sheet.rows and f"{UID}__b" in focused.messages, "written and recorded"
+    assert focused.connections[UID]["last_poll"] == {
+        "at": later.isoformat(), "ok": True, "messages_read": 1, "error": None}
+    assert focused.connections[UID]["lease_until"] is None
+
+
+def test_tester_a_sheet_zone_python_cannot_open_costs_the_tab_and_never_the_mail(
+    focused, mailbox, sheet,
+):
+    """RED, and no monkeypatch: ``ZoneInfo("America")`` is a directory of the
+    zone database — it raises ``IsADirectoryError`` (``PermissionError`` on
+    Windows), neither of which ``_sheet_zone`` catches. Today's plan calls it
+    inside its own guard; ``_focus_build`` calls it bare. Google does not send
+    such a name today; the day a zone string reaches here that Python cannot
+    open, every fire of that user dies after its rows are written."""
+    focused.connections[UID]["sheet"]["time_zone"] = "America"
+    _asks(mailbox, "a")
+    try:
+        report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    except Exception as exc:  # noqa: BLE001
+        pytest.fail(
+            f"the fire raised {type(exc).__name__} for the sheet's zone; row on the sheet="
+            f"{'a' in sheet.rows}, recorded={f'{UID}__a' in focused.messages}"
+        )
+    assert report.ok and f"{UID}__a" in focused.messages
+
+
+def test_tester_a_lost_creation_race_does_not_switch_off_a_tab_that_exists(focused, mailbox, sheet):
+    """RED. Two set-up passes read the sheet before either made the tab (a
+    poll's hourly check and "Check sheet" on the panel, which holds no lease).
+    Sheets refuses the second batch whole — seen live on the throwaway sheet,
+    2026-12-08: first ``ours 712200 created``, second ``failed`` — and the
+    loser then stores ``failed`` with no sheet id OVER the winner's ``ours``.
+    The tab exists, its marker names it, and nothing writes it until the next
+    hourly check: it says "Getting your list ready. This fills in within a
+    few minutes." for up to an hour."""
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert focused.connections[UID]["focus"]["act"]["state"] == "ours"
+    sheet.check_result = dataclasses.replace(
+        sheet.check_result, focus=(sheet_writer.FocusResult("act", focus_tabs.FAILED),))
+    pipeline.recheck_sheet(UID, email=EMAIL)   # the pass that lost the race
+    sheet.check_result = dataclasses.replace(
+        sheet.check_result, focus=(sheet_writer.FocusResult("act", "ours", FOCUS_ID),))
+
+    _asks(mailbox, "b")
+    writes = len(sheet.view_writes)
+    assert pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5)).ok
+    assert len(sheet.view_writes) == writes + 1 and len(sheet.focus_column(FOCUS_ID, "When")) == 2, \
+        "the tab the other pass made is still written on the next fire"
+
+
+# --------------------------------------------------------------------------- #
+# Fix pass, 2026-12-08 — the sheet's real zone, and what a re-check may store
+# --------------------------------------------------------------------------- #
+
+@pytest.mark.parametrize("zone,when,stamp", [
+    # 20:00 UTC on the 18th is 01:30 on the 19th in India. The mail is due on the 18th.
+    ("Etc/GMT", "Today", "Updated Fri 18 Sep at 8:00 pm (GMT+0)"),
+    ("UTC", "Today", "Updated Fri 18 Sep at 8:00 pm (GMT+0)"),
+    ("Asia/Manila", "Overdue 1 day", "Updated Sat 19 Sep at 4:00 am (GMT+8)"),
+    # Not known: none read, a name Python does not have, a name it cannot open.
+    ("", "Overdue 1 day", "Updated Sat 19 Sep at 1:30 am (GMT+5:30)"),
+    ("Mars/Olympus", "Overdue 1 day", "Updated Sat 19 Sep at 1:30 am (GMT+5:30)"),
+    ("America", "Overdue 1 day", "Updated Sat 19 Sep at 1:30 am (GMT+5:30)"),
+])
+def test_the_tabs_today_is_the_spreadsheets_real_zone_gmt_included(focused, mailbox, sheet, zone, when, stamp):
+    """Rule 4. The Dashboard and Upcoming use TODAY() in the sheet's zone; the
+    tab beside them must agree. India only when the zone is not known."""
+    focused.connections[UID]["sheet"]["time_zone"] = zone
+    _asks(mailbox, "a")  # due 2026-09-18
+    late = datetime(2026, 9, 18, 20, 0, tzinfo=timezone.utc)
+    assert pipeline.fire(UID, email=EMAIL, now=late).ok
+    assert sheet.focus_column(FOCUS_ID, "When") == [when]
+    assert sheet.focus_row(FOCUS_ID, 1)[6] == stamp
+
+
+def test_the_plans_morning_still_reads_a_gmt_default_as_nobody_chose_a_zone():
+    """``_sheet_zone`` is left exactly as it was: it decides when 08:00 is."""
+    assert pipeline._sheet_zone({"time_zone": "Etc/GMT"}) is TEAM_TIMEZONE
+    assert str(pipeline._focus_zone({"time_zone": "Etc/GMT"})) == "Etc/GMT"
+    assert str(pipeline._focus_zone({"time_zone": "America/Los_Angeles"})) == "America/Los_Angeles"
+    assert pipeline._focus_zone({}) is TEAM_TIMEZONE and pipeline._focus_zone({"time_zone": "America"}) is TEAM_TIMEZONE
+
+
+def test_a_recheck_from_the_panel_stores_what_it_read_and_never_failed_over_ours(focused, mailbox, sheet):
+    """Defect 11. A pass without the lease may fail to make or reach the tab;
+    that says nothing about a tab on record. What it READ is stored."""
+    def answer(state, sheet_id=None, created=False):
+        sheet.check_result = dataclasses.replace(
+            sheet.check_result, focus=(sheet_writer.FocusResult("act", state, sheet_id, created),))
+        pipeline.recheck_sheet(UID, email=EMAIL)
+        return focused.connections[UID]["focus"]["act"]
+
+    assert (answer("failed")["state"], answer("failed")["sheet_id"]) == ("ours", FOCUS_ID)
+    assert answer("deleted") == {"state": "deleted", "sheet_id": None}, "she deleted it: a fact, stored"
+    assert answer("failed")["state"] == "failed", "nothing on record to protect"
+    assert answer("claimed")["state"] == "claimed"
+    assert (answer("ours", FOCUS_ID)["state"], answer("ours", FOCUS_ID)["sheet_id"]) == ("ours", FOCUS_ID)
+
+
+def test_a_fires_own_check_that_failed_is_recorded_as_it_always_was(focused, mailbox, sheet):
+    doc = focused.connections[UID]
+    doc["sheet"]["checked_at"] = (NOW - timedelta(hours=2)).isoformat()
+    sheet.check_result = dataclasses.replace(
+        sheet.check_result, focus=(sheet_writer.FocusResult("act", "failed"),))
+    _asks(mailbox, "a")
+    assert pipeline.fire(UID, email=EMAIL, now=NOW).ok
+    assert focused.connections[UID]["focus"]["act"]["state"] == "failed", "the lease's holder knows the sheet"
+    assert "write_views" not in sheet.events and sheet.events.count("write_worktree") == 1

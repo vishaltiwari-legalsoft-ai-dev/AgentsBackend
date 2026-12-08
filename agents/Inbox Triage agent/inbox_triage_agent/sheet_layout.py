@@ -157,6 +157,118 @@ WORKTREE_HEADER_RANGE = f"{WORKTREE_TAB}!A1:Z1"
 WORKTREE_MARKER_KEY = "agentos.a12.worktree"
 
 
+# --------------------------------------------------------------------------- #
+# The focus tabs (v2) — every label, width and sentence they show. The rules
+# are ``worktree.focus_of``; the requests are ``focus_tabs``. A sentence with
+# ``{days}`` / ``{cap}`` is filled from the rule's own constants there, so the
+# words can never say a number the rule does not use.
+# --------------------------------------------------------------------------- #
+
+#: The owner's name for the first focus tab. Its "3" is ``worktree.ACT_WITHIN_DAYS``
+#: (pinned by a test): the tab is found by its marker, never by this title.
+FOCUS_ACT_TAB = "Act within 3 days"
+#: Spreadsheet developer metadata ``<prefix><tab key>`` holds that tab's sheet
+#: id — the Dashboard's ownership pattern. A tab the marker names is the
+#: agent's whatever she calls it; a marker whose tab is gone means she deleted
+#: it, and it is never made again.
+FOCUS_MARKER_PREFIX = "agentos.a12.focus."
+#: Read left to right: when, what to do, about what, who, what kind, the real
+#: date, and the email. All seven are the agent's; her notes belong on Inbox.
+FOCUS_HEADERS: tuple[str, ...] = (
+    "When", "Next action", "Conversation", "From", "Kind", "Due date", "Link",
+)
+#: Pixels, in :data:`FOCUS_HEADERS` order: 1,190 in all, so a 1366-wide
+#: window shows the tab without scrolling sideways.
+FOCUS_COLUMN_WIDTHS: tuple[int, ...] = (125, 340, 250, 150, 125, 110, 90)
+#: ``wrapStrategy`` of each column from the first conversation row down.
+#: "When" overflows because the footer lines live in that column.
+FOCUS_COLUMN_WRAPS: tuple[str, ...] = (
+    "OVERFLOW_CELL", "WRAP", "WRAP", "CLIP", "CLIP", "CLIP", "CLIP",
+)
+#: Row 1: the story sentence (A) and the stamp (last column). Row 2: how a
+#: row leaves. Row 3: the header. All three frozen; conversations from row 4.
+FOCUS_STORY_ROW, FOCUS_HOW_ROW, FOCUS_HEADER_ROW, FOCUS_FIRST_ROW = 1, 2, 3, 4
+FOCUS_STORY_ROW_PIXELS, FOCUS_HOW_ROW_PIXELS = 28, 21
+#: The grid a focus tab is created with: three head rows, the cap's worth of
+#: conversations, a blank row and two footer lines fit in it with room over.
+FOCUS_GRID_ROWS = 110
+
+#: "When", dated: {days} is the whole days between the due date and today.
+FOCUS_OVERDUE_WORD = "Overdue"
+FOCUS_WHEN_OVERDUE_ONE = f"{FOCUS_OVERDUE_WORD} 1 day"
+FOCUS_WHEN_OVERDUE_MANY = FOCUS_OVERDUE_WORD + " {days} days"
+FOCUS_WHEN_TODAY = "Today"
+FOCUS_WHEN_TOMORROW = "Tomorrow"
+FOCUS_IN_PREFIX = "In "
+FOCUS_WHEN_IN = FOCUS_IN_PREFIX + "{days} days"
+#: "When", undated: {days} is how long the conversation has waited on her.
+FOCUS_WHEN_CAME_TODAY = "Came in today"
+FOCUS_WHEN_WAITING_ONE = "Waiting 1 day"
+FOCUS_WHEN_WAITING_MANY = "Waiting {days} days"
+#: Code's words for a row that asks through its date only. Never model text.
+FOCUS_NO_ACTION = "Open the email to see what is needed."
+#: The "Due date" cell and the stamp name days and months in English, fixed
+#: here so no process locale can change what is written.
+DAY_NAMES: tuple[str, ...] = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+MONTH_NAMES: tuple[str, ...] = (
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)
+
+#: Row 1 of "Act within 3 days". {count} and {overdue} carry thousands
+#: separators; {days} is ``ACT_WITHIN_DAYS`` and {cap} ``FOCUS_MAX_ROWS``.
+FOCUS_ACT_STORY_ONE = "1 conversation to act on within {days} days."
+FOCUS_ACT_STORY_MANY = "{count} conversations to act on within {days} days."
+FOCUS_OVERDUE_ONE = " 1 is overdue."
+FOCUS_OVERDUE_MANY = " {overdue} are overdue."
+FOCUS_SHOWING_FIRST = " Showing the first {cap}."
+FOCUS_ACT_STORY_NONE = "Nothing to act on in the next {days} days."
+FOCUS_ACT_STORY_NONE_READING = "Nothing to act on yet."
+#: Row 2 of "Act within 3 days". "Reading" is the 90-day read (or the walk
+#: that finds her replies) still running: the list is not final yet. The
+#: words follow the rule exactly: a row with a due date stays until she marks
+#: it Done or Ignore — a reply does not clear it — and only an undated row
+#: leaves when she replies.
+FOCUS_ACT_HOW = (
+    "To clear a row, set its Status to Done or Ignore on the Inbox tab. Rows with no due date "
+    "also clear when you reply. The agent rewrites this tab, so keep your notes on Inbox."
+)
+FOCUS_ACT_HOW_READING = (
+    "Still reading your last 90 days, so more will appear. To clear a row, set its Status to "
+    "Done or Ignore on the Inbox tab. Rows with no due date also clear when you reply."
+)
+FOCUS_ACT_HOW_EMPTY = "New requests appear here within a few minutes of the email arriving."
+FOCUS_ACT_HOW_EMPTY_READING = (
+    "Still reading your last 90 days. Requests appear here as the agent finds them."
+)
+#: Rows 1 and 2 of a tab that exists and has not had a build written yet.
+FOCUS_PENDING_STORY = "Getting your list ready."
+FOCUS_PENDING_HOW = "This fills in within a few minutes. Nothing for you to do."
+#: The footer, in column A under one blank row. {more} is what the cap cut;
+#: {days} is ``SLIPPED_AFTER_DAYS``. No pointer to the Worktree tab: it holds
+#: 200 conversations by its own order, so a row cut here may not be on it.
+FOCUS_MORE = "{more} more are not shown. They move up as you clear the rows above."
+FOCUS_ACT_DROP_OFF = (
+    "Rows older than {days} days drop off this list. The emails stay on your Inbox tab."
+)
+#: The stamp in the last column of row 1. {when} is ``focus_tabs.clock_text``.
+FOCUS_STAMP = "Updated {when}"
+FOCUS_STALE_PREFIX = "Not updated"
+FOCUS_STALE = FOCUS_STALE_PREFIX + " since {when}. The agent is retrying."
+#: The warning-only protection's description (Data > Protect sheets and ranges).
+FOCUS_PROTECTION_NOTE = (
+    "Kept up to date by the Inbox Triage agent. Anything typed here is replaced at the next "
+    "update. Set Status and keep Notes on the Inbox tab."
+)
+#: The panel's sentences. {title} is the tab's own.
+FOCUS_CLAIMED_NOTE = (
+    'Your sheet already has a tab named "{title}", so the agent did not add its own. '
+    "Rename yours and the agent adds its tab within the hour."
+)
+FOCUS_DELETED_NOTE = 'You deleted the "{title}" tab, so the agent stopped updating it.'
+FOCUS_FAILED_NOTE = 'The agent could not update your "{title}" tab.'
+FOCUS_FAILED_SINCE = " It shows what was true on {when}."
+
+
 def _whole(col: int) -> str:
     letter = column_letter(col)
     return f"{INBOX_TAB}!{letter}:{letter}"
@@ -631,6 +743,28 @@ def update_requests(inbox_sheet_id: int, row_values: dict[int, list[str]]) -> li
         }}
         for row_index, values in sorted(row_values.items())
     ]
+
+
+def worktree_requests(
+    worktree_sheet_id: int, rows: list[list[str]], *, previous_rows: int = 0
+) -> list[dict]:
+    """The Worktree tab's body as ONE ``updateCells`` addressed by sheet id,
+    so it can ride in the same ``batchUpdate`` as the focus tabs. It says
+    exactly what ``sheet_writer.write_worktree`` says through the values API:
+    row 2 down, the full width, every cell text that is never evaluated, and
+    the rows a longer previous build left blanked in the same rectangle.
+    Nothing when there is nothing to write and nothing to clear."""
+    width = len(WORKTREE_HEADERS)
+    height = max(len(rows), int(previous_rows or 0))
+    if height <= 0:
+        return []
+    padded = [list(row) + [""] * (width - len(row)) for row in rows]
+    padded += [[""] * width for _ in range(height - len(rows))]
+    return [{"updateCells": {
+        "start": {"sheetId": worktree_sheet_id, "rowIndex": 1, "columnIndex": 0},
+        "rows": [_cells(row) for row in padded],
+        "fields": "userEnteredValue",
+    }}]
 
 
 def insert_requests(

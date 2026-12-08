@@ -63,7 +63,12 @@ SUMMARY_MAX_CHARS = 400
 ACTION_MIN_CHARS = 3
 ACTION_MAX_CHARS = 200
 #: A deadline is accepted only inside [email date − 1 day, email date + 365
-#: days]. Catches a hallucinated year and a date copied out of a CV.
+#: days]. Catches a hallucinated year and a date copied out of a CV. A reply
+#: outside that window is refused. And a deadline inside it is KEPT only from
+#: one day before the day Gmail received the mail (:func:`validate`): the
+#: ``Date:`` header is the sender's to write, and one dated a fortnight back
+#: must not carry in a deadline a fortnight back. Such a date is dropped, not
+#: refused — the reading stands, as a request with no date.
 DEADLINE_PAST_DAYS = 1
 DEADLINE_FUTURE_DAYS = 365
 
@@ -359,9 +364,29 @@ def _parse_json(raw: str) -> object:
         return value
 
 
-def validate(raw: str, *, email_date: date) -> Verdict | Rejected:
+def validate(raw: str, *, email_date: date, received_date: date | None = None) -> Verdict | Rejected:
     """Every check the reply must pass. The reasons name the check, never the
-    content, so they are safe to log and to store."""
+    content, so they are safe to log and to store.
+
+    ``email_date`` is the message's own date (its ``Date:`` header, which the
+    sender writes); ``received_date`` is the day Gmail received it, which the
+    sender cannot write. What is REFUSED is exactly what always was: a
+    deadline outside [``email_date`` − 1 day, ``email_date`` + 365 days], or
+    one with no action. What changed is what is KEPT: a deadline inside that
+    window that had already passed when the mail arrived — earlier than one
+    day before the LATER of the two dates — is dropped. The verdict stands
+    with its summary, category and action and ``deadline=None``: there is no
+    date left to track, and the request is still a request.
+
+    Dropped, not refused, on purpose. Mail pulled in from another account, or
+    delivered days late, carries an old header honestly; refusing its reply
+    would re-ask the model and then leave the row "needs review" — for every
+    user, since triage runs for all of them. A header backdated to bring in
+    a deadline already "overdue" gets the same answer: no date.
+
+    For mail whose header and arrival are the same day nothing changed — the
+    90-day backfill included, where both are old. ``None`` (a caller with no
+    received date) is the header alone."""
     try:
         data = _parse_json(raw)
     except (json.JSONDecodeError, ValueError, TypeError):
@@ -417,5 +442,10 @@ def validate(raw: str, *, email_date: date) -> Verdict | Rejected:
         if action is None:
             # A deadline is by definition something the reader must do.
             return Rejected("The reply gave a deadline but no action.")
+        arrived = max(email_date, received_date) if received_date is not None else email_date
+        if deadline < arrived - timedelta(days=DEADLINE_PAST_DAYS):
+            # It had passed when the mail arrived: nothing to track. The
+            # reading is kept; only the date goes.
+            deadline = None
 
     return Verdict(summary=summary, deadline=deadline, category=category, action=action)

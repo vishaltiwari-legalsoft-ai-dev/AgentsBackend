@@ -1074,3 +1074,801 @@ def test_rows_go_in_after_the_header_when_the_grid_ends_there():
 
     roomy = sl.insert_requests(5, blocks, NEW_ROWS, grid_rows=2, merges=[])
     assert [name for r in roomy for name in r] == ["insertDimension", "moveDimension", "updateCells"]
+
+
+# --------------------------------------------------------------------------- #
+# Focus tabs (v2, S1) — "Act within 3 days": who is on it, in what order, and
+# what the tab says. Rules only; no model, no sheet, no store.
+# --------------------------------------------------------------------------- #
+
+from inbox_triage_agent import dashboard as dash  # noqa: E402
+from inbox_triage_agent import focus_tabs as ft  # noqa: E402
+from inbox_triage_agent import sheet_style as style  # noqa: E402
+from inbox_triage_agent import sheet_writer as sw  # noqa: E402
+
+FT_TODAY = date(2026, 12, 8)  # a Tuesday
+#: Now, in the sheet's own zone — here the team's, so the two calendars agree.
+FT_NOW = datetime(2026, 12, 8, 12, 0, tzinfo=sl_triage.TEAM_TIMEZONE)
+
+
+def _proc(
+    thread="t1", *, due=None, status=wt.STATUS_WAITING_ON_US, waiting=1, action="Send the shortlist.",
+    title="Paralegal search", sender="Riya Shah",
+) -> wt.Process:
+    """``due`` is days from FT_TODAY (negative: passed); ``None`` is undated.
+    ``waiting`` is how many days ago the last message came."""
+    ago = waiting
+    return wt.Process(
+        thread_id=thread, title=title, type_label="Reply needed", status=status,
+        next_action=action, waiting_days=waiting,
+        due=None if due is None else FT_TODAY + timedelta(days=due), mails=2,
+        latest_link=sl.message_link("m-" + thread),
+        latest_at=datetime(2026, 12, 8, 10, 0, tzinfo=sl_triage.TEAM_TIMEZONE) - timedelta(days=ago),
+        counterpart=sender,
+    )
+
+
+def test_the_three_numbers_of_the_focus_rules_are_named_constants_beside_the_worktrees():
+    assert (wt.ACT_WITHIN_DAYS, wt.SLIPPED_AFTER_DAYS, wt.FOCUS_MAX_ROWS) == (3, 14, 100)
+    assert str(wt.ACT_WITHIN_DAYS) in sl.FOCUS_ACT_TAB, "the owner's title and the rule say the same number"
+
+
+@pytest.mark.parametrize("due,status,waiting,action,expected", [
+    # (a) a due date today through three days from now — whoever owes the next move
+    (0, wt.STATUS_WAITING_ON_US, 1, "Reply", wt.FOCUS_ACT),
+    (3, wt.STATUS_WAITING_ON_THEM, 1, "", wt.FOCUS_ACT),
+    (4, wt.STATUS_WAITING_ON_US, 1, "Reply", wt.FOCUS_NONE),       # further out: S2's Long-term
+    # (b) a due date that passed 14 days ago or less
+    (-1, wt.STATUS_CHASING, 9, "", wt.FOCUS_ACT),
+    (-14, wt.STATUS_OVERDUE_REPLY, 20, "Reply", wt.FOCUS_ACT),
+    (-15, wt.STATUS_OVERDUE_REPLY, 20, "Reply", wt.FOCUS_SLIPPED),
+    # (c) no due date, her move, waited 14 days or less
+    (None, wt.STATUS_WAITING_ON_US, 0, "Reply", wt.FOCUS_ACT),
+    (None, wt.STATUS_OVERDUE_REPLY, 14, "Reply", wt.FOCUS_ACT),
+    (None, wt.STATUS_OVERDUE_REPLY, 15, "Reply", wt.FOCUS_SLIPPED),
+    # undated, and the other side owes the next move
+    (None, wt.STATUS_WAITING_ON_THEM, 1, "Reply", wt.FOCUS_NONE),
+    (None, wt.STATUS_CHASING, 20, "Reply", wt.FOCUS_NONE),
+    # asks nothing: an FYI nobody answered is an Overdue reply and still not on it
+    (None, wt.STATUS_OVERDUE_REPLY, 5, "", wt.FOCUS_NONE),
+    (None, wt.STATUS_WAITING_ON_US, 20, "", wt.FOCUS_NONE),
+])
+def test_who_is_on_the_act_tab_who_has_slipped_and_who_is_neither(due, status, waiting, action, expected):
+    process = _proc(due=due, status=status, waiting=waiting, action=action)
+    assert wt.focus_of(process, local=FT_NOW) == expected
+
+
+def test_the_act_tab_is_overdue_first_then_due_soonest_then_undated_newest_first():
+    processes = [
+        _proc("new", waiting=0), _proc("old", waiting=9), _proc("mid", waiting=3),
+        _proc("soon", due=2), _proc("today", due=0), _proc("late", due=-2), _proc("later", due=-9),
+        _proc("slipped", waiting=20), _proc("gone", due=-30), _proc("far", due=10),
+        _proc("theirs", status=wt.STATUS_WAITING_ON_THEM), _proc("fyi", action=""),
+    ]
+    view = wt.act_view(processes, local=FT_NOW)
+    assert [p.thread_id for p in view.shown] == ["later", "late", "today", "soon", "new", "mid", "old"]
+    assert (view.total, view.overdue, view.slipped) == (7, 2, 2)
+    again = wt.act_view(list(reversed(processes)), local=FT_NOW)
+    assert [p.thread_id for p in again.shown] == [p.thread_id for p in view.shown], "the same facts, the same rows"
+
+
+def test_the_act_tab_is_capped_and_the_true_total_is_kept():
+    processes = [_proc(f"t{i:03d}", waiting=i % 10) for i in range(130)]
+    processes += [_proc("due", due=-1)]
+    view = wt.act_view(processes, local=FT_NOW)
+    assert len(view.shown) == wt.FOCUS_MAX_ROWS == 100 and view.total == 131
+    assert view.shown[0].thread_id == "due", "a passed date is never the row the cap cuts"
+
+
+@pytest.mark.parametrize("header,name", [
+    ('"Riya Shah" <riya@acme.example>', "Riya Shah"),
+    ("Riya Shah <riya@acme.example>", "Riya Shah"),
+    ("  Riya   Shah  <riya@acme.example> ", "Riya Shah"),
+    ("Riya @ Acme <riya@acme.example>", "Riya @ Acme"),
+    # No name given: the mailbox part, which is all the header says — never the address.
+    ("billing@acme.example", "billing"),
+    ("<Billing@Acme.example>", "billing"),
+    ('"riya@acme.example" <riya@acme.example>', "riya"),
+    ("", ""),
+])
+def test_the_other_side_is_named_and_never_shown_as_an_address(header, name):
+    assert wt.display_name(header) == name
+    assert "@acme" not in wt.display_name(header)
+
+
+def test_the_sender_changes_no_worktree_cell():
+    """``Process`` gained the other side's name for the focus tabs. The
+    Worktree tab's columns, cells and row order are byte-identical with it."""
+    assert sl.WORKTREE_HEADERS == (
+        "Process", "Type", "Status", "Next action", "Waiting since", "Due", "Mails", "Latest")
+
+    def messages(sender):
+        return [
+            wt.ThreadMessage(
+                message_id=f"m{i}", thread_id=f"t{i % 4}", subject=f"Subject {i % 4}",
+                received_at=datetime(2026, 9, 21, 10, 0, tzinfo=sl_triage.TEAM_TIMEZONE) - timedelta(days=i),
+                category="reply_needed", action="Answer." if i % 2 else None,
+                deadline=date(2026, 9, 24) if i == 3 else None, from_me=i == 5, sender=sender(i),
+            ) for i in range(8)
+        ]
+
+    named = wt.build(messages(lambda i: f'"Person {i}" <p{i}@x.example>'), today=WT_TODAY)
+    bare = wt.build(messages(lambda i: ""), today=WT_TODAY)
+    assert [wt.values(p) for p in named.processes] == [wt.values(p) for p in bare.processes]
+    assert all(len(wt.values(p)) == len(sl.WORKTREE_HEADERS) for p in named.processes)
+    assert {p.counterpart for p in named.processes} != {""} and {p.counterpart for p in bare.processes} == {""}
+
+
+def test_the_wait_and_the_due_day_are_counted_on_the_sheets_own_calendar():
+    """10:30 on Tuesday in India is still Monday evening in Los Angeles: a
+    deadline of Tuesday is "Tomorrow" there, and mail that came at 09:00 IST
+    on Tuesday "Came in today" on her Monday. The Worktree's own count, on
+    the team's calendar, is not touched."""
+    from zoneinfo import ZoneInfo
+
+    india = datetime(2026, 12, 8, 10, 30, tzinfo=sl_triage.TEAM_TIMEZONE)
+    la = india.astimezone(ZoneInfo("America/Los_Angeles"))
+    assert (india.date(), la.date()) == (date(2026, 12, 8), date(2026, 12, 7))
+    due_tuesday = _proc(due=0, waiting=0)
+    assert ft.act_when(due_tuesday, india) == "Today" and ft.act_when(due_tuesday, la) == "Tomorrow"
+    fresh = wt.Process(
+        thread_id="t", title="T", type_label="Reply needed", status=wt.STATUS_WAITING_ON_US,
+        next_action="Reply", waiting_days=0, due=None, mails=1, latest_link="",
+        latest_at=datetime(2026, 12, 8, 9, 0, tzinfo=sl_triage.TEAM_TIMEZONE),
+    )
+    assert wt.days_waited(fresh, local=la) == 0 and ft.act_when(fresh, la) == "Came in today"
+    a_day_on = la + timedelta(days=1)
+    assert wt.days_waited(fresh, local=a_day_on) == 1 and ft.act_when(fresh, a_day_on) == "Waiting 1 day"
+    edge = wt.Process(
+        thread_id="t", title="T", type_label="Reply needed", status=wt.STATUS_OVERDUE_REPLY,
+        next_action="Reply", waiting_days=99, due=None, mails=1, latest_link="",
+        latest_at=datetime(2026, 11, 23, 15, 0, tzinfo=sl_triage.TEAM_TIMEZONE),  # 01:30 that day in LA
+    )
+    assert wt.focus_of(edge, local=india) == wt.FOCUS_SLIPPED, "15 days on the sheet's calendar"
+    assert wt.focus_of(edge, local=la) == wt.FOCUS_ACT, "14 where it is still Monday"
+    unread_date = wt.Process(
+        thread_id="t", title="T", type_label="Reply needed", status=wt.STATUS_WAITING_ON_US,
+        next_action="Reply", waiting_days=0, due=None, mails=1, latest_link="", latest_at=None,
+    )
+    assert wt.days_waited(unread_date, local=india) == 0
+
+
+def test_from_is_the_sender_of_the_latest_message_she_did_not_send():
+    def row(mid, when, sender):
+        facts = sl.RowFacts(
+            message_id=mid, received_at=datetime(2026, 9, when, 10, 0, tzinfo=sl_triage.TEAM_TIMEZONE),
+            sender=sender, subject="Lease", category="reply_needed", summary="s", deadline=None,
+            action="Answer.",
+        )
+        return wt.from_row(sl.agent_values(facts), connected_address=HERS, thread_ids={mid: "t1"})
+
+    thread = [row("a", 17, "Landlord <ll@x.example>"), row("b", 18, '"Riya Shah" <riya@x.example>'),
+              row("c", 19, "Her Name <her@firm.com>")]
+    assert _one(*thread).counterpart == "Riya Shah"
+    assert _one(row("only", 19, "Her Name <her@firm.com>")).counterpart == "", "nobody else wrote"
+
+
+@pytest.mark.parametrize("due,waiting,words", [
+    (-1, 3, "Overdue 1 day"), (-6, 3, "Overdue 6 days"), (-14, 3, "Overdue 14 days"),
+    (0, 3, "Today"), (1, 3, "Tomorrow"), (2, 3, "In 2 days"), (3, 3, "In 3 days"),
+    (None, 0, "Came in today"), (None, 1, "Waiting 1 day"), (None, 5, "Waiting 5 days"),
+])
+def test_when_says_it_in_words(due, waiting, words):
+    assert ft.act_when(_proc(due=due, waiting=waiting), FT_NOW) == words
+
+
+def test_the_due_date_is_written_out_with_the_year_only_when_it_is_another_year():
+    assert ft.due_text(date(2026, 12, 9), FT_TODAY) == "Wed 9 Dec"
+    assert ft.due_text(date(2027, 1, 1), FT_TODAY) == "Fri 1 Jan 2027"
+    assert ft.due_text(None, FT_TODAY) == ""
+
+
+def _view(n: int, *, overdue: int = 0, slipped: int = 0) -> wt.Focus:
+    processes = [_proc(f"d{i}", due=-1 - i) for i in range(overdue)]
+    processes += [_proc(f"u{i:03d}", waiting=i % 5) for i in range(n - overdue)]
+    processes += [_proc(f"s{i}", waiting=20) for i in range(slipped)]
+    return wt.act_view(processes, local=FT_NOW)
+
+
+@pytest.mark.parametrize("n,overdue,reading,story", [
+    (0, 0, False, "Nothing to act on in the next 3 days."),
+    (0, 0, True, "Nothing to act on yet."),
+    (1, 0, False, "1 conversation to act on within 3 days."),
+    (2, 1, False, "2 conversations to act on within 3 days. 1 is overdue."),
+    (142, 3, False, "142 conversations to act on within 3 days. 3 are overdue. Showing the first 100."),
+])
+def test_row_one_tells_the_story_with_the_true_counts(n, overdue, reading, story):
+    grid = ft.content(ft.ACT, _view(n, overdue=overdue), local=FT_NOW, reading=reading)
+    assert grid[0] == [story, "", "", "", "", "", ""], "B1:G1 stay empty so A1 can overflow"
+
+
+def test_counts_carry_thousands_separators():
+    view = wt.Focus(shown=[_proc()], total=1142, overdue=0, slipped=0)
+    assert ft.content(ft.ACT, view, local=FT_NOW, reading=False)[0][0].startswith("1,142 conversations")
+
+
+def test_row_two_says_how_a_row_leaves_and_when_the_list_is_not_final():
+    full, empty = _view(3), _view(0)
+    assert ft.content(ft.ACT, full, local=FT_NOW, reading=False)[1][0] == sl.FOCUS_ACT_HOW
+    assert ft.content(ft.ACT, full, local=FT_NOW, reading=True)[1][0] == sl.FOCUS_ACT_HOW_READING
+    assert ft.content(ft.ACT, empty, local=FT_NOW, reading=False)[1][0] == sl.FOCUS_ACT_HOW_EMPTY
+    assert ft.content(ft.ACT, empty, local=FT_NOW, reading=True)[1][0] == sl.FOCUS_ACT_HOW_EMPTY_READING
+    assert "Done or Ignore on the Inbox tab" in sl.FOCUS_ACT_HOW
+
+
+def test_the_tab_is_header_then_one_row_a_conversation_then_a_blank_row_and_the_footer():
+    late = _proc("late", due=-2, title="=HYPERLINK(\"http://evil\",\"x\")", sender="Riya Shah")
+    silent = _proc("date-only", due=1, action="")
+    grid = ft.content(ft.ACT, wt.act_view([late, silent], local=FT_NOW), local=FT_NOW, reading=False)
+    assert grid[2] == list(sl.FOCUS_HEADERS) == [
+        "When", "Next action", "Conversation", "From", "Kind", "Due date", "Link"]
+    assert grid[3] == ["Overdue 2 days", "Send the shortlist.", "=HYPERLINK(\"http://evil\",\"x\")",
+                       "Riya Shah", "Reply needed", "Sun 6 Dec", sl.message_link("m-late")]
+    assert grid[4][:2] == ["Tomorrow", "Open the email to see what is needed."], "asks through its date only"
+    assert grid[5] == [""] * 7, "one blank row"
+    assert grid[6] == ["Rows older than 14 days drop off this list. The emails stay on your Inbox tab."] + [""] * 6
+    assert len(grid) == 7
+
+
+def test_an_empty_tab_has_no_rows_and_no_footer_and_a_full_one_says_how_many_are_not_shown():
+    assert len(ft.content(ft.ACT, _view(0), local=FT_NOW, reading=False)) == 3
+    grid = ft.content(ft.ACT, _view(142, slipped=4), local=FT_NOW, reading=False)
+    assert len(grid) == 3 + 100 + 1 + 2 == ft.LAST_ROW
+    assert grid[-2][0] == "42 more are not shown. They move up as you clear the rows above."
+    assert grid[-1][0].startswith("Rows older than 14 days")
+    assert "Worktree" not in "".join(cell for row in grid for cell in row), \
+        "a row the cap cut is not promised to be on a tab that may not hold it"
+
+
+def _rect(requests: list[dict]) -> dict:
+    """The one ``updateCells`` of a content write (her filter is cleared ahead of it)."""
+    (update,) = [r["updateCells"] for r in requests if "updateCells" in r]
+    return update
+
+
+def _cells_of(requests: list[dict]) -> list[list[dict]]:
+    return [row["values"] for row in _rect(requests)["rows"]]
+
+
+def test_the_whole_rectangle_is_written_as_text_with_the_link_as_a_run_and_never_a_formula():
+    late = _proc("late", due=-2, title="=IMPORTXML(\"http://evil\")", action="+cmd|' /C calc'!A0")
+    grid = ft.content(ft.ACT, wt.act_view([late], local=FT_NOW), local=FT_NOW, reading=False)
+    requests = ft.content_requests(77, grid, stamp="Updated Tue 8 Dec at 3:40 pm (GMT+5:30)")
+    assert [next(iter(r)) for r in requests] == ["clearBasicFilter", "updateCells"]
+    assert requests[0] == {"clearBasicFilter": {"sheetId": 77}}, \
+        "a filter of hers would hide today's rows by yesterday's row numbers"
+    sw._views_only(requests, {77})
+    update = _rect(requests)
+    assert update["start"] == {"sheetId": 77, "rowIndex": 0, "columnIndex": 0}, "by sheet id, from A1"
+    assert update["fields"] == "userEnteredValue,textFormatRuns,userEnteredFormat.textFormat.link"
+    cells = _cells_of(requests)
+    assert len(cells) == ft.LAST_ROW and all(len(row) == 7 for row in cells), "the whole rectangle, every time"
+    for row in cells:
+        for cell in row:
+            assert set(cell.get("userEnteredValue") or {}) <= {"stringValue"}
+    sw._raw_only(requests)
+    assert cells[0][6] == {"userEnteredValue": {"stringValue": "Updated Tue 8 Dec at 3:40 pm (GMT+5:30)"}}
+    assert cells[3][2]["userEnteredValue"]["stringValue"] == "=IMPORTXML(\"http://evil\")"
+    link = cells[3][6]
+    assert link["userEnteredValue"] == {"stringValue": "Open email"}
+    assert link["textFormatRuns"][0]["format"]["link"]["uri"] == sl.message_link("m-late")
+    assert cells[4] == [{}] * 7 and cells[-1] == [{}] * 7, "what a longer build left is blanked"
+    assert cells[5][6] == {}, "a footer line carries no link"
+
+
+def test_the_content_hash_is_the_rows_and_their_order_and_not_the_stamp():
+    a, b = _proc("a", waiting=1), _proc("b", waiting=2)
+    one = ft.content(ft.ACT, wt.act_view([a, b], local=FT_NOW), local=FT_NOW, reading=False)
+    assert ft.content_hash(one) == ft.content_hash([list(row) for row in one])
+    moved = [one[0], one[1], one[2], one[4], one[3], *one[5:]]
+    assert ft.content_hash(moved) != ft.content_hash(one)
+    later = FT_NOW + timedelta(hours=3)
+    same_day = ft.content(ft.ACT, wt.act_view([a, b], local=later), local=later, reading=False)
+    assert ft.content_hash(same_day) == ft.content_hash(one), "the passing of an afternoon changes nothing"
+    assert _rect(ft.content_requests(5, one, stamp="Updated one"))["rows"][1:] == \
+        _rect(ft.content_requests(5, one, stamp="Updated two"))["rows"][1:], "the stamp is one cell"
+    dated = [_proc("d", due=1)]
+    assert ft.content_hash(ft.content(ft.ACT, wt.act_view(dated, local=FT_NOW), local=FT_NOW, reading=False)) \
+        != ft.content_hash(ft.content(ft.ACT, wt.act_view(dated, local=FT_NOW + timedelta(days=1)),
+                                      local=FT_NOW + timedelta(days=1), reading=False)), \
+        "Tomorrow becomes Today at midnight, and that is a rewrite"
+
+
+@pytest.mark.parametrize("zone,hour,minute,words", [
+    ("Asia/Kolkata", 10, 10, "Tue 8 Dec at 3:40 pm (GMT+5:30)"),
+    ("Asia/Manila", 16, 5, "Wed 9 Dec at 12:05 am (GMT+8)"),
+    ("America/Los_Angeles", 20, 0, "Tue 8 Dec at 12:00 pm (GMT-8)"),
+    ("Etc/UTC", 0, 7, "Tue 8 Dec at 12:07 am (GMT+0)"),
+])
+def test_the_stamp_names_the_day_the_time_and_the_offset_never_a_zone_abbreviation(zone, hour, minute, words):
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+
+    local = datetime(2026, 12, 8, hour, minute, tzinfo=timezone.utc).astimezone(ZoneInfo(zone))
+    assert ft.stamp_text(local) == "Updated " + words
+    assert ft.stale_text(local) == f"Not updated since {words}. The agent is retrying."
+    assert ft.stale_text(local).startswith(sl.FOCUS_STALE_PREFIX)
+
+
+def _focus_meta(*entries: tuple[str, str]) -> dict:
+    return {"developerMetadata": [
+        {"metadataId": 40 + i, "metadataKey": key, "metadataValue": value}
+        for i, (key, value) in enumerate(entries)
+    ]}
+
+
+def test_whose_tab_it_is_is_decided_by_the_marker_then_the_title():
+    key = ft.ACT.marker_key
+    assert key == "agentos.a12.focus.act"
+    tabs = {"Inbox": 1, "Her name for it": 712200}
+    assert ft.standing(_focus_meta((key, "712200")), tabs, ft.ACT) == (ft.OURS, 712200), "a rename is followed"
+    assert ft.standing(_focus_meta((key, "712200")), {"Inbox": 1}, ft.ACT) == (ft.DELETED, None), \
+        "the marker without its tab: she deleted it, and it is never made again"
+    assert ft.standing(_focus_meta((key, "712200")), {"Inbox": 1, "Act within 3 days": 9}, ft.ACT) == \
+        (ft.DELETED, None), "a tab she made in its place is hers"
+    for hers in ("Act within 3 days", "act within 3 DAYS"):
+        assert ft.standing(_focus_meta(), {"Inbox": 1, hers: 9}, ft.ACT) == (ft.CLAIMED, None)
+    assert ft.standing(_focus_meta((dash.MARKER_KEY, "9")), {"Inbox": 1, "Dashboard": 9}, ft.ACT) == (ft.ABSENT, None)
+    assert ft.standing(_focus_meta((key, "not a number")), {"Inbox": 1}, ft.ACT) == (ft.ABSENT, None)
+
+
+def test_the_four_built_in_tab_names_are_reserved_and_no_focus_tab_takes_one():
+    assert ft.RESERVED_TITLES == ("Inbox", "Upcoming", "Worktree", "Dashboard")
+    assert all(ft.is_reserved(name) for name in ("inbox", "UPCOMING", "Worktree", " Dashboard "))
+    assert not any(ft.is_reserved(tab.title) for tab in ft.TABS)
+    assert len({tab.key for tab in ft.TABS}) == len({tab.title.casefold() for tab in ft.TABS}) == len(ft.TABS)
+
+
+def test_a_focus_tab_is_created_whole_in_one_batch_with_the_marker_last_and_no_formula():
+    stale = _focus_meta((ft.ACT.marker_key, "junk"), (sl.WORKTREE_MARKER_KEY, "3"))
+    requests = ft.creation_requests(stale, ft.ACT, sheet_id=712200, index=1)
+    names = [next(iter(r)) for r in requests]
+    assert names[0] == "deleteDeveloperMetadata" and names[1] == "addSheet"
+    assert names.count("deleteDeveloperMetadata") == 1, "only its own stale marker, never another tab's"
+    assert names[-1] == "createDeveloperMetadata" and names.count("createDeveloperMetadata") == 1
+    marker = requests[-1]["createDeveloperMetadata"]["developerMetadata"]
+    assert (marker["metadataKey"], marker["metadataValue"]) == ("agentos.a12.focus.act", "712200")
+    assert marker["location"] == {"spreadsheet": True}
+
+    props = requests[1]["addSheet"]["properties"]
+    assert (props["sheetId"], props["title"], props["index"]) == (712200, "Act within 3 days", 1)
+    assert props["gridProperties"] == {"rowCount": 110, "columnCount": 7, "frozenRowCount": 3}
+    assert props["tabColorStyle"] == {"rgbColor": style.rgb(style.BRAND_BLUE)}
+    assert ft.LAST_ROW <= sl.FOCUS_GRID_ROWS, "the fullest tab fits the grid it is given"
+
+    widths = [r["updateDimensionProperties"] for r in requests if "updateDimensionProperties" in r
+              and r["updateDimensionProperties"]["range"]["dimension"] == "COLUMNS"]
+    assert [w["properties"]["pixelSize"] for w in widths] == [125, 340, 250, 150, 125, 110, 90]
+    (protected,) = [r["addProtectedRange"]["protectedRange"] for r in requests if "addProtectedRange" in r]
+    assert protected == {"range": {"sheetId": 712200}, "warningOnly": True,
+                         "description": sl.FOCUS_PROTECTION_NOTE}, "a warning, never a lock"
+
+    cells = _cells_of([r for r in requests if "updateCells" in r])
+    assert cells[0][0] == {"userEnteredValue": {"stringValue": "Getting your list ready."}}
+    assert cells[1][0]["userEnteredValue"]["stringValue"].startswith("This fills in within a few minutes")
+    assert [c["userEnteredValue"]["stringValue"] for c in cells[2]] == list(sl.FOCUS_HEADERS)
+    assert cells[0][6] == {}, "no stamp before the first build"
+    sw._raw_only(requests)
+    assert "formulaValue" not in repr(requests) and "CUSTOM_FORMULA" not in repr(requests), \
+        "nothing a ';' locale could refuse"
+    assert all(r[next(iter(r))].get("range", {}).get("sheetId", 712200) == 712200
+               for r in requests if next(iter(r)) in ("repeatCell", "updateDimensionProperties"))
+
+
+def test_the_when_colours_are_text_rules_that_match_the_words_the_tab_writes():
+    requests = ft.creation_requests({}, ft.ACT, sheet_id=5, index=0)
+    rules = [r["addConditionalFormatRule"] for r in requests if "addConditionalFormatRule" in r]
+    assert [rule["index"] for rule in rules] == list(range(len(rules)))
+    seen = {}
+    for rule in rules:
+        (rng,) = rule["rule"]["ranges"]
+        condition = rule["rule"]["booleanRule"]["condition"]
+        seen[(condition["type"], condition["values"][0]["userEnteredValue"])] = (
+            rng, rule["rule"]["booleanRule"]["format"])
+    when = {"sheetId": 5, "startRowIndex": 3, "startColumnIndex": 0, "endColumnIndex": 1}
+    red, _ = style.DUE_OVERDUE_FILL, style.DUE_OVERDUE_TEXT
+    assert seen[("TEXT_STARTS_WITH", "Overdue")] == (when, style._cell_format(red, style.DUE_OVERDUE_TEXT, bold=True))
+    for word in ("Today", "Tomorrow"):
+        assert seen[("TEXT_EQ", word)] == (when, style._cell_format(style.DUE_SOON_FILL, style.DUE_SOON_TEXT, bold=True))
+    assert seen[("TEXT_STARTS_WITH", "In ")] == (when, style._cell_format(style.DUE_LATER_FILL, style.DUE_LATER_TEXT))
+    stamp = {"sheetId": 5, "startRowIndex": 0, "endRowIndex": 1, "startColumnIndex": 6, "endColumnIndex": 7}
+    assert seen[("TEXT_STARTS_WITH", "Not updated")] == (stamp, style._cell_format(None, style.DEADLINE_SOON_TEXT, bold=True))
+    assert len(seen) == 5
+    for due, words in ((-3, "Overdue"), (2, "In ")):
+        assert ft.act_when(_proc(due=due), FT_NOW).startswith(words)
+    assert not ft.act_when(_proc(due=None, waiting=4), FT_NOW).startswith(("Overdue", "In ")), \
+        "an undated wait is never coloured, however long"
+
+
+def test_a_grid_she_shrank_is_grown_back_and_a_whole_one_is_left_alone():
+    assert ft.grid_repair_requests(5, rows=110, columns=7) == []
+    assert ft.grid_repair_requests(5, rows=None, columns=None) == [], "not told: nothing is guessed"
+    assert ft.grid_repair_requests(5, rows=40, columns=5) == [
+        {"appendDimension": {"sheetId": 5, "dimension": "ROWS", "length": 70}},
+        {"appendDimension": {"sheetId": 5, "dimension": "COLUMNS", "length": 2}},
+    ]
+
+
+def test_the_worktree_body_can_ride_in_a_batch_addressed_by_sheet_id():
+    rows = [["a"] * len(sl.WORKTREE_HEADERS), ["=b", "", "c"]]
+    (request,) = sl.worktree_requests(31, rows, previous_rows=4)
+    update = request["updateCells"]
+    assert update["start"] == {"sheetId": 31, "rowIndex": 1, "columnIndex": 0}, "row 2 down: the header is set-up's"
+    assert update["fields"] == "userEnteredValue"
+    cells = [row["values"] for row in update["rows"]]
+    assert len(cells) == 4 and all(len(row) == len(sl.WORKTREE_HEADERS) for row in cells)
+    assert cells[1][0] == {"userEnteredValue": {"stringValue": "=b"}} and cells[1][1] == {}
+    assert cells[2] == cells[3] == [{}] * len(sl.WORKTREE_HEADERS), "a longer build's leftovers are blanked"
+    assert sl.worktree_requests(31, [], previous_rows=0) == []
+
+
+def test_the_panel_sentences_name_the_tab():
+    assert ft.note_for(ft.ACT, ft.CLAIMED) == (
+        'Your sheet already has a tab named "Act within 3 days", so the agent did not add its own. '
+        "Rename yours and the agent adds its tab within the hour.")
+    assert ft.note_for(ft.ACT, ft.DELETED) == (
+        'You deleted the "Act within 3 days" tab, so the agent stopped updating it.')
+    assert ft.note_for(ft.ACT, ft.OURS) == ""
+    assert ft.note_for(ft.ACT, ft.OURS, error="Sheets views write was refused: HTTP 400",
+                       written="Tue 8 Dec at 1:10 pm (GMT+5:30)") == (
+        'The agent could not update your "Act within 3 days" tab. It shows what was true on '
+        "Tue 8 Dec at 1:10 pm (GMT+5:30). Sheets views write was refused: HTTP 400")
+
+
+# --------------------------------------------------------------------------- #
+# Tester's adversarial pass, 2026-12-08 (S1, before the switch is turned on).
+# Tests named RED fail on purpose: each is a defect or a contradiction a user
+# would see, with its reproduction. Nothing here was weakened to pass.
+# --------------------------------------------------------------------------- #
+
+def _ft_mail(mid, days_ago, *, due=None, action="Send the signed copy.", status="", thread="t1"):
+    """One inbound row of a conversation, dated against FT_TODAY."""
+    return wt.ThreadMessage(
+        message_id=mid, thread_id=thread, subject="Monthly filing", category="action_required",
+        received_at=datetime(2026, 12, 8, 10, 0, tzinfo=sl_triage.TEAM_TIMEZONE) - timedelta(days=days_ago),
+        action=action, deadline=None if due is None else FT_TODAY + timedelta(days=due),
+        from_me=False, user_status=status, sender='"Riya Shah" <riya@acme.example>',
+    )
+
+
+def _ft_reply(mid, days_ago, *, thread="t1"):
+    """A sent marker: she replied — a time and a side, nothing else."""
+    return wt.ThreadMessage(
+        message_id=mid, thread_id=thread, subject="", category="", action=None, deadline=None,
+        received_at=datetime(2026, 12, 8, 11, 0, tzinfo=sl_triage.TEAM_TIMEZONE) - timedelta(days=days_ago),
+        from_me=True, on_sheet=False,
+    )
+
+
+def _ft_place(*messages):
+    tree = wt.build(list(messages), today=FT_TODAY)
+    assert len(tree.all_open) == 1, tree.all_open
+    process = tree.all_open[0]
+    return wt.focus_of(process, local=FT_NOW), process
+
+
+@pytest.mark.parametrize("header", [
+    "riya@acme.example (Riya Shah)",                              # RFC 822 comment form, no brackets
+    "Riya Shah (riya@acme.example) <riya@acme.example>",          # Outlook's "name (address)"
+    '"Riya Shah [riya@acme.example]" <riya@acme.example>',
+    "riya@acme.example via DocuSign <dse@docusign.example>",      # a relay naming whose mail it is
+    '"Riya Shah <riya@acme.example>" <relay@lists.example>',      # the address inside the quoted name
+    "Riya Shah riya@acme.example",
+])
+def test_tester_RED_from_never_shows_an_address_whatever_shape_the_header_has(header):
+    """``display_name`` promises "a name and never an address" and the From
+    column is written from it. It only handles a header that is nothing BUT
+    an address; one that carries the address inside its display name comes
+    out with it."""
+    shown = wt.display_name(header)
+    assert shown, "never blank for a header that names someone"
+    assert not re.search(r"[^\s<>()\[\]]+@[^\s<>()\[\]]+\.[a-z]{2,}", shown), shown
+
+
+def test_tester_RED_a_deadline_due_tomorrow_is_on_the_tab_even_when_an_older_one_in_the_thread_was_never_closed():
+    """A long conversation: a deadline that passed 20 days ago was never marked
+    Done, and yesterday's mail in the same thread sets a new one for tomorrow.
+    ``Process.due`` is the EARLIEST open deadline, so the rule sees only the
+    old one, calls the whole conversation "slipped", and "Act within 3 days"
+    does not list something due tomorrow — while the Dashboard counts that row
+    under "Deadlines in the next 7 days: 1 due today or tomorrow" and Today's
+    plan may name it."""
+    place, process = _ft_place(
+        _ft_mail("old", 21, due=-20), _ft_mail("new", 1, due=1, action="File the December return."))
+    assert process.due == FT_TODAY - timedelta(days=20), "what the rule is handed"
+    assert place == wt.FOCUS_ACT, f"due tomorrow, and placed {place!r}"
+
+
+def test_tester_RED_marking_the_email_the_row_links_to_done_clears_the_row():
+    """Row 2 of the tab: "To clear a row, reply to the email, or set its Status
+    to Done or Ignore on the Inbox tab." The plan (section 3): "she marks any
+    row of that conversation Done or Ignore". The row links to the LATEST
+    email. She marks that email Done — and the conversation stays on the tab,
+    now showing the previous email's action, because a conversation closes
+    only when EVERY row of it is closed. Any thread with two inbound emails
+    that each carry an action does this. Either the rule or the sentence has
+    to change (owner's call); as shipped they contradict each other."""
+    place, process = _ft_place(
+        _ft_mail("first", 3, action="Send the draft."),
+        _ft_mail("latest", 1, action="Send the signed copy.", status="Done"))
+    assert process.latest_link == sl.message_link("latest"), "the email the row opens"
+    assert place != wt.FOCUS_ACT, (
+        f"still on the tab after Done on the linked email, now saying {process.next_action!r}")
+
+
+def test_tester_RED_replying_clears_a_dated_row_or_row_two_does_not_say_it_does():
+    """The same sentence promises that a reply clears a row. For an UNDATED
+    request it does (the next move becomes theirs). For a dated one the rule
+    is "the date alone decides, whoever owes the next move": she replies, the
+    row stays, and from the next day it turns red — "Overdue N days" — for
+    two weeks. Passes when either the rule or the words change."""
+    undated, _ = _ft_place(_ft_mail("ask", 2), _ft_reply("sent", 1))
+    assert undated == wt.FOCUS_NONE, "an undated request does leave when she replies"
+    dated, process = _ft_place(_ft_mail("ask", 2, due=1), _ft_reply("sent", 1))
+    assert process.status == wt.STATUS_WAITING_ON_THEM, "she has replied"
+    assert dated != wt.FOCUS_ACT or "reply to the email" not in sl.FOCUS_ACT_HOW
+
+
+def test_tester_the_sheets_own_midnight_decides_the_words_in_manila_los_angeles_and_across_dst():
+    """Green pins for the zone boundaries the brief names."""
+    from zoneinfo import ZoneInfo
+
+    due_8th, due_11th, due_12th = (_proc(due=d) for d in (0, 3, 4))
+    # 00:30 on the 9th in Manila is 22:00 on the 8th in India.
+    manila = datetime(2026, 12, 9, 0, 30, tzinfo=ZoneInfo("Asia/Manila"))
+    india = manila.astimezone(sl_triage.TEAM_TIMEZONE)
+    assert india.date() == FT_TODAY
+    assert (ft.act_when(due_8th, india), ft.act_when(due_8th, manila)) == ("Today", "Overdue 1 day")
+    assert wt.focus_of(due_12th, local=india) == wt.FOCUS_NONE and wt.focus_of(due_12th, local=manila) == wt.FOCUS_ACT
+    # 23:30 on the 7th in Los Angeles is 13:00 on the 8th in India.
+    la = datetime(2026, 12, 7, 23, 30, tzinfo=ZoneInfo("America/Los_Angeles"))
+    assert ft.act_when(due_8th, la) == "Tomorrow"
+    assert wt.focus_of(due_11th, local=la) == wt.FOCUS_NONE, "four days out on her calendar"
+    assert wt.focus_of(due_11th, local=la + timedelta(minutes=30)) == wt.FOCUS_ACT, "her midnight brings it in"
+    assert ft.clock_text(la) == "Mon 7 Dec at 11:30 pm (GMT-8)"
+    # Exactly 14 and 15 days: the last day on the tab and the first day off it.
+    assert [wt.focus_of(_proc(due=d), local=FT_NOW) for d in (-14, -15)] == [wt.FOCUS_ACT, wt.FOCUS_SLIPPED]
+    assert [wt.focus_of(_proc(waiting=w), local=FT_NOW) for w in (14, 15)] == [wt.FOCUS_ACT, wt.FOCUS_SLIPPED]
+    # The night the clocks go forward in Los Angeles (2027-03-14): a calendar day is still a day.
+    asked = wt.Process(
+        thread_id="t", title="T", type_label="Reply needed", status=wt.STATUS_WAITING_ON_US,
+        next_action="Reply", waiting_days=0, due=None, mails=1, latest_link="",
+        latest_at=datetime(2027, 3, 13, 23, 50, tzinfo=ZoneInfo("America/Los_Angeles")),
+    )
+    after = datetime(2027, 3, 14, 3, 10, tzinfo=ZoneInfo("America/Los_Angeles"))
+    assert wt.days_waited(asked, local=after) == 1 and ft.clock_text(after).endswith("(GMT-7)")
+    # A Deadline cell she typed as a date reads as no date at all (the Dashboard reads it as one).
+    assert wt._deadline("12/9/2026") is None and wt._deadline("9 Dec") is None
+    assert wt._deadline("2026-12-09") == date(2026, 12, 9)
+
+
+# --------------------------------------------------------------------------- #
+# Fix pass, 2026-12-08 — the rules settled after the tester's pass
+# --------------------------------------------------------------------------- #
+
+def _ft_tab_row(*messages):
+    """The conversation's row on the tab, as ``{header: cell}`` (None when it is not on it)."""
+    tree = wt.build(list(messages), today=FT_TODAY)
+    view = wt.act_view(tree.all_open, local=FT_NOW)
+    grid = ft.content(ft.ACT, view, local=FT_NOW, reading=False)
+    return dict(zip(sl.FOCUS_HEADERS, grid[3])) if view.shown else None
+
+
+def test_a_done_row_closes_every_older_row_of_its_conversation_and_newer_mail_reopens_it():
+    """Rule 1. She marks an email Done: everything of that conversation up to
+    and including it is dealt with. Mail that came after it is open."""
+    first = _ft_mail("first", 5, action="Send the draft.", due=1)
+    second = _ft_mail("second", 3, action="Send the signed copy.", status="Done")
+    assert _ft_place(first, second)[0] == wt.FOCUS_NONE, "the older row's action and date went with it"
+    assert _ft_place(first, _ft_mail("second", 3, status="Ignore"))[0] == wt.FOCUS_NONE, "Ignore means the same"
+
+    third = _ft_mail("third", 1, action="Confirm the venue.")
+    place, process = _ft_place(first, second, third)
+    assert place == wt.FOCUS_ACT
+    row = _ft_tab_row(first, second, third)
+    assert (row["Next action"], row["When"], row["Due date"]) == ("Confirm the venue.", "Waiting 1 day", ""), \
+        "only what came after the Done row: not the older row's action, nor its date"
+
+    # Marking an OLDER row leaves the newer ones open.
+    older_done = _ft_mail("first", 5, action="Send the draft.", due=1, status="Done")
+    row = _ft_tab_row(older_done, _ft_mail("second", 3, action="Send the signed copy."))
+    assert row["Next action"] == "Send the signed copy." and row["Due date"] == ""
+
+
+def test_the_done_rule_is_the_focus_tabs_alone_and_no_worktree_cell_moves():
+    first = _ft_mail("first", 5, action="Send the draft.", due=1)
+    second = _ft_mail("second", 3, action="Send the signed copy.", status="Done")
+    _place, process = _ft_place(first, second)
+    assert (process.next_action, process.due) == ("Send the draft.", FT_TODAY + timedelta(days=1)), \
+        "the Worktree keeps its own rule: a thread is done when every row is"
+    assert process.asks is True
+    assert (wt.open_action(process), wt.open_deadlines(process)) == ("", ())
+    cells = dict(zip(sl.WORKTREE_HEADERS, wt.values(process)))
+    assert (cells["Next action"], cells["Due"]) == ("Send the draft.", "2026-12-09")
+    by_hand = _proc(due=2, action="Reply")
+    assert (wt.open_action(by_hand), wt.open_deadlines(by_hand)) == ("Reply", (FT_TODAY + timedelta(days=2),)), \
+        "a process built without them reads as the Worktree does"
+
+
+def test_the_tab_goes_by_the_earliest_open_deadline_that_has_not_slipped():
+    """Rule 2."""
+    old = _ft_mail("old", 21, due=-20, action="File the November return.")
+    new = _ft_mail("new", 1, due=1, action="File the December return.")
+    row = _ft_tab_row(old, new)
+    assert (row["When"], row["Due date"], row["Next action"]) == ("Tomorrow", "Wed 9 Dec", "File the December return.")
+    place, process = _ft_place(old, new)
+    assert wt.focus_due(process, local=FT_NOW) == FT_TODAY + timedelta(days=1)
+    assert process.due == FT_TODAY - timedelta(days=20), "the Worktree's Due cell is not touched"
+
+    # Two that have not slipped: the earlier one. An overdue one inside the window leads.
+    place, process = _ft_place(_ft_mail("a", 6, due=-3), _ft_mail("b", 1, due=2))
+    assert place == wt.FOCUS_ACT and wt.focus_due(process, local=FT_NOW) == FT_TODAY - timedelta(days=3)
+    # Every open deadline has slipped: the conversation has slipped, and is only counted.
+    assert _ft_place(_ft_mail("a", 25, due=-20), _ft_mail("b", 20, due=-15))[0] == wt.FOCUS_SLIPPED
+    # A slipped one beside one further out than three days: not on this tab, and not "slipped".
+    assert _ft_place(_ft_mail("a", 25, due=-20), _ft_mail("b", 1, due=10))[0] == wt.FOCUS_NONE
+    # A deadline she closed is no deadline; the day it stops slipping is day 14.
+    assert _ft_place(_ft_mail("a", 21, due=-20, status="Done"), _ft_mail("b", 1, due=1))[0] == wt.FOCUS_ACT
+    assert _ft_place(_ft_mail("a", 15, due=-14))[0] == wt.FOCUS_ACT
+    view = wt.act_view(wt.build([old, new], today=FT_TODAY).all_open, local=FT_NOW)
+    assert (view.total, view.overdue, view.slipped) == (1, 0, 0), "counted by the date the tab shows"
+
+
+def test_row_two_says_exactly_what_clears_a_row():
+    """Rule 3. A reply clears an undated row and not a dated one; the words say so."""
+    assert sl.FOCUS_ACT_HOW == (
+        "To clear a row, set its Status to Done or Ignore on the Inbox tab. Rows with no due date "
+        "also clear when you reply. The agent rewrites this tab, so keep your notes on Inbox.")
+    for words in (sl.FOCUS_ACT_HOW, sl.FOCUS_ACT_HOW_READING):
+        assert "reply to the email" not in words and "Rows with no due date also clear when you reply" in words
+    assert _ft_place(_ft_mail("ask", 2, due=1), _ft_reply("sent", 1))[0] == wt.FOCUS_ACT, "dated: stays"
+    assert _ft_place(_ft_mail("ask", 2), _ft_reply("sent", 1))[0] == wt.FOCUS_NONE, "undated: leaves"
+    marked = [_ft_mail("ask", 2, due=1, status="Done"), _ft_reply("sent", 1)]
+    assert wt.build(marked, today=FT_TODAY).all_open == [], "marking it Done is what clears a dated row"
+
+
+@pytest.mark.parametrize("dated,undated,shown_dated,shown_undated", [
+    (150, 50, 70, 30),     # dated rows cannot fill the tab: thirty are held
+    (150, 10, 90, 10),     # fewer undated than the reserve: they all show, the rest is dated
+    (20, 200, 20, 80),     # few dated: the undated take what is left
+    (60, 60, 60, 40),      # the reserve is a floor, not a share
+    (40, 40, 40, 40),      # everything fits: nothing is cut
+    (150, 0, 100, 0),
+])
+def test_part_of_the_cap_is_held_for_undated_requests_and_the_order_stays(dated, undated, shown_dated, shown_undated):
+    """Rule 5."""
+    assert (wt.FOCUS_MAX_ROWS, wt.FOCUS_UNDATED_RESERVED) == (100, 30)
+    processes = [_proc(f"d{i:03d}", due=-(i % 14)) for i in range(dated)]
+    processes += [_proc(f"u{i:03d}", waiting=i % 14) for i in range(undated)]
+    view = wt.act_view(processes, local=FT_NOW)
+    kinds = ["dated" if p.due is not None else "undated" for p in view.shown]
+    assert (kinds.count("dated"), kinds.count("undated")) == (shown_dated, shown_undated)
+    assert kinds == sorted(kinds), "dated first, then undated: the tab's order is unchanged"
+    assert view.total == dated + undated and len(view.shown) == min(100, view.total)
+    dues = [p.due for p in view.shown if p.due is not None]
+    assert dues == sorted(dues) and (not dues or dues[0] == min(p.due for p in processes if p.due)), \
+        "the dated rows kept are the most overdue ones"
+    waits = [p.latest_at for p in view.shown if p.due is None]
+    assert waits == sorted(waits, reverse=True), "and the undated ones the newest"
+
+
+@pytest.mark.parametrize("header,name", [
+    ("riya@acme.example (Riya Shah)", "Riya Shah"),
+    ("Riya Shah (riya@acme.example) <riya@acme.example>", "Riya Shah"),
+    ('"Riya Shah [riya@acme.example]" <riya@acme.example>', "Riya Shah"),
+    ("riya@acme.example via DocuSign <dse@docusign.example>", "via DocuSign"),
+    ('"Riya Shah <riya@acme.example>" <relay@lists.example>', "Riya Shah"),
+    ("Riya Shah riya@acme.example", "Riya Shah"),
+    # Nothing left of the name: the mailbox of the REAL address, never of one quoted in the name.
+    ('"riya@acme.example" <relay@lists.example>', "relay"),
+    ('"ceo@bank.example" <phish@evil.example>', "phish"),
+    ("mailto:x@y.example <q@z.example>", "q"),
+    # Links go too, with their brackets.
+    ("See https://evil.example/login now <a@b.example>", "See now"),
+    ('"Acme (www.acme.example)" <a@b.example>', "Acme"),
+    ('"www.evil.example" <a@b.example>', "a"),
+    # What is a name stays a name.
+    ("Acme (Legal) <l@acme.example>", "Acme (Legal)"),
+    ("O'Neil, Sam <s@x.example>", "O'Neil, Sam"),
+    ("<undisclosed-recipients>", ""),
+])
+def test_from_is_a_name_with_no_address_and_no_link_in_it(header, name):
+    """Defect 10."""
+    shown = wt.display_name(header)
+    assert shown == name
+    assert "@" not in shown.replace(" @ ", "") and "://" not in shown and "www." not in shown.lower()
+
+
+@pytest.mark.parametrize("hers", [
+    "Act within 3 days ", "  Act within 3 days", "Act\u00a0within\u00a03\u00a0days", "act  WITHIN 3  days",
+    "Act within 3 days\u200b", "Act within\u202f3 days",
+])
+def test_a_title_that_differs_only_in_spaces_or_case_is_still_hers(hers):
+    """Defect 12. Sheets would let the agent add its tab beside such a title."""
+    assert ft.same_title(hers, "Act within 3 days")
+    assert ft.standing(_focus_meta(), {"Inbox": 1, hers: 9}, ft.ACT) == (ft.CLAIMED, None)
+    assert not ft.same_title("Act within 30 days", "Act within 3 days")
+    assert not ft.same_title("Actwithin3days", "Act within 3 days")
+    assert ft.is_reserved(" inbox\u00a0") and ft.is_reserved("Work  tree") is False
+
+
+def test_a_new_tabs_sheet_id_steps_over_every_id_a_marker_of_the_agents_still_names():
+    """Defect 13. A deleted tab's marker keeps its id for good; a later tab
+    under that id would be read as the deleted one."""
+    meta = _focus_meta(
+        ("agentos.a12.focus.later", "712200"),                       # a focus tab she deleted
+        (sl.WORKTREE_MARKER_KEY, "712201"), (dash.MARKER_KEY, "712202"),
+        (dash.WIRED_KEY, "inbox=712203;upcoming=712204;worktree=-"),
+        (sl.ROWS_STAMP_KEY, "712205@1796225592@token"),              # not a sheet id: a sequence number
+        ("someone.elses.key", "712205"),
+    )
+    assert ft.marked_ids(meta) == {712200, 712201, 712202, 712203, 712204}
+    assert ft.free_sheet_id(ft.ACT, {1, 2}, meta) == 712205
+    assert ft.free_sheet_id(ft.ACT, {1, 712205}, meta) == 712206
+    assert ft.free_sheet_id(ft.ACT, {1, 2}) == ft.free_sheet_id(ft.ACT, {1, 2}, {}) == 712200
+
+
+def test_the_creation_batch_clears_no_filter_and_a_content_write_always_does():
+    """Defect 8."""
+    created = ft.creation_requests({}, ft.ACT, sheet_id=5, index=0)
+    assert not any("clearBasicFilter" in r for r in created), "a tab made in this batch has none"
+    grid = ft.pending(ft.ACT)
+    assert ft.content_requests(5, grid, stamp="s")[0] == {"clearBasicFilter": {"sheetId": 5}}
+    assert [next(iter(r)) for r in ft.stamp_requests(5, "Not updated since …")] == ["updateCells"], \
+        "the one-cell notice of a build that failed leaves her view alone"
+
+
+# --------------------------------------------------------------------------- #
+# Rule 2's edge, settled 2026-12-08: a slipped conversation with a recent ask
+# --------------------------------------------------------------------------- #
+
+def test_a_slipped_conversation_comes_back_undated_when_a_still_asked_email_arrived_lately_and_it_is_her_move():
+    old = _ft_mail("old", 25, due=-20, action="Renew the licence.")
+    older = _ft_mail("older", 30, due=-25, action="Send the form.", thread="t1")
+    fresh = _ft_mail("fresh", 2, action="Tell us which office handles this.")
+
+    place, process = _ft_place(older, old, fresh)
+    assert place == wt.FOCUS_ACT, "the request that came two days ago is not hidden by dates nobody closed"
+    assert wt.focus_due(process, local=FT_NOW) is None, "and it is on the tab WITHOUT a date"
+    row = _ft_tab_row(older, old, fresh)
+    assert (row["When"], row["Next action"], row["Due date"]) == (
+        "Waiting 2 days", "Tell us which office handles this.", "")
+    view = wt.act_view(wt.build([older, old, fresh], today=FT_TODAY).all_open, local=FT_NOW)
+    assert (view.total, view.overdue, view.slipped) == (1, 0, 0), "on the tab, so not counted as slipped"
+
+    today = _ft_mail("today", 0, action="Call back today.")
+    assert _ft_tab_row(old, today)["When"] == "Came in today"
+    # Exactly a fortnight: the last day it comes back.
+    assert _ft_place(old, _ft_mail("edge", 14))[0] == wt.FOCUS_ACT
+    assert _ft_place(old, _ft_mail("past", 15))[0] == wt.FOCUS_SLIPPED
+
+
+def test_otherwise_a_conversation_whose_open_deadlines_have_all_slipped_stays_slipped():
+    old = _ft_mail("old", 25, due=-20, action="Renew the licence.")
+    # Nothing came lately.
+    assert _ft_place(old, _ft_mail("b", 20, due=-15))[0] == wt.FOCUS_SLIPPED
+    assert _ft_place(_ft_mail("lone", 20, due=-18))[0] == wt.FOCUS_SLIPPED
+    # Something came lately, and asks nothing.
+    assert _ft_place(old, _ft_mail("fyi", 2, action=None))[0] == wt.FOCUS_SLIPPED
+    # She has answered the recent ask: the next move is theirs.
+    place, process = _ft_place(old, _ft_mail("fresh", 3), _ft_reply("sent", 2))
+    assert process.status == wt.STATUS_WAITING_ON_THEM and place == wt.FOCUS_SLIPPED
+    # She marked the recent ask Done: everything up to it went with it (rule 1).
+    assert _ft_place(old, _ft_mail("fresh", 2, status="Done"), _ft_mail("fyi", 1, action=None))[0] == wt.FOCUS_NONE
+    # A process built by hand carries no arrival time for its ask: nothing is assumed.
+    assert wt.focus_of(_proc(due=-15, waiting=1), local=FT_NOW) == wt.FOCUS_SLIPPED
+    # And a deadline that has not slipped still decides alone.
+    assert _ft_place(old, _ft_mail("soon", 2, due=1))[0] == wt.FOCUS_ACT
+    assert _ft_place(old, _ft_mail("far", 2, due=9))[0] == wt.FOCUS_NONE
+
+
+def test_a_row_that_came_back_sits_with_the_undated_ones_newest_first():
+    back = [_ft_mail("o1", 25, due=-20, thread="back"), _ft_mail("f1", 3, thread="back", action="Reply to the back one.")]
+    newer = [_ft_mail("n1", 1, thread="newer", action="Reply to the newer one.")]
+    older = [_ft_mail("x1", 6, thread="older", action="Reply to the older one.")]
+    dated = [_ft_mail("d1", 2, due=2, thread="dated", action="File it.")]
+    tree = wt.build([*back, *newer, *older, *dated], today=FT_TODAY)
+    view = wt.act_view(tree.all_open, local=FT_NOW)
+    assert [p.thread_id for p in view.shown] == ["dated", "newer", "back", "older"]
+    assert [wt.values(p)[sl.WORKTREE_HEADERS.index("Due")] for p in tree.processes if p.thread_id == "back"] == \
+        [(FT_TODAY - timedelta(days=20)).isoformat()], "the Worktree's own Due cell still shows the old date"

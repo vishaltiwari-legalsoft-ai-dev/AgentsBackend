@@ -114,6 +114,8 @@ STATUS_CHASING = "Chasing"
 STATUS_OVERDUE_REPLY = "Overdue reply"
 #: Both alarms. These sort above everything and share the red row.
 CHASE_STATUSES = frozenset({STATUS_CHASING, STATUS_OVERDUE_REPLY})
+#: "Your move": the last message is not hers, so the next one is.
+YOUR_MOVE_STATUSES = frozenset({STATUS_WAITING_ON_US, STATUS_OVERDUE_REPLY})
 #: What "Waiting since" says for a thread whose last message came today; any
 #: other wait is a number of days. The Dashboard sorts on the cell, so it
 #: reads this word from here rather than keeping a copy.
@@ -127,6 +129,22 @@ MAX_PROCESSES = 200
 #: urgent, and fifty is more new conversations than either live inbox starts
 #: in a day.
 RECENT_RESERVED = 50
+
+#: The focus tabs (v2). "Act within 3 days" takes a due date from today
+#: through this many days ahead.
+ACT_WITHIN_DAYS = 3
+#: How long a request stays on that tab once it is late: a due date that
+#: passed this many days ago or less, or an undated request that has waited
+#: on her this long or less. Past it the conversation has "slipped": it leaves
+#: the tab, stays on the Worktree, and is only counted (owner decision D1).
+SLIPPED_AFTER_DAYS = 14
+#: The most conversations a focus tab lists. The true count is recorded and
+#: said on the tab either way.
+FOCUS_MAX_ROWS = 100
+#: Of those rows, how many are held for UNDATED requests that wait on her,
+#: when that many qualify. Dated rows lead the tab, and an inbox with a
+#: hundred passed dates would otherwise show nothing that came in this week.
+FOCUS_UNDATED_RESERVED = 30
 
 #: ``Re:``, ``Fwd:``, ``FW:``, ``RE[2]:``, ``Antwort:``, ``Re :`` … repeated.
 _REPLY_PREFIX = re.compile(
@@ -163,6 +181,67 @@ def email_address(header: str) -> str:
     return text.lower() if "@" in text else ""
 
 
+#: One run of characters with no space, bracket or quote in it.
+_ATOM = r"[^\s<>()\[\]{}\"',;“”‘’]+"
+#: Whatever brackets or quotes hug an address or a link inside a display name.
+_OPENERS, _CLOSERS = r"[(\[<{\"'“‘]*", r"[)\]>}\"'”’]*"
+_ADDRESS_LIKE = re.compile(_OPENERS + _ATOM + "@" + _ATOM + _CLOSERS)
+_URL_LIKE = re.compile(_OPENERS + r"(?:[a-z][a-z0-9+.-]*://|www\.)" + _ATOM + _CLOSERS, re.IGNORECASE)
+_A_BARE_ADDRESS = re.compile(_ATOM + "@" + _ATOM)
+_NAME_EDGES = " \t,;:|-–—\"'“”‘’"
+_NAME_WRAPPERS = (("(", ")"), ("[", "]"), ("{", "}"), ("<", ">"))
+
+
+def _tidy_name(name: str) -> str:
+    """What is left of a display name once addresses and links are out of
+    it: stray separators and quotes off the ends, a pair of brackets that
+    wraps the whole of it off, and a bracket left without its partner out."""
+    name = " ".join(name.split())
+    while True:
+        before = name
+        name = name.strip(_NAME_EDGES)
+        for opener, closer in _NAME_WRAPPERS:
+            if name.count(opener) != name.count(closer):
+                name = name.replace(opener, " ").replace(closer, " ")
+            elif len(name) >= 2 and name.startswith(opener) and name.endswith(closer) \
+                    and name.count(opener) == 1:
+                name = name[1:-1]
+            name = name.replace(opener + closer, " ")
+        name = " ".join(name.split())
+        if name == before:
+            return name
+
+
+def display_name(header: str) -> str:
+    """Who a ``From`` header says wrote, as a name — never an address and
+    never a link, whatever shape the header has.
+
+    The display name is everything before the bracketed address at the
+    header's end (:data:`_ANGLE_ADDRESS`), with every address-like and
+    link-like token taken out of it, the brackets or quotes around such a
+    token with it: ``Riya Shah (riya@acme.example)``, ``"Riya Shah
+    [riya@…]"``, ``riya@… (Riya Shah)`` and ``"Riya Shah <riya@…>" <relay@…>``
+    all read ``Riya Shah``.
+
+    When nothing is left — a bare address, or an address repeated as its own
+    name — it is the mailbox part before the ``@`` of the header's REAL
+    address (the bracketed one at the end; ``billing``), which is all the
+    header says about who it is. Never the mailbox of an address quoted
+    inside the display name: that is whatever the sender chose to type.
+    ``""`` only for a header that names nobody."""
+    text = " ".join(str(header or "").split())
+    real = _ANGLE_ADDRESS.search(text)
+    name = text[: real.start()] if real else text
+    name = _tidy_name(_ADDRESS_LIKE.sub(" ", _URL_LIKE.sub(" ", name)))
+    if name:
+        return name
+    address = real.group(1).strip() if real else ""
+    if not real:
+        bare = _A_BARE_ADDRESS.search(text)
+        address = bare.group(0) if bare else ""
+    return address.split("@", 1)[0].strip("<>").lower() if "@" in address else ""
+
+
 def sent_by(sender_header: str, connected_address: str) -> bool:
     """Did the connected mailbox itself send this? Address comparison only —
     a display name is not identity."""
@@ -192,6 +271,8 @@ class ThreadMessage:
     from_me: bool
     user_status: str = ""
     on_sheet: bool = True
+    #: The row's From cell, verbatim. "" for a sent marker, which has none.
+    sender: str = ""
 
     @property
     def closed(self) -> bool:
@@ -222,6 +303,24 @@ class Process:
     #: Date cell could not be read. Decides nothing on the row itself — only
     #: which processes are kept when there are too many (:func:`select`).
     latest_at: datetime | None = None
+    #: The other side, by name: who sent the latest message on the sheet that
+    #: she did not (:func:`display_name`). "" when nobody else wrote. On no
+    #: Worktree cell — the focus tabs' From column.
+    counterpart: str = ""
+    #: For the focus tabs only, and on no Worktree cell: what the conversation
+    #: still asks once a row she marked Done or Ignore is taken to close every
+    #: OLDER row of its thread with it (:func:`_still_asked`). The Worktree's
+    #: own ``next_action`` and ``due`` keep their rule — a thread is done only
+    #: when every row is. ``None`` on a process built by hand: the focus rules
+    #: then read ``next_action`` and ``due`` (:func:`open_action`,
+    #: :func:`open_deadlines`).
+    focus_action: str | None = None
+    #: Every deadline of those rows that is still open, earliest first.
+    focus_deadlines: tuple[date, ...] | None = None
+    #: When the email that ``focus_action`` is from arrived. ``None`` when
+    #: nothing is asked, or on a process built by hand — where nothing is
+    #: assumed about it.
+    focus_asked_at: datetime | None = None
 
     @property
     def chasing(self) -> bool:
@@ -385,11 +484,42 @@ def _latest_link(thread: list[ThreadMessage]) -> str:
     return ""
 
 
+def _counterpart(thread: list[ThreadMessage]) -> str:
+    for message in reversed(rows_of(thread)):  # newest first
+        if not message.from_me and str(message.sender or "").strip():
+            return display_name(message.sender)
+    return ""
+
+
+def _still_asked(thread: list[ThreadMessage]) -> list[ThreadMessage]:
+    """The messages of a thread that came AFTER the newest row she marked
+    Done or Ignore. For the focus tabs, marking a row closes every older row
+    of its conversation with it: the row she ticks is the latest email, and
+    she means "this is dealt with", not "this one email is". Mail that came
+    after it is open again."""
+    last_closed = max(
+        (index for index, message in enumerate(thread) if message.on_sheet and message.closed),
+        default=-1,
+    )
+    return thread[last_closed + 1:]
+
+
+def _asking(messages: list[ThreadMessage]) -> ThreadMessage | None:
+    """The newest of ``messages`` that carries an open action — the email a
+    focus tab's "Next action" is read from."""
+    for message in reversed(messages):  # newest first
+        if message.open_action:
+            return message
+    return None
+
+
 def describe(thread_id: str, thread: list[ThreadMessage], *, today: date) -> Process:
     """One thread's :class:`Process`. The caller has already decided the
     thread has a row and is neither noise nor closed."""
     last = thread[-1]
     waiting_days = _waiting_days(last, today=today)
+    asked = _still_asked(thread)
+    asking = _asking(asked)
     return Process(
         thread_id=thread_id,
         title=_title(thread),
@@ -401,6 +531,10 @@ def describe(thread_id: str, thread: list[ThreadMessage], *, today: date) -> Pro
         mails=len(thread),
         latest_link=_latest_link(thread),
         latest_at=last.received_at,
+        counterpart=_counterpart(thread),
+        focus_action=asking.open_action if asking is not None else "",
+        focus_deadlines=tuple(sorted({m.deadline for m in asked if m.deadline and not m.closed})),
+        focus_asked_at=asking.received_at if asking is not None else None,
     )
 
 
@@ -459,6 +593,163 @@ def build(messages: list[ThreadMessage], *, today: date) -> Worktree:
     return Worktree(
         processes=select(processes), total=len(processes),
         untagged=untagged, sent_used=sent_used, all_open=processes,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# The focus tabs — which open conversations need her now. Rules only.
+# --------------------------------------------------------------------------- #
+
+#: Where :func:`focus_of` puts a conversation.
+FOCUS_ACT = "act"
+FOCUS_SLIPPED = "slipped"
+FOCUS_NONE = ""
+
+
+def days_waited(process: Process, *, local: datetime) -> int:
+    """Whole days since the conversation's last message, counted on the
+    calendar ``local`` is in — the spreadsheet's own. The Worktree's
+    ``waiting_days`` counts the same wait on the team's calendar and is left
+    exactly as it is; for a sheet in another zone the two can differ by a
+    day. A last message whose time could not be read has waited 0 days, as
+    on the Worktree."""
+    if process.latest_at is None:
+        return 0
+    return max(0, (local.date() - process.latest_at.astimezone(local.tzinfo).date()).days)
+
+
+def open_action(process: Process) -> str:
+    """What the conversation still asks her to do, for the focus tabs: the
+    newest open action among the rows that came after the last one she marked
+    Done or Ignore (:attr:`Process.focus_action`)."""
+    return process.next_action if process.focus_action is None else process.focus_action
+
+
+def open_deadlines(process: Process) -> tuple[date, ...]:
+    """Every deadline of the conversation that is still open, for the focus
+    tabs, earliest first (:attr:`Process.focus_deadlines`)."""
+    if process.focus_deadlines is not None:
+        return process.focus_deadlines
+    return (process.due,) if process.due is not None else ()
+
+
+def focus_due(process: Process, *, local: datetime) -> date | None:
+    """The due date the focus tabs go by: the earliest open deadline that has
+    NOT slipped (passed :data:`SLIPPED_AFTER_DAYS` days ago or less, or still
+    ahead). A long conversation with a deadline nobody closed three weeks ago
+    and another for tomorrow is about tomorrow's. ``None`` when it has no
+    open deadline, or every one of them has slipped."""
+    today = local.date()
+    live = [due for due in open_deadlines(process) if (due - today).days >= -SLIPPED_AFTER_DAYS]
+    return min(live) if live else None
+
+
+def asked_lately(process: Process, *, local: datetime) -> bool:
+    """Did an email that still asks something of her arrive in this
+    conversation within the last :data:`SLIPPED_AFTER_DAYS` days of the
+    sheet's calendar, with the next move hers? What brings a conversation
+    whose dates have all slipped back onto the tab (:func:`focus_of`)."""
+    asked_at = process.focus_asked_at
+    if asked_at is None or not open_action(process) or process.status not in YOUR_MOVE_STATUSES:
+        return False
+    return (local.date() - asked_at.astimezone(local.tzinfo).date()).days <= SLIPPED_AFTER_DAYS
+
+
+def focus_of(process: Process, *, local: datetime) -> str:
+    """Where one open conversation stands for the focus tabs. The whole rule,
+    in one place:
+
+    It must still ask something of her — an open action or an open deadline
+    among the rows that came after the last one she marked Done or Ignore
+    (:func:`open_action`, :func:`open_deadlines`). An FYI nobody answered is
+    on no focus tab, and neither is a conversation whose latest email she has
+    marked. Then, **with an open due date**, the date alone decides, whoever
+    owes the next move — a reply does not clear a dated row; marking it does.
+    The date is the earliest open one that has not slipped (:func:`focus_due`):
+
+    * (a) today through :data:`ACT_WITHIN_DAYS` days ahead → ``act``;
+    * (b) passed :data:`SLIPPED_AFTER_DAYS` days ago or less → ``act``;
+    * every open due date passed longer ago than that → ``slipped`` — unless
+      an email that still asks something arrived in the conversation within
+      the last :data:`SLIPPED_AFTER_DAYS` days and the next move is hers
+      (:func:`asked_lately`): then it is back on the tab as an UNDATED row,
+      with that email's action and no due date. Dates nobody closed must not
+      hide a request that came this week;
+    * further ahead → neither (slice S2's "Long-term").
+
+    **Without one**, it is hers only when the next move is
+    (:data:`YOUR_MOVE_STATUSES`); a conversation the other side owes the next
+    move on (``Waiting on them`` / ``Chasing``) is on neither tab (decision
+    D4). Then:
+
+    * (c) waited :data:`SLIPPED_AFTER_DAYS` days or less → ``act``. Slice S2
+      adds here, and only here: "and the Sorter did not read it as later or
+      optional".
+    * waited longer → ``slipped``.
+
+    ``local`` is now in the SPREADSHEET's own zone: a due date is "today"
+    when the sheet's ``TODAY()`` says it is, and the wait is counted on the
+    same calendar (:func:`days_waited`), so the words on the tab never
+    contradict why a row is on it. Whose move it is stays the build's
+    (:attr:`Process.status`)."""
+    deadlines = open_deadlines(process)
+    if not (deadlines or open_action(process)):
+        return FOCUS_NONE
+    if deadlines:
+        due = focus_due(process, local=local)
+        if due is None:
+            return FOCUS_ACT if asked_lately(process, local=local) else FOCUS_SLIPPED
+        return FOCUS_ACT if (due - local.date()).days <= ACT_WITHIN_DAYS else FOCUS_NONE
+    if process.status not in YOUR_MOVE_STATUSES:
+        return FOCUS_NONE
+    waited = days_waited(process, local=local)
+    return FOCUS_ACT if waited <= SLIPPED_AFTER_DAYS else FOCUS_SLIPPED
+
+
+def _act_order(process: Process, due: date | None) -> tuple:
+    """Dated first, earliest date first — so the most overdue leads and the
+    soonest due follows — then the undated, newest mail first. ``due`` is the
+    date the tab goes by (:func:`focus_due`). The same tie-breakers as the
+    Worktree's, for the same reason: the same facts must produce
+    byte-identical rows."""
+    if due is not None:
+        return (0, due.toordinal(), 0, 0.0, process.title.lower(), process.thread_id)
+    return (1, 0, *process.recency_key())
+
+
+@dataclass(frozen=True)
+class Focus:
+    """One focus tab's build. ``shown`` is what fits :data:`FOCUS_MAX_ROWS`,
+    in the tab's order; the counts are of everything that qualifies."""
+
+    shown: list[Process]
+    total: int
+    #: Of ``total``, how many have a due date that has passed.
+    overdue: int = 0
+    #: Conversations that would be here had they not slipped. Counted only.
+    slipped: int = 0
+
+
+def act_view(processes: list[Process], *, local: datetime) -> Focus:
+    """ "Act within 3 days", from every open conversation of a build
+    (``Worktree.all_open`` — not just the rows the Worktree tab has room for).
+    ``local`` is now in the spreadsheet's own zone (:func:`focus_of`)."""
+    today = local.date()
+    places = [(focus_of(process, local=local), process) for process in processes]
+    acting = sorted(
+        ((process, focus_due(process, local=local)) for place, process in places if place == FOCUS_ACT),
+        key=lambda pair: _act_order(*pair),
+    )
+    dated = [process for process, due in acting if due is not None]
+    undated = [process for process, due in acting if due is None]
+    # The order is the tab's own — dated first — but when not everything fits,
+    # the dated rows may not take the rows held for undated requests.
+    held = min(FOCUS_UNDATED_RESERVED, len(undated))
+    dated_shown = dated[: FOCUS_MAX_ROWS - held]
+    return Focus(
+        shown=dated_shown + undated[: FOCUS_MAX_ROWS - len(dated_shown)], total=len(acting),
+        overdue=sum(1 for _process, due in acting if due is not None and due < today),
+        slipped=sum(1 for place, _p in places if place == FOCUS_SLIPPED),
     )
 
 
@@ -524,6 +815,7 @@ def from_row(
         deadline=_deadline(_cell(cells, "deadline")),
         from_me=sent_by(_cell(cells, "sender"), connected_address),
         user_status=_cell(cells, "user_status"),
+        sender=_cell(cells, "sender"),
     )
 
 
