@@ -178,6 +178,13 @@ class FakeSheets:
         self.tab_colors: dict[int, dict] = {}
         #: tab id -> the basic filter on it (hers), as ``setBasicFilter`` set it
         self.filters: dict[int, dict] = {}
+        #: (tab id, column) -> width; (tab id, row) -> height; (tab id, row,
+        #: col) -> stored fill — what the restyle reads back to compare
+        self.widths: dict[tuple[int, int], int] = {}
+        self.heights: dict[tuple[int, int], int] = {}
+        self.fills: dict[tuple[int, int, int], dict] = {}
+        #: tab id -> the data validation rule set on another tab than Inbox
+        self.validations: dict[int, dict] = {}
 
     # -- grid helpers ---------------------------------------------------- #
     def rows(self, tab: str) -> list[list[str]]:
@@ -257,7 +264,22 @@ class FakeSheets:
         return SimpleNamespace(
             get=self._values_get, batchGet=self._values_batch_get,
             batchUpdate=self._values_batch_update, update=self._values_update,
+            batchGetByDataFilter=self._values_by_filter,
         )
+
+    def _values_by_filter(self, **kw):
+        def answer():
+            out = []
+            for f in kw["body"]["dataFilters"]:
+                g = f["gridRange"]
+                if g["sheetId"] not in self.tabs.values():
+                    raise AssertionError("no such sheet")
+                tab = self.title_of(g["sheetId"])
+                values = [[self.cell(tab, r, c) for c in range(g["startColumnIndex"], g["endColumnIndex"])]
+                          for r in range(g["startRowIndex"], g["endRowIndex"])]
+                out.append({"valueRange": {"values": [[v for v in row if v != ""] for row in values]}})
+            return {"valueRanges": out}
+        return self._answer("values.batchGetByDataFilter", kw, answer)
 
     def _answer(self, name: str, kw: dict, result_fn):
         self.calls.append((name, kw))
@@ -269,11 +291,31 @@ class FakeSheets:
         return self.grid_rows if self.grid_rows is not None else max(1000, len(self.rows("Inbox")))
 
     def _get(self, **kw):
+        asked_ranges = [_A1.match(a1) for a1 in kw.get("ranges") or [] if "!" in a1]
+
+        def touches(title: str, rng: dict) -> bool:
+            """As Sheets answered on 2026-12-08: a get that names ranges is
+            told only of the rules and banding that intersect one of them."""
+            for m in asked_ranges:
+                tab = m["tab"][1:-1].replace("''", "'") if m["tab"].startswith("'") else m["tab"]
+                if tab != title:
+                    continue
+                r1, r2 = int(m["r1"] or 1) - 1, int(m["r2"] or m["r1"] or 10 ** 6)
+                c1, c2 = _col(m["c1"]), _col(m["c2"] or m["c1"]) + 1
+                if rng.get("startRowIndex", 0) < r2 and rng.get("endRowIndex", 10 ** 6) > r1                         and rng.get("startColumnIndex", 0) < c2 and rng.get("endColumnIndex", 10 ** 6) > c1:
+                    return True
+            return False
+
         def sheet(title: str, sheet_id: int) -> dict:
+            rules = copy.deepcopy(self.rules.get(sheet_id, []))
+            bands = list(self.bandings.get(sheet_id, []))
+            if kw.get("ranges"):
+                rules = [r for r in rules if any(touches(title, rng) for rng in r.get("ranges") or [])]
+                bands = [b for b in bands if touches(title, {"startRowIndex": self.band_start.get(sheet_id, 1)})]
             out = {
                 "properties": {"title": title, "sheetId": sheet_id},
-                "conditionalFormats": copy.deepcopy(self.rules.get(sheet_id, [])),
-                "bandedRanges": [{"bandedRangeId": b} for b in self.bandings.get(sheet_id, [])],
+                "conditionalFormats": rules,
+                "bandedRanges": [{"bandedRangeId": b} for b in bands],
             }
             if self.charts.get(sheet_id):
                 out["charts"] = [{"chartId": c} for c in self.charts[sheet_id]]
@@ -284,6 +326,31 @@ class FakeSheets:
             if sheet_id in self.grids:
                 rows, columns = self.grids[sheet_id]
                 out["properties"]["gridProperties"] = {"rowCount": rows, "columnCount": columns}
+            if "rowData" in str(kw.get("fields") or ""):
+                # The restyle's read: stored fills of the head cells asked
+                # for, their columns' widths and their rows' heights.
+                blocks = []
+                for a1 in kw.get("ranges") or []:
+                    m = _A1.match(a1)
+                    tab = m["tab"]
+                    if tab.startswith("'") and tab.endswith("'"):
+                        tab = tab[1:-1].replace("''", "'")
+                    if tab != title:
+                        continue
+                    c1, c2 = _col(m["c1"]), _col(m["c2"] or m["c1"])
+                    r1, r2 = int(m["r1"]) - 1, int(m["r2"] or m["r1"]) - 1
+                    blocks.append({
+                        **({"startRow": r1} if r1 else {}), **({"startColumn": c1} if c1 else {}),
+                        "rowData": [{"values": [
+                            {"userEnteredFormat": {"backgroundColor": self.fills[(sheet_id, r, c)]}}
+                            if (sheet_id, r, c) in self.fills else {}
+                            for c in range(c1, c2 + 1)]} for r in range(r1, r2 + 1)],
+                        "rowMetadata": [{"pixelSize": self.heights.get((sheet_id, r), 21)} for r in range(r1, r2 + 1)],
+                        "columnMetadata": [{"pixelSize": self.widths.get((sheet_id, c), 100)} for c in range(c1, c2 + 1)],
+                    })
+                if blocks:
+                    out["data"] = blocks
+                return out
             if title != "Inbox":
                 return out
             height = self.inbox_grid_rows()
@@ -367,7 +434,9 @@ class FakeSheets:
             where = body.get("start") or body.get("range") or body
             return isinstance(where, dict) and where.get("sheetId") in focus_ids
 
-        if any(creates(tab.marker_key) for tab in focus_tabs.TABS):
+        if creates(sheet_style.THEME_MARKER_KEY) and not creates(sheet_style.FORMAT_MARKER_KEY):
+            name = "batchUpdate:theme"
+        elif any(creates(tab.marker_key) for tab in focus_tabs.TABS):
             name = "batchUpdate:focus"
         elif any("appendDimension" in r for r in requests):
             name = "batchUpdate:focus-grid"
@@ -445,10 +514,26 @@ class FakeSheets:
                 self.metadata = [m for m in self.metadata if m["metadataId"] != wanted]
             elif "repeatCell" in request and name == "batchUpdate:rows":
                 self.plain_rows.append(request["repeatCell"]["range"])
+            elif "repeatCell" in request and "backgroundColor" in (
+                request["repeatCell"]["cell"].get("userEnteredFormat") or {}
+            ) and request["repeatCell"]["range"].get("endRowIndex") is not None \
+                    and request["repeatCell"]["range"].get("endColumnIndex") is not None:
+                rng = request["repeatCell"]["range"]
+                fill = request["repeatCell"]["cell"]["userEnteredFormat"]["backgroundColor"]
+                for r in range(rng.get("startRowIndex", 0), rng["endRowIndex"]):
+                    for c in range(rng.get("startColumnIndex", 0), rng["endColumnIndex"]):
+                        self.fills[(rng["sheetId"], r, c)] = fill
+                self.styled.append(request)
             elif "repeatCell" in request or (
                 "updateDimensionProperties" in request
                 and "hiddenByUser" not in request["updateDimensionProperties"]["fields"]
             ) or ("updateSheetProperties" in request and name == "batchUpdate:format"):
+                body = request.get("updateDimensionProperties") or {}
+                if "pixelSize" in (body.get("properties") or {}):
+                    rng = body["range"]
+                    store = self.widths if rng["dimension"] == "COLUMNS" else self.heights
+                    for i in range(rng["startIndex"], rng["endIndex"]):
+                        store[(rng["sheetId"], i)] = body["properties"]["pixelSize"]
                 self.styled.append(request)
             else:
                 return False
@@ -510,6 +595,29 @@ class FakeSheets:
                     elif any(pid in ids for ids in self.protected.values()):
                         refuse(f"Invalid requests[0].addProtectedRange: Protected range ID {pid} already exists.")
                     self.protected.setdefault(on, []).append(pid)
+                    replies.append({})
+                    continue
+                if "deleteSheet" in request:
+                    gone = request["deleteSheet"]["sheetId"]
+                    if gone not in self.tabs.values():
+                        refuse(f"No grid with id: {gone}")
+                    self.delete_tab(self.title_of(gone))
+                    replies.append({})
+                    continue
+                if "updateSheetProperties" in request and "title" in request["updateSheetProperties"]["fields"]:
+                    props = request["updateSheetProperties"]["properties"]
+                    if props["title"].lower() in {t.lower() for t in self.tabs}:
+                        refuse(f'A sheet with the name "{props["title"]}" already exists.')
+                    self.rename_tab(self.title_of(props["sheetId"]), props["title"])
+                    replies.append({})
+                    continue
+                if "updateChartSpec" in request:
+                    if not any(request["updateChartSpec"]["chartId"] in ids for ids in self.charts.values()):
+                        refuse("No chart with that id")
+                    replies.append({})
+                    continue
+                if "setDataValidation" in request and request["setDataValidation"]["range"]["sheetId"] != inbox_id:
+                    self.validations[request["setDataValidation"]["range"]["sheetId"]] = request["setDataValidation"]["rule"]
                     replies.append({})
                     continue
                 if "setBasicFilter" in request:
@@ -683,7 +791,8 @@ class FakeSheets:
                                   self.merges, self.hidden_rows, self.filtered_rows,
                                   self.grid_rows, self.plain_rows, self.charts, self.protected,
                                   self.index, self.runs, self.hidden_by_tab, self.grids,
-                                  self.tab_colors, self.filters))
+                                  self.tab_colors, self.filters, self.widths, self.heights, self.fills,
+                                  self.validations))
         try:
             return _Req(apply())
         except _Refused as refused:
@@ -692,7 +801,7 @@ class FakeSheets:
              self.merges, self.hidden_rows, self.filtered_rows,
              self.grid_rows, self.plain_rows, self.charts, self.protected,
              self.index, self.runs, self.hidden_by_tab, self.grids, self.tab_colors,
-             self.filters) = snapshot
+             self.filters, self.widths, self.heights, self.fills, self.validations) = snapshot
             return _Req(error=_http_error(400, str(refused)))
 
     def _values_get(self, **kw):
@@ -1237,20 +1346,22 @@ def _contrast(a: str, b: str) -> float:
 
 
 def test_a_new_sheet_is_formatted_once_with_the_marker_last_in_the_same_batch():
+    """A brand-new sheet is made in Midnight whatever INBOX_THEME says (owner,
+    2026-12-08): both markers last, so the look exists exactly when they do."""
     sheets = FakeSheets()
     result = _check(sheets)
     assert result == sheet_writer.SheetCheck("ok", "Her inbox")
-    assert result.formatting == sheet_writer.FORMAT_APPLIED
+    assert result.formatting == sheet_writer.FORMAT_APPLIED and result.themed
     requests = _format_batch(sheets)
-    assert "createDeveloperMetadata" in requests[-1], "the marker exists exactly when the look does"
-    marker = requests[-1]["createDeveloperMetadata"]["developerMetadata"]
-    assert (marker["metadataKey"], marker["metadataValue"]) == (
-        sheet_style.FORMAT_MARKER_KEY, sheet_style.FORMAT_VERSION)
-    assert marker["location"] == {"spreadsheet": True}
+    markers = [r["createDeveloperMetadata"]["developerMetadata"] for r in requests[-2:]]
+    assert [(m["metadataKey"], m["metadataValue"]) for m in markers] == [
+        (sheet_style.FORMAT_MARKER_KEY, sheet_style.FORMAT_VERSION),
+        (sheet_style.THEME_MARKER_KEY, sheet_style.THEME_VERSION)]
+    assert all(m["location"] == {"spreadsheet": True} for m in markers)
     inbox, upcoming = sheets.tabs["Inbox"], sheets.tabs["Upcoming"]
-    assert len(sheets.agent_rules("Inbox")) == len(sheet_style.inbox_rules(inbox))
-    assert len(sheets.agent_rules("Upcoming")) == len(sheet_style.upcoming_rules(upcoming))
-    assert sheets.bandings == {inbox: [sheet_style.INBOX_BANDING_ID]}
+    assert len(sheets.agent_rules("Inbox")) == len(sheet_style.inbox_rules(inbox, midnight=True))
+    assert len(sheets.agent_rules("Upcoming")) == len(sheet_style.upcoming_rules(upcoming, midnight=True))
+    assert not sheets.bandings.get(inbox), "Midnight has no banding"
     assert sheets.hidden == {COL_MESSAGE_ID - 1}, "widths never un-hide the Message ID column"
 
 
@@ -1408,22 +1519,64 @@ def test_the_rules_are_tagged_derived_from_column_names_and_cover_every_future_r
     assert not sheet_style.is_agent_rule(_her_rule())
 
 
-def test_every_coloured_pair_is_readable():
-    pairs = [(sheet_style.BRAND_BLUE, sheet_style.WHITE),
-             (sheet_style.IN_PROGRESS_FILL, sheet_style.IN_PROGRESS_TEXT),
-             (sheet_style.WHITE, sheet_style.DEADLINE_SOON_TEXT),
-             (sheet_style.BAND_TINT, sheet_style.DEADLINE_SOON_TEXT),
-             (sheet_style.BAND_TINT, sheet_style.DEADLINE_OVERDUE_TEXT),
-             (sheet_style.DUE_OVERDUE_FILL, sheet_style.DUE_OVERDUE_TEXT),
-             (sheet_style.DUE_SOON_FILL, sheet_style.DUE_SOON_TEXT),
-             (sheet_style.DUE_LATER_FILL, sheet_style.DUE_LATER_TEXT)]
-    pairs += [(fill, text) for fill, text in sheet_style.CATEGORY_STYLE.values() if fill]
+def test_every_coloured_pair_of_the_classic_look_is_readable():
+    """The look a user INBOX_THEME does not cover still gets, unchanged."""
+    c = sheet_style.Classic
+    pairs = [(c.BRAND_BLUE, c.WHITE), (c.IN_PROGRESS_FILL, c.IN_PROGRESS_TEXT),
+             (c.WHITE, c.DEADLINE_SOON_TEXT), (c.BAND_TINT, c.DEADLINE_SOON_TEXT),
+             (c.BAND_TINT, c.DEADLINE_OVERDUE_TEXT), (c.DUE_OVERDUE_FILL, c.DUE_OVERDUE_TEXT),
+             (c.DUE_SOON_FILL, c.DUE_SOON_TEXT), (c.DUE_LATER_FILL, c.DUE_LATER_TEXT)]
+    pairs += [(fill, text) for fill, text in c.CATEGORY_STYLE.values() if fill]
     weak = [(f, t, round(_contrast(f, t), 2)) for f, t in pairs if _contrast(f, t) < 4.5]
     assert weak == []
     # The deliberately faded ones (newsletter text, a Done row) still clear 3:1.
-    faded = sheet_style.CATEGORY_STYLE[CATEGORY_LABELS["newsletter_promo"]][1]
-    assert _contrast(sheet_style.WHITE, faded) >= 3 and _contrast(sheet_style.BAND_TINT, faded) >= 3
-    assert _contrast(sheet_style.DONE_FILL, sheet_style.DONE_TEXT) >= 3
+    faded = c.CATEGORY_STYLE[CATEGORY_LABELS["newsletter_promo"]][1]
+    assert _contrast(c.WHITE, faded) >= 3 and _contrast(c.BAND_TINT, faded) >= 3
+    assert _contrast(c.DONE_FILL, c.DONE_TEXT) >= 3
+
+
+def test_every_text_pair_of_midnight_is_at_least_4_5_to_1_with_the_lowest_pinned():
+    """theme-C-midnight-spec: all text pairs >= 4.5:1. The lowest is the
+    faded Done text on white, 4.90 — what ``themes.py check()`` prints for
+    the approved values (the spec's prose says 4.82; no pair of the table
+    comes to that)."""
+    s = sheet_style
+    pairs = {
+        "body on white": (s.BODY_TEXT, s.WHITE), "body on surface": (s.BODY_TEXT, s.BAND_TINT),
+        "muted on white": (s.MUTED_TEXT, s.WHITE), "muted on surface": (s.MUTED_TEXT, s.BAND_TINT),
+        "done on white": (s.DONE_TEXT, s.WHITE), "header": (s.HEADER_TEXT, s.HEADER_FILL),
+        "accent on white": (s.ACCENT_TEXT, s.WHITE), "link on white": (s.LINK_TEXT, s.WHITE),
+        "number on white": (s.BRAND_BLUE, s.WHITE),
+        "overdue chip": (s.DUE_OVERDUE_TEXT, s.DUE_OVERDUE_FILL),
+        "overdue on white": (s.DEADLINE_OVERDUE_TEXT, s.WHITE),
+        "soon chip": (s.DUE_SOON_TEXT, s.DUE_SOON_FILL), "soon on white": (s.DEADLINE_SOON_TEXT, s.WHITE),
+        "chase on white": (s.CHASE_TEXT, s.WHITE), "reply chip": (s.IN_PROGRESS_TEXT, s.IN_PROGRESS_FILL),
+        "neutral chip": (s.NEUTRAL_TEXT, s.FYI_FILL), "later": (s.DUE_LATER_TEXT, s.WHITE),
+        "waiting on them": (s.WAITING_ON_THEM_TEXT, s.WHITE),
+    }
+    pairs.update({f"category {label}": (text, fill or s.WHITE) for label, (fill, text, _b) in s.CATEGORY_STYLE.items()})
+    ratios = {name: round(_contrast(fg, bg), 2) for name, (fg, bg) in pairs.items()}
+    assert [name for name, ratio in ratios.items() if ratio < 4.5] == []
+    assert min(ratios.values()) == 4.9 and ratios["done on white"] == 4.9
+
+
+def test_midnight_splits_brand_blues_roles_and_breaks_the_derived_aliases():
+    s = sheet_style
+    assert (s.HEADER_FILL, s.HEADER_TEXT, s.BODY_TEXT, s.MUTED_TEXT, s.DONE_TEXT, s.ROW_RULE, s.BAND_TINT) == (
+        "#0F1A30", "#FFFFFF", "#1A2233", "#586174", "#687184", "#E4E8EF", "#F2F5FA")
+    assert s.BRAND_BLUE == s.LINK_TEXT == "#1746A2" and s.HEADER_FILL != s.BRAND_BLUE
+    assert (s.DUE_OVERDUE_FILL, s.DUE_OVERDUE_TEXT, s.DEADLINE_OVERDUE_TEXT) == ("#FDE8E8", "#A31515", "#B42318")
+    assert (s.DUE_SOON_FILL, s.DUE_SOON_TEXT, s.DEADLINE_SOON_TEXT, s.CHASE_TEXT) == (
+        "#FFF0C7", "#7A4900", "#8A5200", "#8A5200")
+    assert s.DONE_FILL is None and s.DUE_LATER_FILL is None and s.CHASE_FILL is None
+    assert (s.IN_PROGRESS_FILL, s.IN_PROGRESS_TEXT, s.FYI_FILL) == ("#DFE8FA", "#143C8C", "#F2F5FA")
+    assert (s.CHART_SERIES, s.CHART_PREVIOUS) == ("#1746A2", "#B9C5DB")
+    assert (s.TYPE_SECTION_PT, s.TYPE_TITLE_PT, s.TYPE_NUMBER_PT, s.HEADER_ROW_PIXELS) == (12, 14, 18, 36)
+    # The classic pairs are not where Midnight's roles come from any more.
+    assert s.BODY_TEXT != s.Classic.CATEGORY_STYLE[CATEGORY_LABELS["fyi"]][1]
+    assert not hasattr(s, "NEWSLETTER_GREY")
+    for widths in (s.INBOX_WIDTHS, s.UPCOMING_WIDTHS, s.WORKTREE_WIDTHS):
+        assert sum(widths.values()) <= 1290
 
 
 def test_widths_are_by_column_name_and_the_header_is_brand_blue_on_both_tabs():
@@ -1594,7 +1747,7 @@ def test_the_worktree_rules_colour_a_chase_row_whole_and_the_status_cell_otherwi
     assert chase_condition == (
         f'OR($C2="{STATUS_CHASING}", $C2="{STATUS_OVERDUE_REPLY}")'
     ), "both alarms wear the same red, whichever side owes the reply"
-    assert chase_format["backgroundColor"] == sheet_style.rgb(sheet_style.CHASE_FILL)
+    assert chase_format["backgroundColor"] == sheet_style.rgb(sheet_style.Classic.CHASE_FILL)
     assert [c for _, c, _ in rules[1:3]] == [
         f'$C2="{STATUS_WAITING_ON_US}"', f'$C2="{STATUS_WAITING_ON_THEM}"']
     due_rules = [r for r in rules if r[0].get("startColumnIndex") == WORKTREE_HEADERS.index("Due")]
@@ -4045,3 +4198,222 @@ def test_both_focus_tabs_and_the_worktree_are_written_in_one_batch_and_inbox_is_
     assert _inbox_shape(sheets) == before
     with pytest.raises(ValueError, match="only the agent's own view tabs"):
         sheet_writer.write_views(SID, requests, sheet_ids={ids["act"]}, svc=sheets)
+
+
+# =========================================================================== #
+# S6 — Midnight (new sheets always; INBOX_THEME restyles an existing one)
+# =========================================================================== #
+
+def _theme_markers(sheets: FakeSheets) -> list[dict]:
+    return [m for m in sheets.metadata if m["metadataKey"] == sheet_style.THEME_MARKER_KEY]
+
+
+def _batch_of(sheets: FakeSheets, name: str) -> list[dict]:
+    return [c[1]["body"]["requests"] for c in sheets.calls if c[0] == name][-1]
+
+
+def test_switch_off_an_existing_classic_sheet_keeps_exactly_the_classic_look():
+    sheets = FakeSheets(tabs={"Inbox": 1, "Upcoming": 2})  # an existing sheet, not a new one
+    assert not sheet_writer.setup(SID, svc=sheets).themed
+    assert "batchUpdate:theme" not in sheets.names() and _theme_markers(sheets) == []
+    fmt = _batch_of(sheets, "batchUpdate:format")
+    header = next(r["repeatCell"] for r in fmt if "repeatCell" in r and r["repeatCell"]["range"].get("endRowIndex") == 1)
+    assert header["cell"]["userEnteredFormat"]["backgroundColor"] == sheet_style.rgb(sheet_style.Classic.BRAND_BLUE)
+    assert "values.batchGetByDataFilter" not in sheets.names()
+
+
+@pytest.mark.parametrize("theme", [False, True], ids=["switch off", "switch on"])
+def test_a_new_sheet_is_made_in_midnight_whatever_the_switch_with_both_markers_last(theme):
+    sheets = FakeSheets()
+    done = sheet_writer.setup(SID, svc=sheets, **({"theme": True} if theme else {}))
+    assert done.themed and done.theme == (sheet_writer.THEME_ALREADY if theme else "")
+    fmt = _batch_of(sheets, "batchUpdate:format")
+    keys = [r["createDeveloperMetadata"]["developerMetadata"]["metadataKey"] for r in fmt[-2:]]
+    assert keys == [sheet_style.FORMAT_MARKER_KEY, sheet_style.THEME_MARKER_KEY]
+    inbox = sheets.tabs["Inbox"]
+    assert sheets.fills[(inbox, 0, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
+    assert sheets.widths[(inbox, HEADERS.index("Summary"))] == 240
+    assert not sheets.bandings.get(inbox), "Midnight has no banding"
+    assert any(r == sheet_style.hide_gridlines(inbox) for r in fmt), "a new Inbox has no gridlines"
+    assert any("updateBorders" in r and r["updateBorders"]["range"]["sheetId"] == inbox for r in fmt)
+    link = HEADERS.index("Link")
+    assert any("repeatCell" in r and r["repeatCell"]["range"].get("startColumnIndex") == link
+               and r["repeatCell"]["cell"]["userEnteredFormat"].get("numberFormat") == sheet_style.LINK_NUMBER_FORMAT
+               for r in fmt)
+    assert len(sheets.agent_rules("Inbox")) == len(sheet_style.inbox_rules(inbox, midnight=True))
+    sheets.calls.clear()
+    sheet_writer.setup(SID, svc=sheets, **({"theme": True} if theme else {}))
+    assert "batchUpdate:theme" not in sheets.names() and "batchUpdate:format" not in sheets.names()
+
+
+def test_the_midnight_rules_are_the_specs_rule_changes():
+    inbox = sheet_style.inbox_rules(1, midnight=True)
+    done_rng, done_cond, done_fmt = inbox[0]
+    assert done_cond == '$J2="Done"' and "strikethrough" not in done_fmt["textFormat"]
+    assert "backgroundColor" not in done_fmt, "Done is text colour only"
+    assert ('$F2="No action — FYI"', sheet_style.look(None, sheet_style.MUTED_TEXT)) in [(c, f) for _, c, f in inbox]
+    categories = [c for _, c, _ in inbox if c.startswith("$D2=")]
+    assert categories and all(c.endswith('$J2<>"Done"') for c in categories)
+    work = sheet_style.worktree_rules(3, midnight=True)
+    faded, alarm = work[0], work[1]
+    assert faded[1] == '$A2<>"", NOT(OR($D2<>"", $F2<>""))'
+    assert (alarm[0]["startColumnIndex"], alarm[0]["endColumnIndex"]) == (2, 3), "the Status cell only"
+    assert "backgroundColor" not in alarm[2] and alarm[2]["textFormat"]["bold"] is True
+    assert alarm[2]["textFormat"]["foregroundColor"] == sheet_style.rgb(sheet_style.CHASE_TEXT), "amber, not red"
+    up = sheet_style.upcoming_rules(2, midnight=True)
+    assert len(up) == 3 and not any(c == '$A2="Upcoming"' for _, c, _ in up), "the green 'later' fill is gone"
+
+
+def _her_width_and_header(sheets: FakeSheets) -> None:
+    inbox = sheets.tabs["Inbox"]
+    sheets.widths[(inbox, HEADERS.index("Summary"))] = 333           # she widened Summary
+    sheets.fills[(inbox, 0, HEADERS.index("Subject"))] = sheet_style.rgb("#FF0000")  # her red C1
+
+
+def test_the_restyle_of_an_existing_sheet_is_compare_and_swap_and_happens_once():
+    sheets = current_sheet()
+    inbox, upcoming = sheets.tabs["Inbox"], sheets.tabs["Upcoming"]
+    sheets.rules[inbox].insert(2, _her_rule(inbox))                    # hers, between the agent's
+    sheets.rules[inbox].insert(0, _her_rule(inbox))
+    _her_width_and_header(sheets)
+    sheets.calls.clear()
+    assert sheet_writer.setup(SID, svc=sheets, theme=True).theme == sheet_writer.THEME_APPLIED
+    batch = _batch_of(sheets, "batchUpdate:theme")
+    assert "createDeveloperMetadata" in batch[-1], "the marker last, in the same batch"
+    widths = {(r["updateDimensionProperties"]["range"]["sheetId"], r["updateDimensionProperties"]["range"]["startIndex"]):
+              r["updateDimensionProperties"]["properties"]["pixelSize"] for r in batch
+              if "updateDimensionProperties" in r and r["updateDimensionProperties"]["range"]["dimension"] == "COLUMNS"}
+    assert (inbox, HEADERS.index("Summary")) not in widths, "her width is kept"
+    assert sheets.widths[(inbox, HEADERS.index("Summary"))] == 333
+    assert widths[(inbox, HEADERS.index("Date"))] == 86 and widths[(upcoming, 0)] == 96
+    assert sheets.fills[(inbox, 0, HEADERS.index("Subject"))] == sheet_style.rgb("#FF0000"), "her header cell"
+    assert sheets.fills[(inbox, 0, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
+    rules = sheets.rules[inbox]
+    assert rules[0] == _her_rule(inbox) and rules[1] == _her_rule(inbox), "hers keep precedence"
+    assert len(rules) == 2 + len(sheet_style.inbox_rules(inbox, midnight=True)), "agent's replaced, once"
+    assert sheets.bandings.get(inbox) == [], "the agent's banding is gone"
+    padding = [r for r in batch if "repeatCell" in r and r["repeatCell"]["fields"] == "userEnteredFormat.padding"]
+    assert {p["repeatCell"]["range"]["sheetId"] for p in padding} >= {inbox, upcoming}
+    status, notes = HEADERS.index("Status"), HEADERS.index("Notes")
+    touched = [r["repeatCell"] for r in batch if "repeatCell" in r
+               and r["repeatCell"]["range"]["sheetId"] == inbox and r["repeatCell"]["range"].get("startRowIndex") == 1
+               and r["repeatCell"]["range"].get("startColumnIndex") in (status, notes)]
+    assert touched == [], "her Status and Notes get padding only (the whole-row padding request)"
+    assert not any("foregroundColor" in json.dumps(r) for r in batch if "repeatCell" in r
+                   and r["repeatCell"]["range"]["sheetId"] == inbox and r["repeatCell"]["range"].get("endColumnIndex") == len(HEADERS)
+                   and r["repeatCell"]["range"].get("startRowIndex") == 1), "never her body text colour"
+    sheets.calls.clear()
+    assert sheet_writer.setup(SID, svc=sheets, theme=True).theme == sheet_writer.THEME_ALREADY
+    assert "batchUpdate:theme" not in sheets.names() and len(_theme_markers(sheets)) == 1
+    assert len(sheets.rules[inbox]) == 2 + len(sheet_style.inbox_rules(inbox, midnight=True))
+
+
+def test_a_refused_restyle_costs_the_restyle_only_and_is_tried_again():
+    sheets = current_sheet()
+    sheets.fail["batchUpdate:theme"] = _http_error(400, "nope")
+    rules_before = copy.deepcopy(sheets.rules)
+    result = sheet_writer.setup(SID, svc=sheets, theme=True)
+    assert result.theme == sheet_writer.THEME_FAILED and _theme_markers(sheets) == []
+    assert sheets.rules == rules_before
+    del sheets.fail["batchUpdate:theme"]
+    assert sheet_writer.setup(SID, svc=sheets, theme=True).theme == sheet_writer.THEME_APPLIED
+
+
+def test_an_existing_focus_tab_is_restyled_matching_the_agents_rules_exactly_and_keeping_hers():
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=("act",))
+    act = sheets.tabs[focus_tabs.ACT.title]
+    hers = {"ranges": [{"sheetId": act, "startRowIndex": 3, "startColumnIndex": 2, "endColumnIndex": 3}],
+            "booleanRule": {"condition": {"type": "TEXT_CONTAINS", "values": [{"userEnteredValue": "Priya"}]},
+                            "format": {"textFormat": {"italic": True}}}}
+    sheets.rules[act].insert(0, hers)
+    sheets.widths[(act, 1)] = 400                       # she widened "Next action"
+    sheet_writer.setup(SID, svc=sheets, focus=("act",), theme=True)
+    rules = sheets.rules[act]
+    assert rules[0] == hers and len(rules) == 1 + 5, "the 5 classic rules swapped for the 5 Midnight ones"
+    formats = [r["booleanRule"]["format"] for r in rules[1:]]
+    assert formats[0]["backgroundColor"] == sheet_style.rgb(sheet_style.DUE_OVERDUE_FILL)
+    assert sheets.widths[(act, 1)] == 400 and sheets.widths[(act, 0)] == 128
+    assert sheets.fills[(act, 2, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
+
+
+def test_a_focus_tab_made_for_a_themed_user_is_midnight_from_the_start():
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=("act",), theme=True)
+    act = sheets.tabs[focus_tabs.ACT.title]
+    assert sheets.widths[(act, 0)] == 128 and sheets.fills[(act, 2, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
+    creation = _batch_of(sheets, "batchUpdate:focus")
+    content = next(r["updateCells"] for r in creation if "updateCells" in r)
+    assert content["fields"].endswith("userEnteredFormat.borders")
+
+
+def test_every_tab_made_on_a_new_sheet_is_midnight_and_later_tabs_follow_the_sheet():
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=("act",))
+    act, board = sheets.tabs[focus_tabs.ACT.title], sheets.tabs["Dashboard"]
+    assert sheets.fills[(act, 2, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
+    assert sheets.fills[(board, 0, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL), "the v1 Dashboard too"
+    # A tab made later on that sheet (Long-term, when its switch turns on) is Midnight as well.
+    later = sheet_writer.setup(SID, svc=sheets, focus=("act", "long"))
+    long = sheets.tabs[focus_tabs.LONG.title]
+    assert later.themed and sheets.widths[(long, 0)] == 128
+    # And on an existing classic sheet a new tab is classic: it matches its sheet.
+    classic = current_sheet()
+    sheet_writer.setup(SID, svc=classic, focus=("act",))
+    assert classic.widths[(classic.tabs[focus_tabs.ACT.title], 0)] == 125
+
+
+def test_the_v1_dashboard_made_in_midnight_has_its_rule_changes():
+    requests = dashboard.creation_requests({}, sheet_id=712100, inbox_id=1, upcoming_id=2, worktree_id=3,
+                                           midnight=True)
+    rules = [r["addConditionalFormatRule"]["rule"] for r in requests if "addConditionalFormatRule" in r]
+    amber = sheet_style.rgb(sheet_style.DEADLINE_SOON_TEXT)
+    assert rules[-1]["booleanRule"]["format"]["textFormat"]["foregroundColor"] == amber, "waits are amber"
+    assert rules[-2]["booleanRule"]["format"]["textFormat"]["foregroundColor"] == amber
+    assert rules[-3]["booleanRule"]["format"]["textFormat"]["foregroundColor"] == sheet_style.rgb(
+        sheet_style.DEADLINE_OVERDUE_TEXT), "red only for a passed date"
+    assert any("updateBorders" in r for r in requests), "the white gap between chips"
+    wraps = {r["repeatCell"]["cell"]["userEnteredFormat"].get("wrapStrategy") for r in requests if "repeatCell" in r}
+    assert "CLIP" not in wraps, "no hidden text"
+
+
+def test_the_v1_dashboard_in_midnight_draws_the_renders_hairlines_and_top_aligns_its_lists():
+    """Seen live against the approved render: one hairline under each
+    at-a-glance, waiting and sender row; the list rows top-aligned with the
+    body padding (a wrapped next action left 'today' floating mid-row); the
+    evidence and glance notes muted. Classic sends none of it."""
+    sid = 712100
+    looks = dashboard.look_requests(sid, midnight=True)
+    hair = sheet_style.rule_line()
+    lined = {
+        (b["range"]["startRowIndex"] + 1, b["range"]["endRowIndex"])
+        for b in (r["updateBorders"] for r in looks if "updateBorders" in r)
+        if b.get("innerHorizontal") == hair and b.get("bottom") == hair
+    }
+    waiting = (dashboard.WAITING_FIRST_ROW, dashboard.WAITING_FIRST_ROW + dashboard.WAITING_ROWS - 1)
+    senders = (dashboard.SENDERS_FIRST_ROW, dashboard.SENDERS_FIRST_ROW + dashboard.SENDER_ROWS - 1)
+    assert lined == {(dashboard.GLANCE_ROWS[0], dashboard.GLANCE_ROWS[-1]), waiting, senders}
+    top = [r["repeatCell"] for r in looks if "repeatCell" in r
+           and r["repeatCell"]["cell"]["userEnteredFormat"].get("verticalAlignment") == "TOP"]
+    assert {(c["range"]["startRowIndex"] + 1, c["range"]["endRowIndex"]) for c in top} == {waiting, senders}
+    assert all(c["cell"]["userEnteredFormat"]["padding"] == sheet_style.PADDING for c in top)
+    muted = sheet_style.rgb(sheet_style.MUTED_TEXT)
+    notes = [r["repeatCell"] for r in looks if "repeatCell" in r
+             and r["repeatCell"]["range"]["startColumnIndex"] == dashboard._NOTE - 1
+             and r["repeatCell"]["cell"]["userEnteredFormat"].get("textFormat", {}).get("foregroundColor") == muted]
+    assert {c["range"]["startRowIndex"] + 1 for c in notes} == {dashboard.PLAN_FIRST_ROW, dashboard.GLANCE_ROWS[0]}
+    made = dashboard.creation_requests({}, sheet_id=sid, inbox_id=1, upcoming_id=2, worktree_id=3, midnight=True)
+    added = {r["addChart"]["chart"]["chartId"]: r["addChart"]["chart"]["spec"] for r in made if "addChart" in r}
+    recoloured = {r["updateChartSpec"]["chartId"]: r["updateChartSpec"]["spec"] for r in made if "updateChartSpec" in r}
+    assert recoloured == added, "colours sent with addChart are dropped; the same spec again keeps them"
+    assert max(i for i, r in enumerate(made) if "addChart" in r) < min(
+        i for i, r in enumerate(made) if "updateChartSpec" in r)
+    taken = dashboard.creation_requests({}, sheet_id=sid, inbox_id=1, upcoming_id=2, worktree_id=3, midnight=True,
+                                        taken_charts={dashboard.CHART_KINDS_ID})
+    assert [r["updateChartSpec"]["chartId"] for r in taken if "updateChartSpec" in r] == [dashboard.CHART_DAILY_ID]
+    assert not any("updateChartSpec" in r for r in dashboard.creation_requests(
+        {}, sheet_id=sid, inbox_id=1, upcoming_id=2, worktree_id=3))
+    classic = dashboard.look_requests(sid)
+    assert not any("updateBorders" in r for r in classic)
+    assert not any(r.get("repeatCell", {}).get("cell", {}).get("userEnteredFormat", {}).get("verticalAlignment") == "TOP"
+                   for r in classic)

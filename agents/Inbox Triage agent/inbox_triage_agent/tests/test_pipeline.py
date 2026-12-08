@@ -431,6 +431,8 @@ class FakeSheet:
         #: sheet ids she has deleted since the last check: a view batch that
         #: names one is refused whole, and the look after it says so
         self.gone: set[int] = set()
+        #: what each check was asked beyond the focus tabs (theme)
+        self.check_extras: list[dict] = []
 
     def write_plan(self, spreadsheet_id, requests, *, svc=None, hold=None, timeout=None):
         """As the real writer: text only, the lease made to outlast the send."""
@@ -533,8 +535,9 @@ class FakeSheet:
         return out
 
     def check(self, spreadsheet_id, *, caller_email, reorder=False, hold=None, ordering_known="",
-              focus=()):
+              focus=(), **extra):
         self.checks += 1
+        self.check_extras.append(dict(extra))
         self.focus_asked.append(tuple(focus))
         self.checked_for.append(caller_email)
         self.reorders.append(reorder)
@@ -1887,6 +1890,31 @@ def test_the_worktree_groups_the_rows_into_one_process_a_thread(connected, mailb
     assert state["hash"]
 
 
+def test_on_a_midnight_sheet_the_worktree_goes_as_cells_so_latest_keeps_its_words(
+    connected, mailbox, sheet
+):
+    """A values write resets the number format of every cell it lands on
+    (seen live), and Midnight shows the Latest column's URL as the words
+    "Open email" by number format. On a sheet that wears Midnight the body
+    goes as one ``updateCells`` (values only) to the agent's Worktree by
+    sheet id; a classic sheet's Worktree is written exactly as before."""
+    doc = connected.connections[UID]
+    doc["sheet"].update(themed=True, worktree_id=WT_ID)
+    sheet.worktree_id = WT_ID
+    mailbox.messages = {"a": _message("a", subject="Paralegal search", thread="t1")}
+    mailbox.history_added = ["a"]
+
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+
+    assert report.ok and report.worktree_rows == 1
+    assert sheet.worktree_writes == 0, "never through the values API on a Midnight sheet"
+    (batch,) = sheet.view_writes
+    assert _sent(batch) == [("updateCells", WT_ID)]
+    assert batch[0]["updateCells"]["fields"] == "userEnteredValue"
+    assert sheet.worktree_column("Latest") == [message_link("a")]
+    assert connected.connections[UID]["worktree"]["rows"] == 1
+
+
 def test_the_worktree_is_rebuilt_when_mail_lands_or_the_day_turns_and_never_otherwise(
     connected, mailbox, sheet
 ):
@@ -2066,6 +2094,29 @@ def test_a_refused_worktree_write_does_not_fail_the_fire_and_is_retried(
     doc = connected.connections[UID]
     assert doc["last_poll"]["ok"] is True and doc["last_poll"]["error"] is None
     assert "HTTP 400" in doc["worktree"]["error"]
+
+
+@pytest.mark.parametrize("status", [400, 503], ids=["refused", "unreachable"])
+def test_on_a_midnight_sheet_a_failed_worktree_write_is_handled_as_it_always_was(
+    connected, mailbox, sheet, status
+):
+    """The Midnight path writes the Worktree as cells (``write_views``); its
+    failure is the Worktree's failure as before: the fire stands, the Inbox
+    row is written, the error is on the Worktree's record for the retry."""
+    doc = connected.connections[UID]
+    doc["sheet"].update(themed=True, worktree_id=WT_ID)
+    sheet.worktree_id = WT_ID
+    sheet.view_error = SheetsUnavailable(f"Sheets views write was refused: HTTP {status}")
+    mailbox.messages = {"a": _message("a")}
+    mailbox.history_added = ["a"]
+
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+
+    assert report.ok is True and report.new_rows == 1 and report.worktree_rows == 0
+    assert [row[ID] for row in sheet.inserted] == ["a"]
+    assert sheet.worktree_writes == 0
+    doc = connected.connections[UID]
+    assert doc["last_poll"]["ok"] is True and f"HTTP {status}" in doc["worktree"]["error"]
 
 
 # --------------------------------------------------------------------------- #
@@ -10375,3 +10426,37 @@ def test_the_stores_change_primitive_reads_and_merges_her_document_in_one_transa
     assert [k for k in mem_db.docs] == [key], "no other document was ever written"
     with pytest.raises(ValueError):
         firestore_repo.change_inbox_connection("user/other", lambda doc: {"x": 1})
+
+
+# =========================================================================== #
+# S6 — the Midnight theme (INBOX_THEME)
+# =========================================================================== #
+
+def _two_conversations(mailbox, sheet, at=NOW):
+    mailbox.messages = {
+        "a": _message("a", subject="Paralegal search", thread="t1"),
+        "b": _message("b", subject="Re: Paralegal search", thread="t1"),
+        "c": _message("c", subject="Invoice INV-2231", thread="t2"),
+    }
+    mailbox.history_added = ["a", "b", "c"]
+    pipeline.fire(UID, email=EMAIL, now=at)
+    mailbox.history_added = []
+
+
+def test_with_the_switch_off_the_theme_is_not_asked_for_at_the_check(connected, mailbox, sheet, monkeypatch):
+    monkeypatch.delenv("INBOX_THEME", raising=False)
+    connected.connections[UID]["sheet"]["checked_at"] = None   # force the hourly check
+    _two_conversations(mailbox, sheet)
+    assert sheet.check_extras == [{}], "check is called exactly as before"
+    assert "themed" not in connected.connections[UID]["sheet"]
+
+
+def test_a_themed_user_is_asked_for_the_restyle_at_the_check_and_the_answer_is_recorded(
+    connected, mailbox, sheet, monkeypatch
+):
+    monkeypatch.setenv("INBOX_THEME", "on")
+    connected.connections[UID]["sheet"]["checked_at"] = None
+    sheet.check_result = dataclasses.replace(sheet.check_result, theme="applied", themed=True)
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert sheet.check_extras[-1] == {"theme": True}
+    assert connected.connections[UID]["sheet"]["themed"] is True

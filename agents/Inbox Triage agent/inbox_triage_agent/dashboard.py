@@ -62,16 +62,29 @@ from .sheet_layout import (
     INBOX_TAB, MESSAGE_URL, STATUS_DONE, UPCOMING_TAB, WORKTREE_HEADERS, WORKTREE_TAB,
     column_letter, same_formula,
 )
-from .sheet_style import (
-    BAND_TINT, BODY_TEXT, BRAND_BLUE, CHASE_FILL, CHASE_TEXT, DEADLINE_OVERDUE_TEXT, DONE_TEXT,
-    DUE_OVERDUE_FILL, DUE_OVERDUE_TEXT, DUE_SOON_FILL, DUE_SOON_TEXT, FYI_FILL, HEADER_ROW_PIXELS,
-    NEWSLETTER_GREY, TYPE_BODY_PT, TYPE_NOTE_PT, TYPE_NUMBER_PT, TYPE_SECTION_PT, TYPE_TITLE_PT,
-    WAITING_ON_US_FILL, WAITING_ON_US_TEXT, WHITE, is_agent_rule, rgb, tagged,
-)
+from . import sheet_style as _midnight
+from .sheet_style import Classic, is_agent_rule, rgb, tagged
+
 from .worktree import (
     CHASE_SILENCE_DAYS, MAX_PROCESSES, STATUS_CHASING, STATUS_OVERDUE_REPLY, STATUS_WAITING_ON_US,
     WAITING_TODAY,
 )
+
+#: The v1 Dashboard's classic look, value for value: an existing v1 tab is
+#: never restyled to Midnight (the planned Dashboard v2 replaces it), and a tab
+#: made on a classic sheet must be sent exactly what develop sent.
+BAND_TINT, BODY_TEXT, BRAND_BLUE, WHITE = (
+    Classic.BAND_TINT, Classic.BODY_TEXT, Classic.BRAND_BLUE, Classic.WHITE)
+CHASE_FILL, CHASE_TEXT, DEADLINE_OVERDUE_TEXT, DONE_TEXT = (
+    Classic.CHASE_FILL, Classic.CHASE_TEXT, Classic.DEADLINE_OVERDUE_TEXT, Classic.DONE_TEXT)
+DUE_OVERDUE_FILL, DUE_OVERDUE_TEXT, DUE_SOON_FILL, DUE_SOON_TEXT = (
+    Classic.DUE_OVERDUE_FILL, Classic.DUE_OVERDUE_TEXT, Classic.DUE_SOON_FILL, Classic.DUE_SOON_TEXT)
+FYI_FILL, NEWSLETTER_GREY, WAITING_ON_US_FILL, WAITING_ON_US_TEXT = (
+    Classic.FYI_FILL, Classic.NEWSLETTER_GREY, Classic.WAITING_ON_US_FILL, Classic.WAITING_ON_US_TEXT)
+HEADER_ROW_PIXELS = Classic.HEADER_ROW_PIXELS
+TYPE_BODY_PT, TYPE_NOTE_PT, TYPE_NUMBER_PT, TYPE_SECTION_PT, TYPE_TITLE_PT = (
+    Classic.TYPE_BODY_PT, Classic.TYPE_NOTE_PT, Classic.TYPE_NUMBER_PT, Classic.TYPE_SECTION_PT,
+    Classic.TYPE_TITLE_PT)
 
 # --------------------------------------------------------------------------- #
 # Kill switches — off means nothing NEW is done; nothing that exists is removed
@@ -862,21 +875,62 @@ _LINK_LOOK = {"color": BRAND_BLUE, "underline": True}
 _SECTION_LOOK = {"color": BRAND_BLUE, "size": TYPE_SECTION_PT, "bold": True}
 _TABLE_HEAD_LOOK = {"fill": BAND_TINT, "size": TYPE_NOTE_PT, "bold": True}
 
+#: The v1 tab's look, by role. ``classic`` is exactly what develop sent;
+#: ``midnight`` is what a v1 tab MADE on a Midnight sheet wears (new, or
+#: restyled by ``INBOX_THEME``; an existing v1 tab is not restyled). Midnight's
+#: rule changes for this tab: waiting days and "N overdue: no reply" amber,
+#: not red; the plan chips amber/blue/neutral with a white gap between them;
+#: the waiting and sender rows wrap and fit their text instead of clipping.
+_V1_LOOKS: dict[str, dict] = {
+    "classic": {
+        "band": BRAND_BLUE, "band_text": WHITE, "body": BODY_TEXT, "title_pt": TYPE_TITLE_PT,
+        "headline_pt": TYPE_SECTION_PT, "number_pt": TYPE_NUMBER_PT, "number": BRAND_BLUE,
+        "link": _LINK_LOOK, "section": _SECTION_LOOK, "table_head": _TABLE_HEAD_LOOK,
+        "stale_head": (BAND_TINT, BODY_TEXT), "stale_plan": (WHITE, DONE_TEXT),
+        "chips": None, "waiting_alarm": DEADLINE_OVERDUE_TEXT, "series": (BRAND_BLUE, NEWSLETTER_GREY),
+        "row_wrap": "CLIP", "title_px": HEADER_ROW_PIXELS, "fit_rows": False,
+    },
+    "midnight": {
+        "band": _midnight.HEADER_FILL, "band_text": _midnight.HEADER_TEXT, "body": _midnight.BODY_TEXT,
+        "title_pt": _midnight.TYPE_TITLE_PT, "headline_pt": _midnight.TYPE_SECTION_PT,
+        "number_pt": _midnight.TYPE_NUMBER_PT, "number": _midnight.BRAND_BLUE,
+        "link": {"color": _midnight.LINK_TEXT, "underline": _midnight.LINK_UNDERLINE},
+        "section": {"color": _midnight.BODY_TEXT, "size": _midnight.TYPE_SECTION_PT, "bold": True},
+        "table_head": {"fill": _midnight.BAND_TINT, "size": TYPE_NOTE_PT, "bold": True,
+                       "color": _midnight.MUTED_TEXT},
+        "stale_head": (_midnight.BAND_TINT, _midnight.BODY_TEXT), "stale_plan": (WHITE, _midnight.DONE_TEXT),
+        "chips": "midnight", "waiting_alarm": _midnight.DEADLINE_SOON_TEXT,
+        "series": (_midnight.CHART_SERIES, _midnight.CHART_PREVIOUS),
+        "row_wrap": "WRAP", "title_px": 40, "fit_rows": True,
+    },
+}
 
-def look_requests(sheet_id: int, *, new_tab: bool = True) -> list[dict]:
+
+def _v1_look(midnight: bool) -> dict:
+    return _V1_LOOKS["midnight" if midnight else "classic"]
+
+
+def look_requests(sheet_id: int, *, new_tab: bool = True, midnight: bool = False) -> list[dict]:
     """Widths, heights, hidden columns, the one merge, and every cell's
     format — what :data:`FORMAT_VERSION` records. On a new tab the plan rows
     start collapsed; on a tab being restyled (``new_tab=False``) their
     heights are the plan writer's and are not touched — a restyle must not
     squash the plan it is showing."""
     sid, last = sheet_id, LAST_COLUMN
+    look = _v1_look(midnight)
     requests: list[dict] = [
         _dimension(sid, "COLUMNS", i, i + 1, {"pixelSize": width})
         for i, width in enumerate(COLUMN_WIDTHS)
     ]
     requests.append(_dimension(sid, "COLUMNS", _CALC - 1, last, {"hiddenByUser": True}))
     plan_rows = {r: COLLAPSED_ROW_PIXELS for r in range(PLAN_FIRST_ROW, PLAN_LAST_ROW + 1)}
-    requests += _row_height_requests(sid, {**ROW_HEIGHTS, **(plan_rows if new_tab else {})})
+    heights = {**ROW_HEIGHTS, 1: look["title_px"]}
+    if look["fit_rows"]:
+        # Rows whose text wraps are left to fit it: a fixed height would cut it.
+        fitted = [*range(WAITING_FIRST_ROW, WAITING_FIRST_ROW + WAITING_ROWS),
+                  *range(SENDERS_FIRST_ROW, SENDERS_FIRST_ROW + SENDER_ROWS)]
+        heights = {row: px for row, px in heights.items() if row not in fitted}
+    requests += _row_height_requests(sid, {**heights, **(plan_rows if new_tab else {})})
     requests.append({"mergeCells": {
         "range": _grid(sid, _NUM, HEADLINE[1], _LINK, HEADLINE[1]), "mergeType": "MERGE_ALL",
     }})
@@ -884,37 +938,78 @@ def look_requests(sheet_id: int, *, new_tab: bool = True) -> list[dict]:
     glance_first, glance_last = GLANCE_ROWS[0], GLANCE_ROWS[-1]
     waiting_last = WAITING_FIRST_ROW + WAITING_ROWS - 1
     senders_last = SENDERS_FIRST_ROW + SENDER_ROWS - 1
+    link, section, head = look["link"], look["section"], look["table_head"]
     requests += [
-        _format(sid, 1, 1, last, ROW_COUNT, valign="MIDDLE", size=TYPE_BODY_PT, color=BODY_TEXT),
-        _format(sid, 1, 1, _LINK + 1, 1, fill=BRAND_BLUE),
-        _format(sid, *TITLE, color=WHITE, bold=True, size=TYPE_TITLE_PT),
-        _format(sid, _NUM, HEADLINE[1], _LINK, HEADLINE[1], size=TYPE_SECTION_PT, bold=True,
+        _format(sid, 1, 1, last, ROW_COUNT, valign="MIDDLE", size=TYPE_BODY_PT, color=look["body"]),
+        _format(sid, 1, 1, _LINK + 1, 1, fill=look["band"]),
+        _format(sid, *TITLE, color=look["band_text"], bold=True, size=look["title_pt"]),
+        _format(sid, _NUM, HEADLINE[1], _LINK, HEADLINE[1], size=look["headline_pt"], bold=True,
                 wrap="WRAP"),
         _format(sid, _NUM, PLAN_FIRST_ROW, _NUM, PLAN_LAST_ROW, bold=True, halign="CENTER"),
         _format(sid, _TEXT, PLAN_FIRST_ROW, _TEXT, PLAN_LAST_ROW, bold=True, wrap="WRAP"),
         _format(sid, _NOTE, PLAN_FIRST_ROW, _NOTE, PLAN_LAST_ROW, wrap="WRAP"),
-        _format(sid, _LINK, PLAN_FIRST_ROW, _LINK, PLAN_LAST_ROW, **_LINK_LOOK),
+        _format(sid, _LINK, PLAN_FIRST_ROW, _LINK, PLAN_LAST_ROW, **link),
         _format(sid, *FOOTNOTE, size=TYPE_NOTE_PT),
-        *[_format(sid, _NUM, row, **_SECTION_LOOK) for row in sections],
+        *[_format(sid, _NUM, row, **section) for row in sections],
         _format(sid, _TEXT, glance_first, _TEXT, glance_last, bold=True),
-        _format(sid, _NUM, glance_first, _NUM, glance_last, size=TYPE_NUMBER_PT, bold=True,
-                color=BRAND_BLUE, halign="RIGHT", number=("NUMBER", "0")),
+        _format(sid, _NUM, glance_first, _NUM, glance_last, size=look["number_pt"], bold=True,
+                color=look["number"], halign="RIGHT", number=("NUMBER", "0")),
         _format(sid, _NOTE, glance_first, _NOTE, glance_last, wrap="WRAP"),
-        _format(sid, _LINK, glance_first, _LINK, glance_last, **_LINK_LOOK),
-        _format(sid, *WAITING_ALL, size=TYPE_NOTE_PT, **_LINK_LOOK),
-        _format(sid, _NUM, WAITING_HEAD_ROW, _LINK, WAITING_HEAD_ROW, **_TABLE_HEAD_LOOK),
-        _format(sid, _NUM, SENDERS_HEAD_ROW, _LINK, SENDERS_HEAD_ROW, **_TABLE_HEAD_LOOK),
-        _format(sid, _TEXT, WAITING_FIRST_ROW, _TEXT, waiting_last, bold=True, wrap="CLIP"),
-        _format(sid, _NOTE, WAITING_FIRST_ROW, _NOTE, waiting_last, wrap="CLIP"),
-        _format(sid, _LINK, WAITING_FIRST_ROW, _LINK, waiting_last, **_LINK_LOOK),
-        _format(sid, _NUM, SENDERS_FIRST_ROW, _NUM, senders_last, bold=True, color=BRAND_BLUE,
+        _format(sid, _LINK, glance_first, _LINK, glance_last, **link),
+        _format(sid, *WAITING_ALL, size=TYPE_NOTE_PT, **link),
+        _format(sid, _NUM, WAITING_HEAD_ROW, _LINK, WAITING_HEAD_ROW, **head),
+        _format(sid, _NUM, SENDERS_HEAD_ROW, _LINK, SENDERS_HEAD_ROW, **head),
+        _format(sid, _TEXT, WAITING_FIRST_ROW, _TEXT, waiting_last, bold=True, wrap=look["row_wrap"]),
+        _format(sid, _NOTE, WAITING_FIRST_ROW, _NOTE, waiting_last, wrap=look["row_wrap"]),
+        _format(sid, _LINK, WAITING_FIRST_ROW, _LINK, waiting_last, **link),
+        _format(sid, _NUM, SENDERS_FIRST_ROW, _NUM, senders_last, bold=True, color=look["number"],
                 halign="RIGHT", number=("NUMBER", "0")),
-        _format(sid, _TEXT, SENDERS_FIRST_ROW, _NOTE, senders_last, wrap="CLIP"),
-        _format(sid, _LINK, SENDERS_FIRST_ROW, _LINK, senders_last, **_LINK_LOOK),
+        _format(sid, _TEXT, SENDERS_FIRST_ROW, _NOTE, senders_last, wrap=look["row_wrap"]),
+        _format(sid, _LINK, SENDERS_FIRST_ROW, _LINK, senders_last, **link),
         _format(sid, *FOOTER, size=TYPE_NOTE_PT),
         _format(sid, _DAY, _DAY_FIRST_ROW, _DAY, _DAY_LAST_ROW, number=("DATE", "d mmm")),
     ]
+    if midnight:
+        requests += _midnight_extras(sid)
     return requests
+
+
+def _midnight_extras(sid: int) -> list[dict]:
+    """What Midnight adds to the v1 tab beyond value swaps, as the approved
+    render draws it: a white 3 px gap above and below each plan chip (rule
+    change 5); a hairline under every at-a-glance, waiting and sender row
+    (and over the first glance row); list rows top-aligned with the body
+    padding, so a wrapped next action does not float its neighbours to the
+    middle; evidence and glance notes muted; the glance number kept off the
+    label."""
+    gap = {"style": "SOLID_THICK", "colorStyle": {"rgbColor": rgb(WHITE)}}
+    hair = _midnight.rule_line()
+    glance_first, glance_last = GLANCE_ROWS[0], GLANCE_ROWS[-1]
+    waiting_last = WAITING_FIRST_ROW + WAITING_ROWS - 1
+    senders_last = SENDERS_FIRST_ROW + SENDER_ROWS - 1
+    padded = {"padding": dict(_midnight.PADDING)}
+    out = [
+        {"updateBorders": {"range": _grid(sid, _NUM, PLAN_FIRST_ROW, _NUM, PLAN_LAST_ROW),
+                           "top": gap, "bottom": gap, "innerHorizontal": gap}},
+        {"updateBorders": {"range": _grid(sid, _NUM, glance_first, _LINK, glance_last),
+                           "top": hair, "bottom": hair, "innerHorizontal": hair}},
+        _format(sid, _NOTE, PLAN_FIRST_ROW, _NOTE, PLAN_LAST_ROW, color=_midnight.MUTED_TEXT),
+        _format(sid, _NOTE, glance_first, _NOTE, glance_last, color=_midnight.MUTED_TEXT),
+        {"repeatCell": {
+            "range": _grid(sid, _NUM, glance_first, _NUM, glance_last),
+            "cell": {"userEnteredFormat": {"padding": {"top": 0, "right": 14, "bottom": 0, "left": 0}}},
+            "fields": "userEnteredFormat.padding"}},
+    ]
+    for first, last in ((WAITING_FIRST_ROW, waiting_last), (SENDERS_FIRST_ROW, senders_last)):
+        out += [
+            {"updateBorders": {"range": _grid(sid, _NUM, first, _LINK, last),
+                               "bottom": hair, "innerHorizontal": hair}},
+            {"repeatCell": {
+                "range": _grid(sid, _NUM, first, _LINK, last),
+                "cell": {"userEnteredFormat": {"verticalAlignment": "TOP", **padded}},
+                "fields": "userEnteredFormat.verticalAlignment,userEnteredFormat.padding"}},
+        ]
+    return out
 
 
 def _boolean_rule(sheet_id: int, cells: tuple[int, int, int, int], condition: str, fmt: dict,
@@ -952,6 +1047,18 @@ CHIP_ORDER: tuple[str, ...] = (
     CHIP_OVERDUE, CHIP_DUE_SOON, CHIP_OVERDUE_REPLY, CHIP_REPLY, CHIP_CHASING, CHIP_CAUTION,
     CHIP_TIDY,
 )
+#: The same chips in Midnight: fills only for time urgency — red tint for a
+#: passed date, amber for due soon and for the two waits, the accent tint
+#: for a reply, neutral for the rest.
+MIDNIGHT_CHIP_STYLE: dict[str, tuple[str, str, bool]] = {
+    CHIP_OVERDUE: (_midnight.DUE_OVERDUE_FILL, _midnight.DUE_OVERDUE_TEXT, True),
+    CHIP_DUE_SOON: (_midnight.DUE_SOON_FILL, _midnight.DUE_SOON_TEXT, True),
+    CHIP_OVERDUE_REPLY: (_midnight.DUE_SOON_FILL, _midnight.DUE_SOON_TEXT, True),
+    CHIP_CHASING: (_midnight.DUE_SOON_FILL, _midnight.DUE_SOON_TEXT, True),
+    CHIP_REPLY: (_midnight.IN_PROGRESS_FILL, _midnight.IN_PROGRESS_TEXT, True),
+    CHIP_CAUTION: (_midnight.FYI_FILL, _midnight.NEUTRAL_TEXT, False),
+    CHIP_TIDY: (_midnight.FYI_FILL, _midnight.NEUTRAL_TEXT, False),
+}
 #: Chips that are not something to act on today.
 NOT_URGENT = frozenset({CHIP_CAUTION, CHIP_TIDY})
 CHIP_STYLE: dict[str, tuple[str, str, bool]] = {
@@ -965,7 +1072,7 @@ CHIP_STYLE: dict[str, tuple[str, str, bool]] = {
 }
 
 
-def rule_requests(sheet_id: int, *, start: int = 0) -> list[dict]:
+def rule_requests(sheet_id: int, *, start: int = 0, midnight: bool = False) -> list[dict]:
     """The conditional formats, in precedence order: a stale plan first (it
     greys its own chips), then the chips, then the three alarm counts. Red
     text only ever marks a real alarm. They point at G9 and K, never at
@@ -974,20 +1081,23 @@ def rule_requests(sheet_id: int, *, start: int = 0) -> list[dict]:
     stale = f'{g3}<>"", {g3}<{_iso_day()}'
     first_chip = f"${column_letter(_NUM)}{PLAN_FIRST_ROW}"  # $B4: relative row, so each row its own
     status_col = column_letter(_CALC + 4)  # K: the waiting spill's status
-    alarm = _look(None, DEADLINE_OVERDUE_TEXT, bold=True)
+    look = _v1_look(midnight)
+    alarm = _look(None, DEADLINE_OVERDUE_TEXT if not midnight else _midnight.DEADLINE_OVERDUE_TEXT, bold=True)
+    waiting = _look(None, look["waiting_alarm"], bold=True)
+    chips = MIDNIGHT_CHIP_STYLE if midnight else CHIP_STYLE
     spec: list[tuple[tuple[int, int, int, int], str, dict]] = [
-        ((_NUM, HEADLINE[1], _LINK, HEADLINE[1]), stale, _look(BAND_TINT, BODY_TEXT, bold=True)),
-        ((_NUM, PLAN_FIRST_ROW, _LINK, PLAN_LAST_ROW), stale, _look(WHITE, DONE_TEXT, bold=False)),
+        ((_NUM, HEADLINE[1], _LINK, HEADLINE[1]), stale, _look(*look["stale_head"], bold=True)),
+        ((_NUM, PLAN_FIRST_ROW, _LINK, PLAN_LAST_ROW), stale, _look(*look["stale_plan"], bold=False)),
     ]
     for chip in CHIP_ORDER:
-        fill, text, bold = CHIP_STYLE[chip]
+        fill, text, bold = chips[chip]
         spec.append(((_NUM, PLAN_FIRST_ROW, _NUM, PLAN_LAST_ROW), f"{first_chip}={_q(chip)}",
                      _look(fill, text, bold=bold)))
     spec += [
         ((_NUM, _OVERDUE_ROW, _NUM, _OVERDUE_ROW), f"N({a1((_NUM, _OVERDUE_ROW), fixed=True)})>0", alarm),
-        ((_NOTE, _WAITING_ROW, _NOTE, _WAITING_ROW), f"{a1(OVERDUE_REPLIES, fixed=True)}>0", alarm),
+        ((_NOTE, _WAITING_ROW, _NOTE, _WAITING_ROW), f"{a1(OVERDUE_REPLIES, fixed=True)}>0", waiting),
         ((_NUM, WAITING_FIRST_ROW, _NUM, WAITING_FIRST_ROW + WAITING_ROWS - 1),
-         f"${status_col}{WAITING_FIRST_ROW}={_q(STATUS_OVERDUE_REPLY)}", alarm),
+         f"${status_col}{WAITING_FIRST_ROW}={_q(STATUS_OVERDUE_REPLY)}", waiting),
     ]
     return [_boolean_rule(sheet_id, cells, cond, fmt, start + i) for i, (cells, cond, fmt) in enumerate(spec)]
 
@@ -1032,19 +1142,32 @@ def _chart(
     return {"addChart": {"chart": chart}}
 
 
-def chart_requests(sheet_id: int, *, daily_id: int | None, kinds_id: int | None) -> list[dict]:
+def chart_requests(
+    sheet_id: int, *, daily_id: int | None, kinds_id: int | None, midnight: bool = False,
+) -> list[dict]:
     """Emails per day (columns, no legend) and kinds of email over two
     periods (bars, legend on top, values at the bar ends). No titles: the
     sheet row above each chart is its title."""
-    return [
+    now, before = _v1_look(midnight)["series"]
+    added = [
         _chart(sheet_id, daily_id, chart_type="COLUMN", legend="NO_LEGEND", domain=_DAY,
-               series=[(_DAY_COUNT, BRAND_BLUE)], last_row=_DAY_LAST_ROW,
+               series=[(_DAY_COUNT, now)], last_row=_DAY_LAST_ROW,
                anchor_row=DAILY_CHART_ROW, height=CHART_DAILY_HEIGHT, axis="LEFT_AXIS",
                labels=False),
         _chart(sheet_id, kinds_id, chart_type="BAR", legend="TOP_LEGEND", domain=_KIND,
-               series=[(_KIND_NOW, BRAND_BLUE), (_KIND_BEFORE, NEWSLETTER_GREY)],
+               series=[(_KIND_NOW, now), (_KIND_BEFORE, before)],
                last_row=_KIND_LAST_ROW, anchor_row=KINDS_CHART_ROW, height=CHART_KINDS_HEIGHT,
                axis="BOTTOM_AXIS", labels=True),
+    ]
+    if not midnight:
+        return added
+    # Sheets drops series colours sent with addChart (read back live: none
+    # stored) and keeps them from an updateChartSpec in the same batch. A
+    # chart whose id Sheets chooses cannot be addressed in it, and keeps the
+    # default colours.
+    return added + [
+        {"updateChartSpec": {"chartId": chart_id, "spec": request["addChart"]["chart"]["spec"]}}
+        for chart_id, request in ((daily_id, added[0]), (kinds_id, added[1])) if chart_id is not None
     ]
 
 
@@ -1073,6 +1196,7 @@ def _free(wanted: int, taken: set[int]) -> int | None:
 def creation_requests(
     meta: dict, *, sheet_id: int, inbox_id: int, upcoming_id: int, worktree_id: int | None,
     taken_charts: set[int] = frozenset(), taken_protected: set[int] = frozenset(),
+    midnight: bool = False,
 ) -> list[dict]:
     """The whole tab as ONE atomic batch: any stale marker dropped, the tab
     added leftmost under the chosen id, its look, its words and formulas, the
@@ -1093,15 +1217,15 @@ def creation_requests(
             "frozenRowCount": 1, "hideGridlines": True,
         },
     }}})
-    requests += look_requests(sheet_id)
+    requests += look_requests(sheet_id, **({"midnight": True} if midnight else {}))
     requests += _cells_requests(sheet_id, {
         **static_cells(),
         **formula_cells(inbox_id=inbox_id, upcoming_id=upcoming_id, worktree_id=worktree_id),
     })
-    requests += rule_requests(sheet_id)
+    requests += rule_requests(sheet_id, **({"midnight": True} if midnight else {}))
     requests += chart_requests(
         sheet_id, daily_id=_free(CHART_DAILY_ID, set(taken_charts)),
-        kinds_id=_free(CHART_KINDS_ID, set(taken_charts)),
+        kinds_id=_free(CHART_KINDS_ID, set(taken_charts)), **({"midnight": True} if midnight else {}),
     )
     protected: dict = {"range": {"sheetId": sheet_id}, "description": PROTECTION_NOTE, "warningOnly": True}
     if _free(PROTECTED_RANGE_ID, set(taken_protected)) is not None:

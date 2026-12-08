@@ -68,11 +68,19 @@ from .sheet_layout import (
     FOCUS_WHEN_OVERDUE_ONE, FOCUS_WHEN_TODAY, FOCUS_WHEN_TOMORROW, FOCUS_WHEN_WAITING_MANY,
     FOCUS_WHEN_WAITING_ONE, INBOX_TAB, MONTH_NAMES, UPCOMING_TAB, WORKTREE_TAB,
 )
-from .sheet_style import (
-    BODY_TEXT, BRAND_BLUE, DEADLINE_SOON_TEXT, DUE_LATER_FILL, DUE_LATER_TEXT, DUE_OVERDUE_FILL,
-    DUE_OVERDUE_TEXT, DUE_SOON_FILL, DUE_SOON_TEXT, HEADER_ROW_PIXELS, TYPE_NOTE_PT, TYPE_SECTION_PT,
-    WHITE, _cell_format, rgb,
-)
+from . import sheet_style as style
+from .sheet_layout import FOCUS_MIDNIGHT_HEAD_PIXELS, FOCUS_MIDNIGHT_WIDTHS, FOCUS_MIDNIGHT_WRAPS
+from .sheet_style import Classic, _cell_format, rgb
+
+#: The classic look's values, which every request built with
+#: ``midnight=False`` reads — exactly what develop sent.
+BODY_TEXT, BRAND_BLUE, DEADLINE_SOON_TEXT, WHITE = (
+    Classic.BODY_TEXT, Classic.BRAND_BLUE, Classic.DEADLINE_SOON_TEXT, Classic.WHITE)
+DUE_LATER_FILL, DUE_LATER_TEXT, DUE_OVERDUE_FILL, DUE_OVERDUE_TEXT = (
+    Classic.DUE_LATER_FILL, Classic.DUE_LATER_TEXT, Classic.DUE_OVERDUE_FILL, Classic.DUE_OVERDUE_TEXT)
+DUE_SOON_FILL, DUE_SOON_TEXT, HEADER_ROW_PIXELS = (
+    Classic.DUE_SOON_FILL, Classic.DUE_SOON_TEXT, Classic.HEADER_ROW_PIXELS)
+TYPE_NOTE_PT, TYPE_SECTION_PT = Classic.TYPE_NOTE_PT, Classic.TYPE_SECTION_PT
 from .worktree import ACT_WITHIN_DAYS, FOCUS_MAX_ROWS, SLIPPED_AFTER_DAYS, Focus, Process
 
 # --------------------------------------------------------------------------- #
@@ -426,19 +434,50 @@ def pending(tab: Tab) -> list[list[str]]:  # noqa: ARG001 — the same for every
     return [_line(FOCUS_PENDING_STORY), _line(FOCUS_PENDING_HOW), list(FOCUS_HEADERS)]
 
 
-def content_hash(grid: list[list[str]]) -> str:
+def content_hash(grid: list[list[str]], *, midnight: bool = False) -> str:
     """A fingerprint of the tab as it would be written, order included. The
     stamp is not in ``grid``, so the passing of time alone never changes it
-    — but a "Tomorrow" that became "Today" at midnight does."""
+    — but a "Tomorrow" that became "Today" at midnight does.
+
+    ``midnight`` salts it with the look's version, so the first build after
+    ``INBOX_THEME`` turns on rewrites the tab (its links and hairlines come
+    with the content); without it the hash is exactly develop's."""
     digest = hashlib.sha256()
+    if midnight:
+        digest.update(style.THEME_VERSION.encode() + b"\x1d")
     for row in grid:
         digest.update("\x1f".join(row).encode("utf-8", "replace"))
         digest.update(b"\x1e")
     return digest.hexdigest()
 
 
+def _midnight_link_cell(url: str) -> dict:
+    """"Open email" linked to ``url``, in Midnight's link colour and with no
+    underline — :func:`dashboard._link_cell`'s cell otherwise."""
+    if not url:
+        return {}
+    return {
+        "userEnteredValue": {"stringValue": "Open email"},
+        "textFormatRuns": [{"startIndex": 0, "format": {
+            "link": {"uri": url}, "foregroundColor": rgb(style.LINK_TEXT), "underline": style.LINK_UNDERLINE,
+        }}],
+        "userEnteredFormat": {"textFormat": {"link": {"uri": url}}},
+    }
+
+
+def _hairline(cell: dict) -> dict:
+    """``cell`` with the row's hairline under it (rule change 7: drawn by the
+    content write, under conversation rows only)."""
+    out = dict(cell)
+    fmt = dict(out.get("userEnteredFormat") or {})
+    fmt["borders"] = {"bottom": style.rule_line()}
+    out["userEnteredFormat"] = fmt
+    return out
+
+
 def content_requests(
     sheet_id: int, grid: list[list[str]], *, stamp: str, clear_filter: bool = True,
+    midnight: bool = False,
 ) -> list[dict]:
     """The whole rectangle — rows 1 to :data:`LAST_ROW`, every column — as
     ONE ``updateCells``: ``grid`` on top, blanks under it. Text only; a URL
@@ -457,8 +496,11 @@ def content_requests(
     for index in range(LAST_ROW):
         line = grid[index] if index < len(grid) else [""] * WIDTH
         cells = [_text_cell(value) for value in line]
-        if index >= FOCUS_FIRST_ROW - 1 and line[_LINK]:
-            cells[_LINK] = _link_cell(line[_LINK])
+        conversation = index >= FOCUS_FIRST_ROW - 1 and bool(line[_LINK])
+        if conversation:
+            cells[_LINK] = (_midnight_link_cell if midnight else _link_cell)(line[_LINK])
+        if midnight and conversation:
+            cells = [_hairline(cell) for cell in cells]
         rows.append({"values": cells})
     rows[FOCUS_STORY_ROW - 1]["values"][WIDTH - 1] = _text_cell(stamp)
     return [
@@ -466,7 +508,10 @@ def content_requests(
         {"updateCells": {
             "start": {"sheetId": sheet_id, "rowIndex": 0, "columnIndex": 0},
             "rows": rows,
-            "fields": _CONTENT_FIELDS,
+            # Midnight also writes every cell's borders: the hairline under a
+            # conversation row, none anywhere else — so a row that is no
+            # longer a conversation loses its line.
+            "fields": _CONTENT_FIELDS + (",userEnteredFormat.borders" if midnight else ""),
         }},
     ]
 
@@ -499,15 +544,69 @@ def _text_rule(rng: dict, kind: str, text: str, fmt: dict, index: int) -> dict:
     }}}
 
 
-def rule_requests(sheet_id: int) -> list[dict]:
-    """Colour on the "When" cell only, with Upcoming's meaning: red, a date
-    has passed; amber, today or tomorrow; green, dated and not yet pressing;
-    none, no date — however long an undated row has waited. And the stamp
-    turns amber when it says the tab was not updated."""
+def _rule_ranges(sheet_id: int) -> tuple[dict, dict]:
     when = {"sheetId": sheet_id, "startRowIndex": FOCUS_FIRST_ROW - 1,
             "startColumnIndex": 0, "endColumnIndex": 1}
     stamp = {"sheetId": sheet_id, "startRowIndex": FOCUS_STORY_ROW - 1, "endRowIndex": FOCUS_STORY_ROW,
              "startColumnIndex": WIDTH - 1, "endColumnIndex": WIDTH}
+    return when, stamp
+
+
+def _midnight_rules(sheet_id: int) -> list[tuple[dict, str, str, dict]]:
+    """Midnight's "When": the chip fills only for time urgency — red tint for
+    a passed date, amber for today or tomorrow — and "In N days" plain ink
+    over the column's muted base (rule change 6). The stamp turns amber when
+    it says the tab was not updated."""
+    when, stamp = _rule_ranges(sheet_id)
+    soon = style.look(style.DUE_SOON_FILL, style.DUE_SOON_TEXT, bold=True)
+    return [
+        (when, "TEXT_STARTS_WITH", FOCUS_OVERDUE_WORD,
+         style.look(style.DUE_OVERDUE_FILL, style.DUE_OVERDUE_TEXT, bold=True)),
+        (dict(when), "TEXT_EQ", FOCUS_WHEN_TODAY, soon),
+        (dict(when), "TEXT_EQ", FOCUS_WHEN_TOMORROW, dict(soon)),
+        (dict(when), "TEXT_STARTS_WITH", FOCUS_IN_PREFIX, style.look(None, style.BODY_TEXT, bold=False)),
+        (stamp, "TEXT_STARTS_WITH", FOCUS_STALE_PREFIX, style.look(None, style.DEADLINE_SOON_TEXT, bold=True)),
+    ]
+
+
+def rule_signature(rule: dict) -> tuple | None:
+    """What makes a rule one of the agent's on a focus tab: its condition and
+    the range it covers, as written — never its colours, which Sheets hands
+    back in its own form. ``None`` for a rule with no single range."""
+    ranges = (rule or {}).get("ranges") or []
+    condition = ((rule or {}).get("booleanRule") or {}).get("condition") or {}
+    values = condition.get("values") or []
+    if len(ranges) != 1 or len(values) != 1:
+        return None
+    rng = ranges[0]
+    return (
+        condition.get("type"), str((values[0] or {}).get("userEnteredValue") or ""),
+        int(rng.get("sheetId") or 0), int(rng.get("startRowIndex") or 0),
+        int(rng.get("startColumnIndex") or 0), rng.get("endColumnIndex"),
+    )
+
+
+def agent_rule_signatures(sheet_id: int) -> set[tuple]:
+    """Every rule the agent writes on a focus tab, in either look. The rules
+    are built-in text conditions — no formula, so ";" locales take them — and
+    so cannot carry ``sheet_style.RULE_TAG``: they are told from hers by
+    matching their condition and range exactly (``theme-C-midnight-spec``:
+    "matched exactly")."""
+    built = [r["addConditionalFormatRule"]["rule"] for r in rule_requests(sheet_id)]
+    built += [r["addConditionalFormatRule"]["rule"] for r in rule_requests(sheet_id, midnight=True)]
+    return {sig for sig in map(rule_signature, built) if sig is not None}
+
+
+def rule_requests(sheet_id: int, *, midnight: bool = False, start: int = 0) -> list[dict]:
+    """Colour on the "When" cell only, with Upcoming's meaning: red, a date
+    has passed; amber, today or tomorrow; green, dated and not yet pressing;
+    none, no date — however long an undated row has waited. And the stamp
+    turns amber when it says the tab was not updated. ``midnight``: the
+    Midnight set (:func:`_midnight_rules`)."""
+    if midnight:
+        return [_text_rule(rng, kind, text, fmt, start + index)
+                for index, (rng, kind, text, fmt) in enumerate(_midnight_rules(sheet_id))]
+    when, stamp = _rule_ranges(sheet_id)
     soon = _cell_format(DUE_SOON_FILL, DUE_SOON_TEXT, bold=True)
     rules = [
         (when, "TEXT_STARTS_WITH", FOCUS_OVERDUE_WORD,
@@ -517,12 +616,50 @@ def rule_requests(sheet_id: int) -> list[dict]:
         (dict(when), "TEXT_STARTS_WITH", FOCUS_IN_PREFIX, _cell_format(DUE_LATER_FILL, DUE_LATER_TEXT)),
         (stamp, "TEXT_STARTS_WITH", FOCUS_STALE_PREFIX, _cell_format(None, DEADLINE_SOON_TEXT, bold=True)),
     ]
-    return [_text_rule(rng, kind, text, fmt, index) for index, (rng, kind, text, fmt) in enumerate(rules)]
+    return [_text_rule(rng, kind, text, fmt, start + index)
+            for index, (rng, kind, text, fmt) in enumerate(rules)]
 
 
-def look_requests(sheet_id: int) -> list[dict]:
+def _midnight_cells(sheet_id: int) -> list[dict]:
+    """Midnight's cell formats on a focus tab (no widths or heights): quiet
+    head rows, the header band, ink body text with padding, the bold "what to
+    do" column, a muted "When" column, wrap on every text column and the
+    link in link colour. No gridlines."""
+    sid, last = sheet_id, FOCUS_GRID_ROWS
+    g = style.grid_range
+    head = (0, 6, 0, 8)
+    requests = [
+        style.hide_gridlines(sid),
+        style.repeat(g(sid, row=0, end_row=FOCUS_HOW_ROW, col=0, end_col=WIDTH), size=style.TYPE_NOTE_PT,
+                     color=style.MUTED_TEXT, bold=False, valign="MIDDLE", wrap="OVERFLOW_CELL",
+                     padding=dict(zip(("top", "right", "bottom", "left"), head))),
+        style.repeat(g(sid, row=0, end_row=1, col=0, end_col=1), size=style.TYPE_SECTION_PT, bold=True,
+                     color=style.BODY_TEXT),
+        style.repeat(g(sid, row=0, end_row=1, col=WIDTH - 1, end_col=WIDTH), halign="RIGHT"),
+        style.header_look(sid, row=FOCUS_HEADER_ROW - 1, width=WIDTH),
+        style.repeat(g(sid, row=FOCUS_FIRST_ROW - 1, end_row=last, col=0, end_col=WIDTH),
+                     color=style.BODY_TEXT, valign="TOP", padding=style.PADDING),
+        style.repeat(g(sid, row=FOCUS_FIRST_ROW - 1, end_row=last, col=FOCUS_HEADERS.index("Next action"),
+                       end_col=FOCUS_HEADERS.index("Next action") + 1), bold=True),
+        style.repeat(g(sid, row=FOCUS_FIRST_ROW - 1, end_row=last, col=0, end_col=1), color=style.MUTED_TEXT),
+    ]
+    requests += [
+        style.repeat(g(sid, row=FOCUS_FIRST_ROW - 1, end_row=last, col=index, end_col=index + 1), wrap=wrap)
+        for index, wrap in enumerate(FOCUS_MIDNIGHT_WRAPS)
+    ]
+    requests.append(style.link_look(sid, _LINK, row=FOCUS_FIRST_ROW - 1, end_row=last, number=False))
+    return requests
+
+
+def look_requests(sheet_id: int, *, midnight: bool = False) -> list[dict]:
     """Widths, the three head rows' heights, and every cell's format. Applied
     once, in the creation batch; what she changes afterwards stays hers."""
+    if midnight:
+        requests = [style.width_request(sheet_id, index, width)
+                    for index, width in enumerate(FOCUS_MIDNIGHT_WIDTHS)]
+        requests += [style.height_request(sheet_id, row, row + 1, pixels)
+                     for row, pixels in enumerate(FOCUS_MIDNIGHT_HEAD_PIXELS)]
+        return requests + _midnight_cells(sheet_id)
     sid, last = sheet_id, FOCUS_GRID_ROWS
     requests = [
         _dimension(sid, "COLUMNS", index, index + 1, {"pixelSize": width})
@@ -570,7 +707,7 @@ def marker_requests(meta: dict, tab: Tab, sheet_id: int) -> list[dict]:
     return requests
 
 
-def creation_requests(meta: dict, tab: Tab, *, sheet_id: int, index: int) -> list[dict]:
+def creation_requests(meta: dict, tab: Tab, *, sheet_id: int, index: int, midnight: bool = False) -> list[dict]:
     """The whole tab as ONE atomic batch: any unreadable marker of its own
     dropped, the tab added at ``index`` under the chosen id, its look, its
     first words and header, the colour rules, the edit warning, and — last —
@@ -588,9 +725,9 @@ def creation_requests(meta: dict, tab: Tab, *, sheet_id: int, index: int) -> lis
     return [
         *stale,
         {"addSheet": {"properties": properties}},
-        *look_requests(sheet_id),
-        *content_requests(sheet_id, pending(tab), stamp="", clear_filter=False),
-        *rule_requests(sheet_id),
+        *look_requests(sheet_id, midnight=midnight),
+        *content_requests(sheet_id, pending(tab), stamp="", clear_filter=False, midnight=midnight),
+        *rule_requests(sheet_id, midnight=midnight),
         {"addProtectedRange": {"protectedRange": {
             "range": {"sheetId": sheet_id}, "description": FOCUS_PROTECTION_NOTE, "warningOnly": True,
         }}},
@@ -609,4 +746,45 @@ def grid_repair_requests(sheet_id: int, *, rows: int | None, columns: int | None
     if columns is not None and columns < WIDTH:
         requests.append({"appendDimension": {
             "sheetId": sheet_id, "dimension": "COLUMNS", "length": WIDTH - int(columns)}})
+    return requests
+
+
+# --------------------------------------------------------------------------- #
+# The one-time Midnight restyle of a focus tab that exists (``INBOX_THEME``)
+# --------------------------------------------------------------------------- #
+
+#: The head rows a restyle reads back (row 1 to the header), as A1 without
+#: the tab: their stored fills, the widths of their columns, their heights.
+RESTYLE_RANGE = f"A1:{chr(ord('A') + WIDTH - 1)}{FOCUS_HEADER_ROW}"
+
+
+def restyle_requests(sheet: dict, sheet_id: int) -> list[dict]:
+    """Midnight over a focus tab of the agent's that was made in the classic
+    look, from ``sheet`` — its entry in ``sheet_style.theme_live`` (every
+    rule of the tab, and :data:`RESTYLE_RANGE`'s stored look). The tab is the agent's view, rewritten
+    whole and warning-protected, so its cell formats are simply set; what she
+    may have changed is compared first: a width or a head row's height only
+    while it still holds the classic value, the header band only on cells
+    still classic blue, and of the conditional rules only the agent's own
+    (:func:`agent_rule_signatures`) are replaced — hers keep precedence. The
+    tab's colour is left alone: Midnight's is the same blue."""
+    formats, widths, heights = style.stored_grid(sheet)
+    rules = (sheet or {}).get("conditionalFormats") or []
+    signatures = agent_rule_signatures(sheet_id)
+    ours = [i for i, rule in enumerate(rules) if rule_signature(rule) in signatures]
+    requests: list[dict] = [
+        {"deleteConditionalFormatRule": {"sheetId": sheet_id, "index": i}} for i in sorted(ours, reverse=True)
+    ]
+    classic_heights = (FOCUS_STORY_ROW_PIXELS, FOCUS_HOW_ROW_PIXELS, HEADER_ROW_PIXELS)
+    for row, (before, after) in enumerate(zip(classic_heights, FOCUS_MIDNIGHT_HEAD_PIXELS)):
+        if heights.get(row) == before:
+            requests.append(style.height_request(sheet_id, row, row + 1, after))
+    for index, (before, after) in enumerate(zip(FOCUS_COLUMN_WIDTHS, FOCUS_MIDNIGHT_WIDTHS)):
+        if widths.get(index) == before:
+            requests.append(style.width_request(sheet_id, index, after))
+    cells = _midnight_cells(sheet_id)
+    header = style.header_look(sheet_id, row=FOCUS_HEADER_ROW - 1, width=WIDTH)
+    requests += [request for request in cells if request != header]
+    requests += style.swapped_header(sheet_id, formats, row=FOCUS_HEADER_ROW - 1, width=WIDTH)
+    requests += rule_requests(sheet_id, midnight=True, start=len(rules) - len(ours))
     return requests

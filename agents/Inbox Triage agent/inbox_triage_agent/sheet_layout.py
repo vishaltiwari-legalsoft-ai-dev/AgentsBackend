@@ -185,6 +185,14 @@ FOCUS_COLUMN_WIDTHS: tuple[int, ...] = (125, 340, 250, 150, 125, 110, 90)
 FOCUS_COLUMN_WRAPS: tuple[str, ...] = (
     "OVERFLOW_CELL", "WRAP", "WRAP", "CLIP", "CLIP", "CLIP", "CLIP",
 )
+#: The same in the Midnight look (``INBOX_THEME``): 1,290 in all; every text
+#: column wraps, only the link clips, and "When" still overflows.
+FOCUS_MIDNIGHT_WIDTHS: tuple[int, ...] = (128, 358, 290, 170, 132, 128, 84)
+FOCUS_MIDNIGHT_WRAPS: tuple[str, ...] = (
+    "OVERFLOW_CELL", "WRAP", "WRAP", "WRAP", "WRAP", "WRAP", "CLIP",
+)
+#: Midnight's three head rows, in pixels: story, how a row leaves, header.
+FOCUS_MIDNIGHT_HEAD_PIXELS: tuple[int, int, int] = (36, 24, 36)
 #: Row 1: the story sentence (A) and the stamp (last column). Row 2: how a
 #: row leaves. Row 3: the header. All three frozen; conversations from row 4.
 FOCUS_STORY_ROW, FOCUS_HOW_ROW, FOCUS_HEADER_ROW, FOCUS_FIRST_ROW = 1, 2, 3, 4
