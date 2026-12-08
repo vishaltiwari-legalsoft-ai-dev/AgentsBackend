@@ -73,11 +73,16 @@ class FakeStore:
         #: ``(user_id, shard) -> shard document`` — the thread index, kept by
         #: the store's own pure patch/build rules.
         self.thread_index: dict[tuple[str, int], dict] = {}
+        #: ``(user_id, shard) -> shard document`` — the routes (S2), kept by
+        #: the store's own pure per-shard rule.
+        self.routes: dict[tuple[str, int], dict] = {}
         #: Tracking-row reads as Firestore bills them, full scans among them,
         #: and how many times the thread index was built from a full scan.
+        #: Route reads count in ``reads`` too, so every read-count pin sees them.
         self.reads = 0
         self.full_reads = 0
         self.index_builds = 0
+        self.route_reads = 0
 
     def get_inbox_model_breaker(self):
         return copy.deepcopy(self.model_breaker)
@@ -199,6 +204,8 @@ class FakeStore:
         return len(docs)
 
     def delete_inbox_messages(self, user_id):
+        """As the real one: the thread index AND the routes go with the rows."""
+        self.delete_inbox_routes(user_id)
         for key in [k for k in self.thread_index if k[0] == user_id]:
             del self.thread_index[key]
         keys = [k for k, d in self.messages.items() if d["user_id"] == user_id]
@@ -221,6 +228,39 @@ class FakeStore:
             _deep_merge(self.thread_index.setdefault((user_id, shard), {}), copy.deepcopy(patch))
         self.index_builds += 1
         return firestore_repo.inbox_thread_index_rows(built, user_id, epoch=epoch)
+
+    def get_inbox_routes(self, user_id, *, epoch, now=None):
+        """One read per shard id, present or not — as a ``get_all`` is billed."""
+        self.reads += firestore_repo.INBOX_ROUTES_SHARDS
+        self.route_reads += firestore_repo.INBOX_ROUTES_SHARDS
+        shards = {s: copy.deepcopy(d) for (u, s), d in self.routes.items() if u == user_id}
+        return firestore_repo.inbox_routes_from_shards(
+            shards, user_id, epoch=epoch, now=now or datetime.now(timezone.utc))
+
+    def save_inbox_routes(self, user_id, routes, *, epoch, now=None):
+        """The real write's rule, shard by shard: one billed read per shard
+        touched (the transaction's), validation before anything."""
+        when = now or datetime.now(timezone.utc)
+        entries = firestore_repo.inbox_route_entries(routes, now=when)
+        by_shard: dict[int, dict] = {}
+        for thread_id, entry in entries.items():
+            by_shard.setdefault(firestore_repo.inbox_route_shard(thread_id), {})[thread_id] = entry
+        stored = 0
+        for shard, incoming in by_shard.items():
+            self.reads += 1
+            self.route_reads += 1
+            doc, count = firestore_repo.inbox_routes_shard_written(
+                copy.deepcopy(self.routes.get((user_id, shard))), user_id, shard, incoming,
+                epoch=epoch, now=when)
+            if doc is not None:
+                self.routes[(user_id, shard)] = doc
+            stored += count
+        self.events.append("routes")
+        return stored
+
+    def delete_inbox_routes(self, user_id):
+        for key in [k for k in self.routes if k[0] == user_id]:
+            del self.routes[key]
 
     def get_users_by_ids(self, user_ids):
         """``self.users`` is keyed by address for readability; the real read
@@ -552,6 +592,7 @@ STORE_SEAMS = (
     "get_inbox_connection", "save_inbox_connection", "delete_inbox_connection",
     "list_inbox_messages", "save_inbox_messages", "delete_inbox_messages", "get_users_by_ids",
     "get_inbox_thread_index", "save_inbox_thread_index",
+    "get_inbox_routes", "save_inbox_routes", "delete_inbox_routes",
     "take_inbox_lease", "renew_inbox_lease", "release_inbox_lease",
     "list_connected_inbox_user_ids", "list_revoked_inbox_connections",
     "get_inbox_model_breaker", "open_inbox_model_breaker", "claim_inbox_model_probe",
@@ -4884,6 +4925,808 @@ def test_the_stores_build_is_merged_in_so_writes_during_the_read_survive(monkeyp
         {"user_id": UID, "message_id": "s", "kind": "sent", "thread_id": "t1",
          "received_at": "2026-09-18T09:30:00+05:30"},
     ]
+
+
+# ---- the routes (S2): what the Sorter, a rule or she decided per conversation ----
+# ``inbox_triage_routes/{user_id}__{NN}``: 32 shards by a digest of the thread
+# id, read by id, written in a transaction that reads the shards it touches —
+# which is where "her correction is never overwritten" is enforced.
+
+ROUTES_EPOCH = "2026-09-17T09:00:00+00:00"
+
+
+class _MemTxn:
+    """A transaction over the in-memory Firestore: reads are billed and see the
+    committed state; the writes go out together, as one commit, at the end."""
+
+    def __init__(self, db):
+        self._db, self.ops = db, []
+
+    def get_all(self, refs):
+        return list(self._db.get_all(refs))
+
+    def set(self, ref, data, merge=False):
+        self.ops.append(("set", ref.key, copy.deepcopy(data), merge))
+
+
+def _mem_transact(db, *, retries: int = 0):
+    """``firestore_repo._transact`` over ``db``. ``fn`` first runs ``retries``
+    times with its writes thrown away — as Firestore re-runs a transaction that
+    met contention — so only the last attempt's writes and answer count."""
+    def run(fn):
+        for _ in range(retries):
+            fn(_MemTxn(db))
+        txn = _MemTxn(db)
+        result = fn(txn)
+        if txn.ops:
+            batch = _MemBatch(db)
+            batch.ops = txn.ops
+            batch.commit()
+        return result
+    return run
+
+
+@pytest.fixture()
+def mem_db(monkeypatch) -> _MemFirestore:
+    db = _MemFirestore()
+    monkeypatch.setattr(firestore_repo, "_db", lambda: db)
+    monkeypatch.setattr(firestore_repo, "_transact", _mem_transact(db))
+    return db
+
+
+def _route(w="now", s="model", *, seen=NOW - timedelta(days=1), wv=1, **extra) -> dict:
+    return {"w": w, "wv": wv, "s": s, "seen": seen.isoformat() if isinstance(seen, datetime) else seen, **extra}
+
+
+def _unsorted(n: int, *, h="0123456789ab", seen=NOW - timedelta(days=1), **extra) -> dict:
+    """A "not sorted yet" entry: the model left it out ``n`` fires running."""
+    return {"n": n, "h": h, "s": "model", "seen": seen.isoformat() if isinstance(seen, datetime) else seen,
+            **extra}
+
+
+def _tids_on(shard: int, count: int, *, start: int = 0) -> list[str]:
+    """Gmail-shaped thread ids (16 hex) whose routes live on ``shard``."""
+    found, n = [], start
+    while len(found) < count:
+        tid = f"{n * 7919 + 0x18c5f3a2b1d40000:016x}"
+        if firestore_repo.inbox_route_shard(tid) == shard:
+            found.append(tid)
+        n += 1
+    return found
+
+
+def _route_docs(db, user_id=UID) -> dict[str, dict]:
+    return {key[1]: doc for key, doc in db.docs.items()
+            if key[0] == firestore_repo.INBOX_ROUTES and key[1].startswith(f"{user_id}__")}
+
+
+def test_routes_round_trip_by_id_in_32_reads_and_never_a_query(mem_db, monkeypatch):
+    monkeypatch.setattr(_MemCollection, "where", lambda *a, **k: pytest.fail("routes are read by id, never queried"))
+    a, b, c = "18c5f3a2b1d4e6f7", "18c5f3a2b1d4e6f8", "18c5f3a2b1d4e6f9"
+    assert firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW) == {}
+    assert mem_db.reads == firestore_repo.INBOX_ROUTES_SHARDS == 32, "a missing shard is a billed read, and empty"
+
+    d = "18c5f3a2b1d4e6fa"
+    stored = firestore_repo.save_inbox_routes(UID, {
+        a: _route("now", r="urgent", h="0123456789ab"),
+        b: _route("later", "rule", wv="r1"),
+        c: _route("optional", seen="2026-09-16T10:05:00+05:30", t="tab-7", tv=3, r="survey"),
+        d: _unsorted(2, h="ba9876543210"),
+    }, epoch=ROUTES_EPOCH, now=NOW)
+    assert stored == 4
+
+    mem_db.reads = 0
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)
+    assert mem_db.reads == 32
+    at = NOW.isoformat(timespec="seconds")
+    seen = (NOW - timedelta(days=1)).isoformat()
+    assert got == {
+        a: {"w": "now", "r": "urgent", "wv": 1, "ws": "model", "t": None, "tv": None, "ts": None,
+            "at": at, "seen": seen, "h": "0123456789ab", "n": None},
+        b: {"w": "later", "r": None, "wv": "r1", "ws": "rule", "t": None, "tv": None, "ts": None,
+            "at": at, "seen": seen, "h": None, "n": None},
+        c: {"w": "optional", "r": "survey", "wv": 1, "ws": "model", "t": "tab-7", "tv": 3, "ts": "model",
+            "at": at, "seen": "2026-09-16T10:05:00+05:30", "h": None, "n": None},
+        d: {"w": None, "r": None, "wv": None, "ws": "model", "t": None, "tv": None, "ts": None,
+            "at": at, "seen": seen, "h": "ba9876543210", "n": 2},
+    }, "every field back as written, the later slice's t/tv untouched, absent ones as None"
+    for doc_id, doc in _route_docs(mem_db).items():
+        shard = int(doc_id.rsplit("__", 1)[1])
+        assert doc["user_id"] == UID and doc["shard"] == shard and doc["epoch"] == ROUTES_EPOCH
+        assert doc["v"] == firestore_repo.INBOX_ROUTES_VERSION
+        assert all(firestore_repo.inbox_route_shard(tid) == shard for tid in doc["routes"])
+
+
+def test_the_route_shard_of_a_conversation_is_a_stable_digest_and_spread(mem_db):
+    """A digest, never Python's per-process ``hash``: every revision and
+    instance must put a conversation on the same shard."""
+    import hashlib
+
+    tid = "18c5f3a2b1d4e6f7"
+    digest = hashlib.sha1(tid.encode("utf-8")).digest()
+    assert firestore_repo.inbox_route_shard(tid) == int.from_bytes(digest[:4], "big") % 32
+    counts = [0] * firestore_repo.INBOX_ROUTES_SHARDS
+    for index in range(32_000):
+        counts[firestore_repo.inbox_route_shard(f"{index * 7919:016x}")] += 1
+    assert min(counts) > 800 and max(counts) < 1200, counts
+    firestore_repo.save_inbox_routes(UID, {tid: _route()}, epoch=ROUTES_EPOCH, now=NOW)
+    assert list(_route_docs(mem_db)) == [f"{UID}__{firestore_repo.inbox_route_shard(tid):02d}"]
+
+
+def test_a_write_touches_only_its_shards_and_keeps_every_untouched_conversation(mem_db):
+    a, c = _tids_on(3, 2)
+    (b,) = _tids_on(17, 1)
+    firestore_repo.save_inbox_routes(UID, {a: _route("now", t="tab-1", tv=1), c: _route("later"),
+                                           b: _route("optional")}, epoch=ROUTES_EPOCH, now=NOW)
+    mem_db.commits.clear()
+    mem_db.reads = 0
+
+    assert firestore_repo.save_inbox_routes(
+        UID, {a: _route("later", wv=2, seen=NOW)}, epoch=ROUTES_EPOCH, now=NOW) == 1
+    assert mem_db.reads == 1, "the transaction reads the one shard it writes"
+    assert [[(op, key) for op, key, _d, _m in ops] for ops in mem_db.commits] == [
+        [("set", (firestore_repo.INBOX_ROUTES, f"{UID}__03"))]]
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)
+    assert (got[a]["w"], got[a]["wv"], got[a]["seen"]) == ("later", 2, NOW.isoformat())
+    assert (got[a]["t"], got[a]["tv"]) == ("tab-1", 1), "a pair the write does not name is carried over"
+    assert got[c]["w"] == "later" and got[b]["w"] == "optional", "untouched conversations are kept"
+
+    mem_db.commits.clear()
+    assert firestore_repo.save_inbox_routes(
+        UID, {a: _route("later", wv=2, seen=NOW)}, epoch=ROUTES_EPOCH, now=NOW + timedelta(minutes=5)) == 1
+    assert mem_db.commits == [], "the same decision sent again writes nothing (only its time would change)"
+    assert firestore_repo.save_inbox_routes(UID, {}, epoch=ROUTES_EPOCH, now=NOW) == 0
+    assert mem_db.commits == []
+
+
+def test_her_correction_is_never_overwritten_by_the_model_or_a_rule_even_from_a_stale_read(mem_db):
+    """Enforced in the store, inside the transaction that reads the shard: the
+    fire decided from a read taken BEFORE she corrected it, and still loses."""
+    (tid,) = _tids_on(5, 1)
+    firestore_repo.save_inbox_routes(UID, {tid: _route("now")}, epoch=ROUTES_EPOCH, now=NOW)
+    before = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)  # the fire's read
+    assert before[tid]["ws"] == "model"
+
+    # She corrects it from the panel while that fire is still running...
+    assert firestore_repo.save_inbox_routes(
+        UID, {tid: _route("optional", "user", wv=None)}, epoch=ROUTES_EPOCH, now=NOW) == 1
+    mem_db.commits.clear()
+    # ...and the fire then writes what it decided from its stale read.
+    assert firestore_repo.save_inbox_routes(
+        UID, {tid: _route("later", wv=2, seen=NOW)}, epoch=ROUTES_EPOCH, now=NOW) == 0
+    assert firestore_repo.save_inbox_routes(
+        UID, {tid: _route("now", "rule", seen=NOW)}, epoch=ROUTES_EPOCH, now=NOW) == 0
+    assert mem_db.commits == [], "a refused write writes nothing"
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)[tid]
+    assert (got["w"], got["ws"], got["wv"]) == ("optional", "user", None)
+
+    # She may change her own mind.
+    assert firestore_repo.save_inbox_routes(
+        UID, {tid: _route("now", "user", wv=None)}, epoch=ROUTES_EPOCH, now=NOW) == 1
+    assert firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)[tid]["w"] == "now"
+
+
+def test_the_route_rule_itself_user_wins_and_an_older_decision_never_replaces_a_newer_one():
+    merged = firestore_repo.inbox_routes_merged
+    entries = firestore_repo.inbox_route_entries
+    newer = entries({"t1": _route("now", seen=NOW)}, now=NOW)["t1"]
+    older = entries({"t1": _route("later", wv=2, seen=NOW - timedelta(hours=1))}, now=NOW)["t1"]
+    hers = entries({"t1": _route("optional", "user", seen=NOW - timedelta(days=3))}, now=NOW)["t1"]
+
+    assert merged({"t1": newer}, {"t1": older}, now=NOW) == ({"t1": newer}, 0), "a stale fire's answer"
+    routes, stored = merged({"t1": older}, {"t1": newer}, now=NOW)
+    assert stored == 1 and routes["t1"]["w"] == "now"
+    same_moment_new_version = entries({"t1": _route("later", wv=2, seen=NOW)}, now=NOW)["t1"]
+    assert merged({"t1": newer}, {"t1": same_moment_new_version}, now=NOW)[0]["t1"]["wv"] == 2
+    for incoming in (newer, entries({"t1": _route("now", "rule", seen=NOW)}, now=NOW)["t1"]):
+        assert merged({"t1": hers}, {"t1": incoming}, now=NOW) == ({"t1": hers}, 0)
+    assert merged({"t1": newer}, {"t1": hers}, now=NOW)[0]["t1"]["ws"] == "user", "hers always lands"
+
+
+def test_the_sorters_own_reading_and_fingerprint_are_stored_as_they_are(mem_db):
+    """The contract with ``sorter``: ``Reading.as_route()`` plus the caller's
+    ``h`` and ``seen`` is a valid write, read back field for field, and
+    ``needs_sort`` then agrees nothing is to be asked."""
+    from inbox_triage_agent import sorter
+
+    conv = sorter.Conversation.make(key="18c5f3a2b1d4e6f7", title="Budget review", next_action="Send figures",
+                                    latest_summary="Asks for Q3 figures next quarter", your_move=True,
+                                    waiting_days=2, other_side="CFO", kind="request")
+    reading = sorter.Reading(sorter.WHEN_LATER, "later_period", sorter.SOURCE_MODEL)
+    entry = {**reading.as_route(), "h": conv.fingerprint, "seen": NOW.isoformat()}
+    assert firestore_repo.save_inbox_routes(UID, {conv.key: entry}, epoch=ROUTES_EPOCH, now=NOW) == 1
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)[conv.key]
+    assert (got["w"], got["r"], got["wv"], got["ws"], got["h"]) == (
+        reading.when, reading.reason, reading.version, reading.source, conv.fingerprint)
+    assert got["ts"] is None, "the Sorter's s decides the when, not a tab it did not name"
+    assert sorter.needs_sort(got, conv, now=NOW) is False
+
+
+def test_the_w_group_is_carried_over_when_a_write_names_only_the_tab(mem_db):
+    (tid,) = _tids_on(8, 1)
+    firestore_repo.save_inbox_routes(UID, {tid: _route("later", r="no_rush", wv=4, h="0123456789ab")},
+                                     epoch=ROUTES_EPOCH, now=NOW)
+    assert firestore_repo.save_inbox_routes(
+        UID, {tid: {"t": "tab-2", "tv": 1, "s": "rule", "seen": NOW.isoformat(), "h": "0123456789ab"}},
+        epoch=ROUTES_EPOCH, now=NOW) == 1
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)[tid]
+    assert (got["w"], got["r"], got["wv"]) == ("later", "no_rush", 4), "w, r and wv travel together"
+    assert (got["t"], got["tv"], got["ts"]) == ("tab-2", 1, "rule")
+
+
+def test_a_conversation_the_model_left_out_is_stored_with_n_and_h_and_no_w(mem_db):
+    (tid,) = _tids_on(10, 1)
+    fake = FakeStore()
+    for n in (1, 2):
+        assert firestore_repo.save_inbox_routes(UID, {tid: _unsorted(n)}, epoch=ROUTES_EPOCH, now=NOW) == 1
+        assert fake.save_inbox_routes(UID, {tid: _unsorted(n)}, epoch=ROUTES_EPOCH, now=NOW) == 1
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)[tid]
+    assert (got["w"], got["r"], got["wv"], got["n"], got["h"]) == (None, None, None, 2, "0123456789ab")
+    assert fake.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW) == {tid: got}, "the fake keeps it by the same rule"
+
+
+def test_n_is_reset_when_a_reading_lands_and_a_left_out_note_clears_a_reading(mem_db):
+    """``n`` and ``w`` never coexist: a reading drops ``n``; a later "left
+    out" note (on newer facts) drops the reading, because ``needs_sort``
+    only counts ``n`` when there is no ``w``. ``t``/``tv`` are kept."""
+    (tid,) = _tids_on(11, 1)
+    firestore_repo.save_inbox_routes(UID, {tid: _unsorted(2, t="tab-1", tv=1)}, epoch=ROUTES_EPOCH, now=NOW)
+    firestore_repo.save_inbox_routes(UID, {tid: _route("now", r="request", h="0123456789ab")},
+                                     epoch=ROUTES_EPOCH, now=NOW)
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)[tid]
+    assert (got["w"], got["r"], got["n"], got["t"]) == ("now", "request", None, "tab-1")
+
+    firestore_repo.save_inbox_routes(UID, {tid: _unsorted(1, h="ffffffffffff", seen=NOW)},
+                                     epoch=ROUTES_EPOCH, now=NOW)
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)[tid]
+    assert (got["w"], got["r"], got["wv"], got["n"], got["h"], got["t"]) == (
+        None, None, None, 1, "ffffffffffff", "tab-1")
+
+    # h is always the write's: a write that does not name it leaves none.
+    firestore_repo.save_inbox_routes(UID, {tid: _route("later", seen=NOW)}, epoch=ROUTES_EPOCH, now=NOW)
+    assert firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)[tid]["h"] is None
+
+
+def test_a_left_out_note_obeys_the_same_older_seen_rule_as_a_reading(mem_db):
+    (tid,) = _tids_on(13, 1)
+    firestore_repo.save_inbox_routes(UID, {tid: _route("now", seen=NOW)}, epoch=ROUTES_EPOCH, now=NOW)
+    assert firestore_repo.save_inbox_routes(
+        UID, {tid: _unsorted(1, seen=NOW - timedelta(hours=1))}, epoch=ROUTES_EPOCH, now=NOW) == 0
+    assert firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)[tid]["w"] == "now"
+
+    (other,) = _tids_on(13, 1, start=10_000)
+    firestore_repo.save_inbox_routes(UID, {other: _unsorted(1, seen=NOW)}, epoch=ROUTES_EPOCH, now=NOW)
+    assert firestore_repo.save_inbox_routes(
+        UID, {other: _route("later", seen=NOW - timedelta(hours=1))}, epoch=ROUTES_EPOCH, now=NOW) == 0
+    assert firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)[other]["n"] == 1
+
+
+def test_her_correction_is_untouched_by_a_left_out_note(mem_db):
+    (tid,) = _tids_on(14, 1)
+    firestore_repo.save_inbox_routes(UID, {tid: _route("optional", "user", wv=None)}, epoch=ROUTES_EPOCH, now=NOW)
+    mem_db.commits.clear()
+    assert firestore_repo.save_inbox_routes(
+        UID, {tid: _unsorted(1, h="ffffffffffff", seen=NOW)}, epoch=ROUTES_EPOCH, now=NOW) == 0
+    assert mem_db.commits == []
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)[tid]
+    assert (got["w"], got["ws"], got["n"], got["h"]) == ("optional", "user", None, None)
+
+
+# ---- contract fixes 2026-12-08: who decided is per group, corrections lapse
+# with new facts, a confirmed reading refreshes its time, read shape = write
+# shape, and every shard carries a TTL time ----
+
+
+def test_who_decided_is_recorded_per_group_and_protects_only_that_group(mem_db):
+    (tid,) = _tids_on(24, 1)
+    seen = NOW.isoformat()
+    firestore_repo.save_inbox_routes(UID, {tid: _route("later", r="no_rush", h="0123456789ab", seen=seen)},
+                                     epoch=ROUTES_EPOCH, now=NOW)
+    # She picks a tab: the when stays the model's.
+    assert firestore_repo.save_inbox_routes(UID, {tid: {"t": "tab-2", "tv": 1, "ts": "user", "seen": seen}},
+                                            epoch=ROUTES_EPOCH, now=NOW) == 1
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)[tid]
+    assert (got["w"], got["ws"], got["t"], got["ts"]) == ("later", "model", "tab-2", "user")
+    assert (got["h"], got["at"]) == ("0123456789ab", NOW.isoformat(timespec="seconds")), (
+        "a tab choice is not a new reading: the reading's fingerprint and time stay")
+
+    # A model write may still re-decide the when, but never her tab.
+    later = NOW + timedelta(hours=1)
+    assert firestore_repo.save_inbox_routes(UID, {tid: _route(
+        "now", r="urgent", h="0123456789ab", seen=later, t="tab-9", tv=2)}, epoch=ROUTES_EPOCH, now=later) == 1
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=later)[tid]
+    assert (got["w"], got["ws"], got["t"], got["tv"], got["ts"]) == ("now", "model", "tab-2", 1, "user")
+    mem_db.commits.clear()
+    assert firestore_repo.save_inbox_routes(UID, {tid: {"t": "tab-9", "tv": 2, "ts": "model", "seen": later.isoformat()}},
+                                            epoch=ROUTES_EPOCH, now=later) == 0
+    assert mem_db.commits == [], "a model tab write onto her tab is refused and writes nothing"
+    # ``s`` is shorthand for the decider of every group the write names.
+    (other,) = _tids_on(24, 1, start=10_000)
+    firestore_repo.save_inbox_routes(UID, {other: _route("now", "rule", t="tab-1", tv=1)}, epoch=ROUTES_EPOCH, now=NOW)
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)[other]
+    assert (got["ws"], got["ts"]) == ("rule", "rule")
+
+
+def test_her_when_correction_lapses_only_when_the_facts_change_and_the_news_is_not_older(mem_db):
+    old, new = "0123456789ab", "ffffffffffff"
+    tids = _tids_on(25, 5)
+    hers = lambda h=old: {"w": "optional", "ws": "user", "seen": NOW.isoformat(), **({"h": h} if h else {})}  # noqa: E731
+    firestore_repo.save_inbox_routes(UID, {tids[0]: hers(), tids[1]: hers(), tids[2]: hers(), tids[3]: hers(None),
+                                           tids[4]: hers()}, epoch=ROUTES_EPOCH, now=NOW)
+    later = NOW + timedelta(hours=2)
+    assert firestore_repo.save_inbox_routes(UID, {
+        tids[0]: _route("now", r="urgent", h=old, seen=later),            # same facts: hers stands
+        tids[1]: _route("now", r="urgent", h=new, seen=later),            # new mail: the reading lands
+        tids[2]: _route("now", r="urgent", h=new, seen=NOW - timedelta(hours=1)),  # older news: refused
+        tids[3]: _route("now", r="urgent", h=new, seen=later),            # hers has no h: never replaced
+        tids[4]: _unsorted(1, h=new, seen=NOW),                          # a note on new facts, equal seen: lands
+    }, epoch=ROUTES_EPOCH, now=later) == 2
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=later)
+    assert [(got[t]["w"], got[t]["ws"], got[t]["h"]) for t in tids] == [
+        ("optional", "user", old), ("now", "model", new), ("optional", "user", old),
+        ("optional", "user", None), (None, "model", new)]
+    assert got[tids[4]]["n"] == 1
+    assert firestore_repo.save_inbox_routes(UID, {tids[0]: _unsorted(1, h=old, seen=later)},
+                                            epoch=ROUTES_EPOCH, now=later) == 0, "a note on the same facts: refused"
+
+
+def test_a_confirmed_reading_refreshes_its_time_after_a_day_and_writes_nothing_within_one(mem_db):
+    (tid,) = _tids_on(26, 1)
+    entry = _route("later", r="no_rush", h="0123456789ab", seen=NOW)
+    firestore_repo.save_inbox_routes(UID, {tid: entry}, epoch=ROUTES_EPOCH, now=NOW)
+    mem_db.commits.clear()
+    for hours in (1, 24):
+        assert firestore_repo.save_inbox_routes(UID, {tid: entry}, epoch=ROUTES_EPOCH,
+                                                now=NOW + timedelta(hours=hours)) == 1
+    assert mem_db.commits == [], "the same reading within a day: nothing written"
+    confirmed = NOW + timedelta(days=30)
+    assert firestore_repo.save_inbox_routes(UID, {tid: entry}, epoch=ROUTES_EPOCH, now=confirmed) == 1
+    assert len(mem_db.commits) == 1
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=confirmed)[tid]
+    assert got["at"] == confirmed.isoformat(timespec="seconds") and got["w"] == "later"
+
+
+def test_every_entry_the_store_returns_is_a_valid_write_that_changes_nothing(mem_db):
+    tids = _tids_on(27, 5)
+    firestore_repo.save_inbox_routes(UID, {
+        tids[0]: _route("now", r="urgent", h="0123456789ab"),
+        tids[1]: _unsorted(2),
+        tids[2]: {"t": "tab-1", "tv": 1, "ts": "user", "seen": NOW.isoformat()},
+        tids[3]: _route("optional", "user", wv=None, t="tab-2", tv=None),
+        tids[4]: {"w": "later", "ws": "rule", "t": None, "ts": "model", "seen": NOW.isoformat()},
+    }, epoch=ROUTES_EPOCH, now=NOW)
+    read = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)
+    assert {t: firestore_repo.inbox_route_problem(t, e) for t, e in read.items()} == dict.fromkeys(tids)
+    mem_db.commits.clear()
+    assert firestore_repo.save_inbox_routes(UID, read, epoch=ROUTES_EPOCH, now=NOW) == 5
+    assert mem_db.commits == [] and firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW) == read
+
+
+@pytest.mark.parametrize("tid, entry, code", [
+    ("bad/id", _route(), "bad_thread_id"),
+    ("t1", "nope", "not_a_dict"),
+    ("t1", {**_route(), "subject": "x"}, "unknown_field"),
+    ("t1", {"s": "model", "seen": NOW.isoformat()}, "names_nothing"),
+    ("t1", _route("soon"), "bad_when"),
+    ("t1", _route(r="Not A Code"), "bad_reason"),
+    ("t1", _route(wv=True), "bad_version"),
+    ("t1", {"r": "urgent", "t": "x", "s": "model", "seen": NOW.isoformat()}, "when_field_without_w"),
+    ("t1", {"w": "now", "seen": NOW.isoformat()}, "no_decider"),
+    ("t1", _route(s="admin"), "bad_decider"),
+    ("t1", {**_route(), "ws": "rule"}, "decider_conflict"),
+    ("t1", _route(t="x" * 65), "bad_tab"),
+    ("t1", {"tv": 1, "w": "now", "s": "model", "seen": NOW.isoformat()}, "tab_field_without_t"),
+    ("t1", _route(n=1), "n_with_w"),
+    ("t1", _unsorted(1, s="user"), "n_by_user"),
+    ("t1", _unsorted(-1), "bad_n"),
+    ("t1", _unsorted(1, h="0123"), "bad_fingerprint"),
+    ("t1", {k: v for k, v in _route().items() if k != "seen"}, "bad_seen"),
+    ("t1", _route(at="soon"), "bad_at"),
+])
+def test_a_caller_can_check_each_entry_and_gets_a_code(tid, entry, code, mem_db):
+    assert firestore_repo.inbox_route_problem(tid, entry) == code
+    with pytest.raises(ValueError, match=code):
+        firestore_repo.save_inbox_routes(UID, {"ok1": _route(), tid: entry}, epoch=ROUTES_EPOCH, now=NOW)
+    assert mem_db.reads == 0 and mem_db.commits == [], "a bad entry still stops the write before any I/O"
+
+
+def test_every_shard_written_carries_a_ttl_time_120_days_on_that_moves_with_each_write(mem_db):
+    """``expire_at`` is a timestamp (a datetime, which the client stores as a
+    Firestore Timestamp) for a TTL policy: a shard nobody writes for 120 days
+    holds only conversations silent past the 90-day window, so its deletion
+    hides nothing; one written regularly never expires."""
+    a, b = _tids_on(28, 2)
+    firestore_repo.save_inbox_routes(UID, {a: _route()}, epoch=ROUTES_EPOCH, now=NOW)
+    doc = _route_docs(mem_db)[f"{UID}__28"]
+    assert doc["expire_at"] == NOW + timedelta(days=firestore_repo.INBOX_ROUTES_TTL_DAYS) and doc["expire_at"].tzinfo
+    assert firestore_repo.INBOX_ROUTES_TTL_DAYS == 120
+    assert firestore_repo.INBOX_ROUTES_TTL_DAYS > firestore_repo.INBOX_ROUTES_KEEP_DAYS
+    later = NOW + timedelta(days=10)
+    firestore_repo.save_inbox_routes(UID, {b: _route(seen=later)}, epoch=ROUTES_EPOCH, now=later)
+    assert _route_docs(mem_db)[f"{UID}__28"]["expire_at"] == later + timedelta(days=120)
+
+
+def test_a_retried_transaction_applies_the_write_once_and_answers_from_its_last_attempt(mem_db, monkeypatch):
+    monkeypatch.setattr(firestore_repo, "_transact", _mem_transact(mem_db, retries=2))
+    tids = _tids_on(9, 3)
+    assert firestore_repo.save_inbox_routes(
+        UID, {tid: _route() for tid in tids}, epoch=ROUTES_EPOCH, now=NOW) == 3
+    assert len(mem_db.commits) == 1
+    assert set(firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)) == set(tids)
+
+
+def test_a_big_write_goes_out_a_few_shards_a_transaction(mem_db):
+    routes = {tid: _route() for shard in range(32) for tid in _tids_on(shard, 2)}
+    mem_db.reads = 0
+    assert firestore_repo.save_inbox_routes(UID, routes, epoch=ROUTES_EPOCH, now=NOW) == 64
+    assert mem_db.reads == 32, "one read per shard touched"
+    assert [len(ops) for ops in mem_db.commits] == [8, 8, 8, 8]
+
+
+def test_conversations_silent_past_90_days_are_pruned_when_their_shard_is_written(mem_db):
+    old, kept, fresh = _tids_on(4, 3)
+    (far,) = _tids_on(20, 1)
+    then = NOW - timedelta(days=95)
+    firestore_repo.save_inbox_routes(UID, {old: _route(seen=then), far: _route(seen=then)},
+                                     epoch=ROUTES_EPOCH, now=then)
+    firestore_repo.save_inbox_routes(UID, {kept: _route("later", "user", seen=NOW - timedelta(days=90))},
+                                     epoch=ROUTES_EPOCH, now=NOW)
+
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)
+    assert set(got) == {kept}, "silent more than 90 days reads as gone; exactly 90 days is kept"
+
+    assert firestore_repo.save_inbox_routes(UID, {fresh: _route(seen=NOW)}, epoch=ROUTES_EPOCH, now=NOW) == 1
+    docs = _route_docs(mem_db)
+    assert set(docs[f"{UID}__04"]["routes"]) == {kept, fresh}, "pruned in the shard that was written"
+    assert set(docs[f"{UID}__20"]["routes"]) == {far}, "bounded: a shard not written is not touched"
+    assert firestore_repo.save_inbox_routes(
+        UID, {_tids_on(4, 1, start=10_000)[0]: _route(seen=then)}, epoch=ROUTES_EPOCH, now=NOW) == 0, (
+        "a decision about a conversation already silent past 90 days is not stored")
+
+
+def test_a_shard_over_its_cap_drops_its_oldest_model_decisions_first(mem_db, monkeypatch, caplog):
+    monkeypatch.setattr(firestore_repo, "INBOX_ROUTES_MAX_PER_SHARD", 3)
+    hers, m1, m2, m3, m4 = _tids_on(6, 5)
+    firestore_repo.save_inbox_routes(UID, {
+        hers: _route("optional", "user", seen=NOW - timedelta(days=9)),
+        m1: _route(seen=NOW - timedelta(days=8)), m2: _route(seen=NOW - timedelta(days=7)),
+        m3: _route(seen=NOW - timedelta(days=6)), m4: _route(seen=NOW - timedelta(days=5)),
+    }, epoch=ROUTES_EPOCH, now=NOW)
+    assert set(firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)) == {hers, m3, m4}
+    assert "cap" in caplog.text
+
+
+@pytest.mark.parametrize("bad", [
+    {"bad/id": _route()},
+    {"": _route()},
+    {"t1": _route("soon")},
+    {"t1": _route(s="admin")},
+    {"t1": {k: v for k, v in _route().items() if k != "seen"}},
+    {"t1": _route(seen="last week")},
+    {"t1": {**_route(), "subject": "Re: invoice"}},
+    {"t1": {"s": "model", "seen": NOW.isoformat()}},
+    {"t1": _route(wv=True)},
+    {"t1": {"t": "tab-1", "tv": 1, "wv": 2, "s": "model", "seen": NOW.isoformat()}},
+    {"t1": _route(t="x" * 65)},
+    "not a dict",
+    {"t1": {"r": "urgent", "t": "tab-1", "s": "model", "seen": NOW.isoformat()}},  # r without w
+    {"t1": _route(r="Not A Code")},
+    {"t1": _route(n=1)},  # n and w together
+    {"t1": _unsorted(1, s="user")},
+    {"t1": _unsorted(-1)},
+    {"t1": _unsorted(True)},
+    {"t1": _unsorted(1, h="0123456789AB")},
+    {"t1": _unsorted(1, h="0123")},
+])
+def test_a_malformed_route_is_refused_before_anything_is_read_or_written(mem_db, bad):
+    with pytest.raises(ValueError):
+        firestore_repo.save_inbox_routes(UID, bad, epoch=ROUTES_EPOCH, now=NOW)
+    assert mem_db.reads == 0 and mem_db.commits == []
+
+
+def test_routes_are_siloed_by_the_callers_user_id(mem_db):
+    """Doc ids are assembled only in the store, from the caller's id, with a
+    fixed-width suffix: ``u`` and ``u__01`` can never share a document, an id
+    that would make a path is refused, and a shard whose stored owner is not
+    the caller is never returned."""
+    (tid,) = _tids_on(1, 1)
+    for owner, w in ((UID, "now"), ("u", "later"), ("u__01", "optional")):
+        firestore_repo.save_inbox_routes(owner, {tid: _route(w)}, epoch=ROUTES_EPOCH, now=NOW)
+    for owner, w in ((UID, "now"), ("u", "later"), ("u__01", "optional")):
+        assert {t: e["w"] for t, e in firestore_repo.get_inbox_routes(owner, epoch=ROUTES_EPOCH, now=NOW).items()} == {tid: w}
+    for hostile in ("", f"{UID}/x", None):
+        for call in (lambda: firestore_repo.get_inbox_routes(hostile, epoch=ROUTES_EPOCH, now=NOW),
+                     lambda: firestore_repo.save_inbox_routes(hostile, {tid: _route()}, epoch=ROUTES_EPOCH, now=NOW),
+                     lambda: firestore_repo.delete_inbox_routes(hostile)):
+            with pytest.raises(ValueError):
+                call()
+    mem_db.docs[(firestore_repo.INBOX_ROUTES, f"{UID}__01")]["user_id"] = "u"
+    assert firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW) == {}
+
+
+def test_a_shard_from_a_newer_version_is_neither_read_nor_overwritten(mem_db, caplog):
+    """A rollback to this code must not read, or write over, what a newer
+    encoding stored."""
+    a, b = _tids_on(2, 2)
+    firestore_repo.save_inbox_routes(UID, {a: _route()}, epoch=ROUTES_EPOCH, now=NOW)
+    key = (firestore_repo.INBOX_ROUTES, f"{UID}__02")
+    mem_db.docs[key]["v"] = firestore_repo.INBOX_ROUTES_VERSION + 1
+    newer = copy.deepcopy(mem_db.docs[key])
+    assert firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW) == {}
+    assert firestore_repo.save_inbox_routes(UID, {b: _route()}, epoch=ROUTES_EPOCH, now=NOW) == 0
+    assert mem_db.docs[key] == newer
+    assert "newer" in caplog.text
+
+
+def test_a_disconnect_deletes_her_routes_with_her_rows_and_leaves_everyone_elses(mem_db):
+    """Her corrections go too (decided 2026-12-08): they are Gmail-derived and
+    the same delete serves loss of access. Deletes by id read nothing."""
+    tids = [_tids_on(shard, 1)[0] for shard in (0, 7, 31)]
+    firestore_repo.save_inbox_routes(UID, {tids[0]: _route(), tids[1]: _route("later", "user"),
+                                           tids[2]: _route("optional", "rule")}, epoch=ROUTES_EPOCH, now=NOW)
+    firestore_repo.save_inbox_routes("user-bbbb", {tids[0]: _route()}, epoch=ROUTES_EPOCH, now=NOW)
+    firestore_repo.save_inbox_messages(UID, {"m1": {"status": "ok", "thread_id": tids[0]}})
+    reads = mem_db.reads
+
+    assert firestore_repo.delete_inbox_messages(UID) == 1
+    assert mem_db.reads - reads == 1, "the one row the delete streams; the 32 route deletes are by id"
+    assert _route_docs(mem_db) == {}
+    assert set(firestore_repo.get_inbox_routes("user-bbbb", epoch=ROUTES_EPOCH, now=NOW)) == {tids[0]}
+
+
+def test_a_route_written_late_for_the_old_connection_is_never_the_new_ones(mem_db):
+    """A fire still running across a disconnect writes after the delete: its
+    shard carries the old epoch, so the new connection never reads it, and
+    the new connection's first write to that shard starts it afresh."""
+    late, new = _tids_on(12, 2)
+    firestore_repo.delete_inbox_routes(UID)
+    firestore_repo.save_inbox_routes(UID, {late: _route("optional", "user")}, epoch=ROUTES_EPOCH, now=NOW)
+    reconnected = (NOW + timedelta(hours=1)).isoformat()
+    assert firestore_repo.get_inbox_routes(UID, epoch=reconnected, now=NOW) == {}
+    assert firestore_repo.save_inbox_routes(UID, {new: _route()}, epoch=reconnected, now=NOW) == 1
+    assert set(firestore_repo.get_inbox_routes(UID, epoch=reconnected, now=NOW)) == {new}
+    assert set(_route_docs(mem_db)[f"{UID}__12"]["routes"]) == {new}, "the old connection's entry is gone"
+
+
+def test_disconnect_and_loss_of_access_both_take_the_routes_with_the_rows(connected, monkeypatch):
+    import time as _time
+
+    monkeypatch.setattr(gmail_oauth, "revoke", lambda token: True)
+    epoch = connected.connections[UID]["gmail"]["connected_at"]
+    for owner in (UID, "user-gone", "user-stays"):
+        connected.connections.setdefault(owner, _connected_doc())
+        connected.save_inbox_routes(owner, {"t1": _route(), "t2": _route("later", "user")}, epoch=epoch, now=NOW)
+
+    pipeline.disconnect(UID)
+    assert not [k for k in connected.routes if k[0] == UID]
+    assert pipeline.purge_without_access(["user-gone"], deadline=_time.monotonic() + 60) == 1
+    assert not [k for k in connected.routes if k[0] == "user-gone"]
+    assert set(connected.get_inbox_routes("user-stays", epoch=epoch, now=NOW)) == {"t1", "t2"}
+
+
+def test_a_fire_that_does_not_use_routes_reads_none(connected, mailbox, sheet):
+    """S2 adds the store, not its use: the read-count pins elsewhere stay as
+    they were because no fire reads a route shard yet. Wiring the Sorter in
+    changes this on purpose (32 reads a build, one a shard written)."""
+    connected.connections[UID]["backfill"]["state"] = "done"
+    mailbox.messages = {"a": _message("a", thread="t1")}
+    mailbox.history_added = ["a"]
+    assert pipeline.fire(UID, email=EMAIL, now=NOW).ok
+    assert pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5)).ok
+    assert connected.route_reads == 0 and connected.routes == {}
+
+
+# ---- the routes: independent test pass, 2026-12-08 (senior-tester) ----
+# Plain tests pin behaviour that was verified and had no pin. Tests named
+# ``test_RED_`` are OPEN DEFECTS in the contract between the store and
+# ``sorter.needs_sort``, left failing on purpose: fix the code, never the
+# assertion.
+
+
+def _sorter_conv(key: str, *, summary: str = "Meera asks for the headcount numbers, no rush."):
+    from inbox_triage_agent import sorter
+
+    return sorter.Conversation.make(
+        key=key, title="Q3 hiring plan", next_action="Send Meera the headcount numbers.", latest_summary=summary,
+        your_move=True, waiting_days=2, other_side="Meera Iyer", kind="Action required")
+
+
+def test_needs_sort_reads_every_shape_the_store_returns(mem_db):
+    """Through the real write and the real read (ten fields, absent ones as
+    ``None``) — not a hand-built dict — for every kind of entry the store keeps."""
+    from inbox_triage_agent import sorter
+
+    tids = iter(_tids_on(15, 12))
+    seen = (NOW - timedelta(days=1)).isoformat()
+
+    def stored(entry: dict, *, at: datetime = NOW):
+        conv = _sorter_conv(next(tids))
+        entry = {"seen": seen, **entry}
+        if entry.pop("fingerprinted", True):
+            entry["h"] = conv.fingerprint
+        assert firestore_repo.save_inbox_routes(UID, {conv.key: entry}, epoch=ROUTES_EPOCH, now=at) == 1
+        return conv
+
+    def asked(conv, *, now: datetime = NOW) -> bool:
+        got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=now)[conv.key]
+        assert set(got) == set(firestore_repo._ROUTE_FIELDS)
+        return sorter.needs_sort(got, conv, now=now)
+
+    reading = lambda when, why, source="model": sorter.Reading(when, why, source).as_route()  # noqa: E731
+
+    assert asked(stored(reading("now", "request"))) is False
+    assert asked(stored(reading("optional", "survey")), now=NOW + timedelta(days=60)) is False
+    assert asked(stored(reading("now", "gated", "rule"))) is False, "the gate's reading is a reading"
+    assert asked(stored({"n": sorter.MAX_SORT_ATTEMPTS - 1, "s": "model"})) is True, "left out twice: ask again"
+    assert asked(stored({"n": sorter.MAX_SORT_ATTEMPTS, "s": "model"})) is False, "left out three times: stop"
+    assert asked(stored({"w": "optional", "s": "user"})) is False, "her correction, same facts"
+    assert asked(stored({**reading("now", "request"), "wv": sorter.SORTER_VERSION + 1})) is True
+    assert asked(stored({**reading("now", "request"), "wv": str(sorter.SORTER_VERSION)})) is True, (
+        "the store takes a text version; the Sorter's is an int, and '1' is not 1")
+    assert asked(stored({"t": "tab-1", "tv": 1, "s": "model"})) is True, "a tab alone is not a reading"
+
+    later = stored(reading("later", "no_rush"))
+    assert asked(later, now=NOW + timedelta(days=sorter.LATER_RECHECK_DAYS) - timedelta(seconds=1)) is False
+    assert asked(later, now=NOW + timedelta(days=sorter.LATER_RECHECK_DAYS)) is True
+
+    changed = stored(reading("now", "request"))
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)[changed.key]
+    assert sorter.needs_sort(got, _sorter_conv(changed.key, summary="Meera now needs them today."), now=NOW)
+    assert sorter.needs_sort(firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW).get("unknown"),
+                             _sorter_conv("unknown"), now=NOW), "nothing stored: ask"
+
+
+def test_a_correction_that_lands_between_a_writes_read_and_its_commit_still_wins(mem_db, monkeypatch):
+    """Two writers at once, as Firestore resolves them: the fire's transaction
+    read the shard, she corrected the conversation, the transaction is re-run
+    on what is stored now — and loses. The same for a reading on a newer
+    message that landed in between."""
+    hers, newer = _tids_on(16, 2)
+    firestore_repo.save_inbox_routes(UID, {hers: _route("now"), newer: _route("now")}, epoch=ROUTES_EPOCH, now=NOW)
+    plain = _mem_transact(mem_db)
+
+    def contended(fn):
+        fn(_MemTxn(mem_db))  # first attempt: it read the shard; its writes are thrown away
+        monkeypatch.setattr(firestore_repo, "_transact", plain)
+        firestore_repo.save_inbox_routes(UID, {
+            hers: _route("optional", "user", wv=None),
+            newer: _route("now", r="urgent", seen=NOW + timedelta(minutes=2)),
+        }, epoch=ROUTES_EPOCH, now=NOW)
+        return plain(fn)  # the re-run, against the committed state
+
+    monkeypatch.setattr(firestore_repo, "_transact", contended)
+    assert firestore_repo.save_inbox_routes(UID, {
+        hers: _route("later", r="no_rush", seen=NOW), newer: _route("optional", r="offer", seen=NOW),
+    }, epoch=ROUTES_EPOCH, now=NOW) == 0
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)
+    assert (got[hers]["w"], got[hers]["ws"]) == ("optional", "user")
+    assert (got[newer]["w"], got[newer]["r"]) == ("now", "urgent"), "the stale 'optional' did not hide it"
+
+
+def test_the_90_day_window_is_judged_by_the_instant_whatever_offset_the_time_was_written_in(mem_db):
+    edge, over = _tids_on(18, 2)
+    ist = timezone(timedelta(hours=5, minutes=30))
+    exactly = (NOW - timedelta(days=firestore_repo.INBOX_ROUTES_KEEP_DAYS)).astimezone(ist)
+    assert firestore_repo.save_inbox_routes(UID, {
+        edge: _route(seen=exactly.isoformat()),
+        over: _route(seen=(exactly - timedelta(seconds=1)).isoformat()),
+    }, epoch=ROUTES_EPOCH, now=NOW) == 1, "one second past the window is not stored"
+    assert set(firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)) == {edge}
+    assert firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW + timedelta(seconds=1)) == {}
+    assert set(_route_docs(mem_db)[f"{UID}__18"]["routes"]) == {edge}, "a read never writes"
+
+
+def test_the_cap_keeps_her_corrections_breaks_ties_by_id_and_takes_hers_only_when_nothing_else_is_left(
+        mem_db, monkeypatch, caplog):
+    monkeypatch.setattr(firestore_repo, "INBOX_ROUTES_MAX_PER_SHARD", 2)
+    a, b, c, d = sorted(_tids_on(19, 4))
+    same = NOW - timedelta(days=3)
+    firestore_repo.save_inbox_routes(UID, {
+        d: _route("optional", "user", seen=NOW - timedelta(days=40)),
+        a: _route(seen=same), b: _route(seen=same), c: _unsorted(1, seen=same),
+    }, epoch=ROUTES_EPOCH, now=NOW)
+    assert set(firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)) == {c, d}, (
+        "her (oldest) correction stays; of three equally old model entries the two lowest ids go")
+    assert firestore_repo.save_inbox_routes(UID, {
+        a: _route("now", "user", seen=NOW - timedelta(days=50)), b: _route("later", "user", seen=NOW),
+    }, epoch=ROUTES_EPOCH, now=NOW) == 1
+    assert set(firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)) == {b, d}, (
+        "only corrections are left over the cap: the model's entry, then her oldest, go")
+    assert caplog.text.count("passed its cap") == 2
+
+
+def test_deleting_routes_takes_every_shard_whatever_it_holds_and_twice_is_fine(mem_db):
+    """By id: a shard of another epoch, of a newer version, or with no routes
+    at all goes too, and nobody else's does."""
+    tids = [_tids_on(shard, 1)[0] for shard in (0, 9, 31)]
+    firestore_repo.save_inbox_routes(UID, {tid: _route() for tid in tids}, epoch=ROUTES_EPOCH, now=NOW)
+    firestore_repo.save_inbox_routes("user-bbbb", {tids[0]: _route()}, epoch=ROUTES_EPOCH, now=NOW)
+    mem_db.docs[(firestore_repo.INBOX_ROUTES, f"{UID}__09")]["v"] = firestore_repo.INBOX_ROUTES_VERSION + 1
+    mem_db.docs[(firestore_repo.INBOX_ROUTES, f"{UID}__31")]["epoch"] = "an older connection"
+    reads = mem_db.reads
+    firestore_repo.delete_inbox_routes(UID)
+    firestore_repo.delete_inbox_routes(UID)
+    assert _route_docs(mem_db) == {} and mem_db.reads == reads
+    assert set(_route_docs(mem_db, "user-bbbb")) == {"user-bbbb__00"}
+
+
+# ---- OPEN DEFECTS (red on purpose) ----
+
+
+def test_RED_a_later_reading_confirmed_at_its_recheck_is_not_asked_again_on_the_next_fire(mem_db):
+    """DEFECT (store x needs_sort; latent). ``needs_sort`` re-asks a ``later``
+    reading once its ``at`` is LATER_RECHECK_DAYS old. The store keeps the
+    stored entry — old ``at`` included — when a write "changes nothing but
+    ``at``". So when the model confirms ``later`` on unchanged facts, nothing
+    is written, ``at`` stays 30 days old, and the conversation is asked again
+    on EVERY fire. Unreachable today only because the Worktree closes a thread
+    silent for CLOSED_AFTER_SILENT_DAYS (also 30): the two constants are
+    unrelated, and moving either one makes this live."""
+    from inbox_triage_agent import sorter
+
+    conv = _sorter_conv(_tids_on(21, 1)[0])
+    entry = {**sorter.Reading("later", "no_rush", "model").as_route(), "h": conv.fingerprint, "seen": NOW.isoformat()}
+    assert firestore_repo.save_inbox_routes(UID, {conv.key: entry}, epoch=ROUTES_EPOCH, now=NOW) == 1
+    due = NOW + timedelta(days=sorter.LATER_RECHECK_DAYS)
+    assert sorter.needs_sort(firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=due)[conv.key], conv, now=due)
+
+    # The fire asks again, the model says "later" again, the caller stores it again.
+    firestore_repo.save_inbox_routes(UID, {conv.key: entry}, epoch=ROUTES_EPOCH, now=due)
+    next_fire = due + timedelta(minutes=5)
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=next_fire)[conv.key]
+    assert not sorter.needs_sort(got, conv, now=next_fire), (
+        f"confirmed five minutes ago, yet still due: the stored at is {got['at']}")
+
+
+def test_RED_a_new_message_on_a_conversation_she_corrected_does_not_loop_the_sorter(mem_db):
+    """DEFECT (store x needs_sort; live the day S7 writes a ``user`` entry).
+    ``needs_sort`` asks again when the facts under her correction change; the
+    store then refuses the fresh reading because a ``user`` entry is replaced
+    only by another ``user`` entry — and her entry keeps the OLD fingerprint.
+    So the conversation is asked on every fire for ever, each answer thrown
+    away, and the new message ("needs it today") stays under her old
+    ``optional``. One of the two rules has to give."""
+    from inbox_triage_agent import sorter
+
+    before = _sorter_conv(_tids_on(22, 1)[0])
+    firestore_repo.save_inbox_routes(UID, {before.key: {
+        "w": "optional", "s": "user", "h": before.fingerprint, "seen": (NOW - timedelta(days=2)).isoformat(),
+    }}, epoch=ROUTES_EPOCH, now=NOW)
+    read = lambda: firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=NOW)[before.key]  # noqa: E731
+    assert not sorter.needs_sort(read(), before, now=NOW), "her correction sticks while nothing changes"
+
+    after = _sorter_conv(before.key, summary="Meera now says the board needs the numbers today.")
+    assert sorter.needs_sort(read(), after, now=NOW), "a new message: asked again, as documented"
+    fresh = {**sorter.Reading("now", "urgent", "model").as_route(), "h": after.fingerprint, "seen": NOW.isoformat()}
+    firestore_repo.save_inbox_routes(UID, {before.key: fresh}, epoch=ROUTES_EPOCH, now=NOW)
+    got = read()
+    assert not sorter.needs_sort(got, after, now=NOW), (
+        f"asked again on the very next fire, for ever: stored w={got['w']!r} s={got['s']!r}, the fresh "
+        "reading was refused and the stored fingerprint is still the old message's")
+
+
+def test_RED_her_choice_of_a_tab_does_not_turn_the_models_when_into_her_correction(mem_db):
+    """DEFECT (stored shape; live the day S4/S7 write a tab). One ``s`` serves
+    two groups that are decided independently (``w`` and ``t``). She picks a
+    tab — a write that names only ``t`` — and the entry becomes ``s: user``
+    with the MODEL's ``w`` carried over. From then on ``needs_sort`` treats
+    that ``later`` as her correction: never rechecked, never re-sorted on a
+    version bump, and the store refuses every model reading for it."""
+    from inbox_triage_agent import sorter
+
+    conv = _sorter_conv(_tids_on(23, 1)[0])
+    seen = NOW.isoformat()
+    firestore_repo.save_inbox_routes(UID, {conv.key: {
+        **sorter.Reading("later", "no_rush", "model").as_route(), "h": conv.fingerprint, "seen": seen,
+    }}, epoch=ROUTES_EPOCH, now=NOW)
+    firestore_repo.save_inbox_routes(UID, {conv.key: {
+        "t": "tab-2", "tv": 1, "s": "user", "h": conv.fingerprint, "seen": seen,
+    }}, epoch=ROUTES_EPOCH, now=NOW)
+    due = NOW + timedelta(days=sorter.LATER_RECHECK_DAYS)
+    got = firestore_repo.get_inbox_routes(UID, epoch=ROUTES_EPOCH, now=due)[conv.key]
+    assert (got["w"], got["r"], got["t"]) == ("later", "no_rush", "tab-2")
+    assert sorter.needs_sort(got, conv, now=due), (
+        "she chose a tab, not a when: the model's 30-day-old 'later' is still the model's to recheck")
 
 
 
