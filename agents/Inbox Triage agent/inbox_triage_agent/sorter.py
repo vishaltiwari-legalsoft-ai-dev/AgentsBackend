@@ -117,7 +117,12 @@ logger = logging.getLogger("agentos.inbox.sorter")
 #: a cue must carry evidence of its own reason code (:data:`CUE_EVIDENCE`);
 #: an unread newest email makes a conversation unsortable; the gate folds
 #: Latin accents, letter spacing and digit-for-letter spelling.
-SORTER_VERSION = 3
+#: v4 (2026-12-08, round 2): only the requester's own words can make a
+#: request ``optional`` too (decision M); near times ("today", "tonight", "by
+#: end of day", "after lunch") are never ``later`` evidence, and bare "you
+#: may", "update", "join the call", "the price" are not ``optional`` evidence
+#: (decision R).
+SORTER_VERSION = 4
 
 WHEN_NOW = "now"
 WHEN_LATER = "later"
@@ -168,7 +173,7 @@ MODEL_REASONS: dict[str, tuple[str, str]] = {
 #: phrase of the title, a name) is refused and the item reads ``now``. Matched
 #: on the folded, casefolded cue. English plus the languages the gate knows:
 #: Hindi (and romanised Hinglish), Tagalog, Spanish, French, German.
-_MONTHS = (r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|"
+_MONTHS = (r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|june?|july?|aug(?:ust)?|sep(?:t|tember)?|"
            r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|enero|febrero|marzo|abril|mayo|junio|julio|agosto|"
            r"septiembre|octubre|noviembre|diciembre|janvier|f[eé]vrier|mars|avril|mai|juin|juillet|ao[uû]t|"
            r"septembre|octobre|novembre|d[eé]cembre|januar|februar|m[aä]rz|juni|juli|oktober|dezember|"
@@ -179,7 +184,8 @@ CUE_EVIDENCE: dict[str, re.Pattern] = {code: re.compile(pattern, re.IGNORECASE) 
         r"release|phase|round|budget)|\b(?:quarter|q[1-4]|h[12]|fy\s?\d{2,4}|20\d\d)\b|\bnew\s+year\b|"
         r"\b(?:after|once|following|until|till)\b|\bend\s+of\s+(?:the\s+)?(?:year|quarter|month)|"
         r"\byear[- ]end\b|\blater\s+(?:this|in\s+the|next)\b|"
-        rf"\b(?:{_MONTHS})\b|\b(?:spring|summer|autumn|fall|winter)\b|\bsecond\s+half\b|"
+        rf"\b(?:{_MONTHS})\b|\b(?:in|by|until|till|after|from|early|mid|late|end\s+of)\s+may\b|"
+        r"\b(?:spring|summer|autumn|fall|winter)\b|\bsecond\s+half\b|"
         r"अगल[ेी]|बाद\s+में|agle\s+(?:mahine|saal|hafte)|baad\s+mein|susunod\s+na|pagkatapos|"
         r"pr[oó]xim[oa]|despu[eé]s|prochain|apr[eè]s|n[aä]chste[nrs]?|nach\s+dem"
     ),
@@ -204,13 +210,13 @@ CUE_EVIDENCE: dict[str, re.Pattern] = {code: re.compile(pattern, re.IGNORECASE) 
     "event": (
         r"\bwebinar|\bseminar|\bconference|\bsummit|\bmeet-?up|\bmixer\b|\bevent|\binvit|\brsvp\b|\bregist|"
         r"\bsession|\bworkshop|\broundtable|\bgala\b|\bparty\b|\blunch|\bpotluck|\bclub\b|\bcommunity|"
-        r"\bjoin\b|\blive\s?stream|\brecording|\bconf\b|\bexpo\b|\bfair\b|\bmeeting\s+of\s+the\b|"
+        r"\bjoin\s+(?:us|our)\b|\blive\s?stream|\brecording|\bconf\b|\bexpo\b|\bfair\b|\bmeeting\s+of\s+the\b|"
         r"\bvoluntary\b|\bno\s+obligation\b|\boptional\b|\bif\s+(?:you(?:'re|\s+are)\s+)?interested\b|"
         r"कार्यक्रम|आमंत्रण|निमंत्रण|वेबिनार|imbitasyon|kaganapan|salu-?salo|evento|invitaci[oó]n|seminario|"
         r"[eé]v[eé]nement|invitation|s[eé]minaire|webinaire|veranstaltung|einladung"
     ),
     "offer": (
-        r"\boffer|\bdiscount|%|\bfree\b|\btrial\b|\bupgrade|\bpric(?:e|es|ing)\b|\bpromo|\bdeal\b|\bsale\b|"
+        r"\boffer|\bdiscount|%|\bfree\b|\btrial\b|\bupgrade|\bprice\s+list|\b(?:special|introductory|partner|discounted|reduced|early[- ]bird)\s+pric(?:e|es|ing)\b|\bpromo|\bdeal\b|\bsale\b|"
         r"\bexclusive|\bsubscri|\bpackage|\bdemo\b|\bconsultation|\bplaybook|\be-?book|\bdownload|"
         r"\bunsolicited|\bpitch|\bvendor|\breseller|\blimited[- ]time|\bearly[- ]bird|\bcoupon|\bsave\b|"
         r"\bvote\s+for\s+(?:us|them)\b|\bcandidates\s+ready\b|\bsales\b|\bmarketing\b|\bcold\b|\bproduct\b|"
@@ -223,7 +229,8 @@ CUE_EVIDENCE: dict[str, re.Pattern] = {code: re.compile(pattern, re.IGNORECASE) 
         r"धन्यवाद|शुक्रिया|शुभकामना|dhanyavaad|shukriya|salamat|gracias|merci|danke"
     ),
     "notice": (
-        r"\bnewsletter|\bdigest|\bannounce|\bupdate|\bnotice|\bnotification|\ball[- ]staff|\beveryone\b|"
+        r"\bnewsletter|\bdigest|\bannounce|\b(?:product|policy|status|service|system|company|team|weekly|monthly|"
+        r"quarterly|newsletter|community)\s+updates?\b|\bupdates?\s+(?:for|to)\s+(?:all|everyone)\b|\bnotice|\bnotification|\ball[- ]staff|\beveryone\b|"
         r"\ball\s+(?:employees|staff|managers|hands)|\bbroadcast|\bbulletin|\bfyi\b|\bfor\s+your\s+information|"
         r"\bpolicy\b|\bstatement\b|\bautomated|\bno-?reply|\bmailing\s+list|\b(?:weekly|monthly|annual|yearly|"
         r"daily)\b|\brecap\b|\bnow\s+available\b|\bjust\s+sharing|\bsharing\b|\bshare\s+ko\s+lang|\bpics?\b|"
@@ -234,6 +241,18 @@ CUE_EVIDENCE: dict[str, re.Pattern] = {code: re.compile(pattern, re.IGNORECASE) 
         r"annonce|rundschreiben|mitteilung"
     ),
 }.items()}
+
+#: A near time is never evidence for ``later`` (decision R), whatever else
+#: the cue says: "after lunch", "until tonight", "no rush, by end of day".
+#: Same languages as :data:`CUE_EVIDENCE`.
+NEAR_TIME = re.compile(
+    r"\btoday\b|\btonight\b|\btomorrow\b|\bthis\s+(?:morning|afternoon|evening)\b|\bafter\s+lunch\b|"
+    r"\b(?:by|before|at|until|till)\s+(?:the\s+)?end\s+of\s+(?:the\s+)?(?:day|business)\b|\bend\s+of\s+day\b|"
+    r"\beod\b|\bcob\b|\bwithin\s+(?:the|an|1|one|a\s+few)\s+hours?\b|\bin\s+an\s+hour\b|\blater\s+today\b|"
+    r"आज|कल\s+तक|aaj|ngayon|mamaya|bukas|\bhoy\b|esta\s+(?:tarde|noche)|\bma[nñ]ana\b|aujourd'?hui|"
+    r"ce\s+soir|cet\s+apr[eè]s-?midi|\bdemain\b|\bheute\b|\bmorgen\b",
+    re.IGNORECASE,
+)
 
 #: Reason codes only CODE writes. ``gated``: the text tripped :func:`gated`,
 #: so the reading is ``now`` by rule and the model never saw it.
@@ -899,15 +918,18 @@ def check_cue(conversation: Conversation, when: str, cue: str, reason: str | Non
 
     * ``cue_not_found`` — not in this item's title, next action, ask or
       latest summary (names, addresses and the kind label are not evidence);
-    * ``cue_not_requester`` — a ``later`` that does not rest on the
-      requester's own words: the next action, the ask, the newest summary only
-      when the requester's ADDRESS sent it, the title only when the requester
-      started the thread (:attr:`Conversation.requester_started`);
+    * ``cue_not_requester`` — a ``later`` OR ``optional`` that does not rest
+      on the requester's own words (decision M: a newest message from another
+      address can never quieten the requester's open ask): the next action,
+      the ask, the newest summary only when the requester's ADDRESS sent it,
+      the title only when the requester started the thread
+      (:attr:`Conversation.requester_started`);
     * ``cue_negative`` — an ``optional`` resting on "nothing needed / ignore";
     * ``cue_no_evidence`` — the cue shows nothing of ``reason``
       (:data:`CUE_EVIDENCE`): a time or no-hurry phrase for the ``later``
-      codes, the kind of mail for each ``optional`` code. ``reason`` ``None``
-      skips this last check (the call path always passes it)."""
+      codes — never a near time (:data:`NEAR_TIME`) — and the kind of mail for
+      each ``optional`` code. ``reason`` ``None`` skips this last check (the
+      call path always passes it)."""
     if when not in QUIET_WHENS:
         return None
     wanted = _norm(cue)
@@ -917,19 +939,21 @@ def check_cue(conversation: Conversation, when: str, cue: str, reason: str | Non
                   conversation.latest_summary)
     if not found(everywhere):
         return "cue_not_found"
-    if when == WHEN_LATER:
-        own = [conversation.next_action, conversation.request_summary]
-        if conversation.requester_started:
-            own.append(conversation.title)
-        if conversation.latest_is_requester:
-            own.append(conversation.latest_summary)
-        if not found(own):
-            return "cue_not_requester"
-    elif _NEGATIVE_CUE.search(fold(cue)):
+    own = [conversation.next_action, conversation.request_summary]
+    if conversation.requester_started:
+        own.append(conversation.title)
+    if conversation.latest_is_requester:
+        own.append(conversation.latest_summary)
+    if not found(own):
+        return "cue_not_requester"
+    folded = fold(cue).casefold()
+    if when == WHEN_OPTIONAL and _NEGATIVE_CUE.search(folded):
         return "cue_negative"
     if reason is not None:
         evidence = CUE_EVIDENCE.get(reason)
-        if evidence is None or not evidence.search(fold(cue).casefold()):
+        if evidence is None or not evidence.search(folded):
+            return "cue_no_evidence"
+        if when == WHEN_LATER and NEAR_TIME.search(folded):
             return "cue_no_evidence"
     return None
 

@@ -134,7 +134,8 @@ def build_llm():
     )
 
 
-def build_fast_llm(*, what: str, timeout: float, max_tokens: int, max_retries: int | None = None):
+def build_fast_llm(*, what: str, timeout: float, max_tokens: int, max_retries: int | None = None,
+                   model: str | None = None):
     """a12's model slot — the fast slot resolved for ``agent_id="a12"``, so an
     Agent Config override (per agent, then global, in Firestore
     ``app_config/global``) beats the code default — with a caller's own
@@ -146,8 +147,14 @@ def build_fast_llm(*, what: str, timeout: float, max_tokens: int, max_retries: i
     ``max_retries`` ``None`` keeps ``get_llm``'s client retries (2) — the
     triage's behaviour, unchanged. A caller with its own attempt schedule
     passes ``0``: the OpenAI client otherwise sleeps out a provider's
-    Retry-After before each of its retries, which can outlast a cron fire."""
+    Retry-After before each of its retries, which can outlast a cron fire.
+
+    ``model`` pins an explicit OpenRouter model id instead of the slot (the
+    Profiler's eval names its candidates this way); ``None`` — every caller
+    today — resolves the slot as above, with ``get_llm`` called exactly as
+    before."""
     refuse_if_offline(what)
+    pinned = {"model": model} if model else {}
     try:
         llm = get_llm(
             temperature=triage.TEMPERATURE,
@@ -155,6 +162,7 @@ def build_fast_llm(*, what: str, timeout: float, max_tokens: int, max_retries: i
             agent_id=AGENT_ID,
             timeout=timeout,
             max_tokens=max_tokens,
+            **pinned,
         )
     except RuntimeError as exc:  # runtime_config.require: the key is missing
         raise ModelUnavailable(str(exc)) from exc

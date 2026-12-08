@@ -216,8 +216,11 @@ AGENTS: list[dict[str, str | bool | list[str]]] = [
         "live": True,
         # One classification call per email through
         # inbox_triage_agent.summarise (agent_id="a12") — parsing-grade work,
-        # so the fast model is the only dropdown.
-        "fields": ["openrouter_fast_model"],
+        # on the fast model. The main-model field is read ONLY as a12's own
+        # override, by the Profiler (inbox_triage_agent.profile.build_llm),
+        # which never falls through to the global main slot: unset, the
+        # Profiler runs on the fast slot like every other a12 call.
+        "fields": ["openrouter_fast_model", "openrouter_model"],
     },
     {
         "id": "a13",

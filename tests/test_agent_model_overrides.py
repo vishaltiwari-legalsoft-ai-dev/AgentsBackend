@@ -224,8 +224,9 @@ def test_agents_payload_lists_only_live_agents_with_their_fields(app_config):
     assert by_id["a9"]["fields"] == ["openrouter_model"]
     # GEO's LLM use is parsing-grade only (prompt universe, sentiment).
     assert by_id["a10"]["fields"] == ["openrouter_fast_model"]
-    # Inbox Triage classifies one email per call — parsing-grade, fast model only.
-    assert by_id["a12"]["fields"] == ["openrouter_fast_model"]
+    # Inbox Triage classifies one email per call on the fast model; the main
+    # field is the Profiler's, read only as a12's own override.
+    assert by_id["a12"]["fields"] == ["openrouter_fast_model", "openrouter_model"]
     # PR Writer drafts on the main slot and parses on the fast slot.
     assert by_id["a13"]["fields"] == ["openrouter_model", "openrouter_fast_model"]
     # GD keeps its full set, its planner included. Every field an agent declares
