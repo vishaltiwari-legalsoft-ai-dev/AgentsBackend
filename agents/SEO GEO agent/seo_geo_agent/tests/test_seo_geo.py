@@ -1289,3 +1289,44 @@ def test_covered_topics_are_dropped_but_never_a_typed_seed(monkeypatch):
     assert "outsourcing for paralegal" not in keywords_out  # ...whatever source offers it
     assert "legal intake checklist" in keywords_out
     assert next(t for t in ranked if t["keyword"] == "paralegal outsourcing")["source"] == "seed"
+
+
+def test_an_offline_load_never_reads_a_file_another_thread_is_still_writing(monkeypatch):
+    """``write_text`` truncates before it writes. Without the lock on every
+    offline read and write, a ``load`` on another thread could read the empty
+    file and raise JSONDecodeError (seen in CI on the GEO concurrency tests).
+    Driven by holding the writer between the truncate and the write."""
+    import pathlib
+
+    truncated, proceed = threading.Event(), threading.Event()
+    real_write_text = pathlib.Path.write_text
+
+    def torn_write_text(self, data, *args, **kwargs):
+        if self.name == "torn.json" and not truncated.is_set():
+            with open(self, "w", encoding="utf-8"):
+                pass                       # the file is now empty on disk
+            truncated.set()
+            proceed.wait(5)                # still mid-write
+        return real_write_text(self, data, *args, **kwargs)
+
+    state.save("torn", {"n": 1})
+    monkeypatch.setattr(pathlib.Path, "write_text", torn_write_text)
+    seen: list = []
+
+    def read():
+        try:
+            seen.append(state.load("torn"))
+        except Exception as exc:           # noqa: BLE001 - the defect is the exception
+            seen.append(exc)
+
+    writer = threading.Thread(target=state.save, args=("torn", {"n": 2}))
+    writer.start()
+    assert truncated.wait(5)
+    reader = threading.Thread(target=read)
+    reader.start()
+    reader.join(0.3)                       # a reader that does not wait has already read
+    proceed.set()
+    writer.join(5)
+    reader.join(5)
+    assert seen == [{"n": 2}], seen
+

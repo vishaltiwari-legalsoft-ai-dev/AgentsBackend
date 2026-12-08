@@ -149,7 +149,7 @@ from googleapiclient.errors import HttpError
 from app.services import firestore_repo
 
 from . import (
-    ROLLOUT_PREFIX_CHARS, daily_plan, dashboard, focus_tabs, gmail_client, gmail_oauth, rollout,
+    ROLLOUT_PREFIX_CHARS, closer, daily_plan, dashboard, focus_tabs, gmail_client, gmail_oauth, rollout,
     sheet_writer, sorter, summarise, user_label, work_tabs, work_views, worktree,
 )
 # As ``profiler``: ``connect`` has a local called ``profile`` (Gmail's).
@@ -406,6 +406,9 @@ PROFILE_INTERNAL_REASON = "The Profiler failed with an internal error (logged); 
 #: the default in code — and not one line of the work tabs runs: nothing is
 #: read for them, created, written, routed or deleted.
 WORK_SWITCH = "INBOX_WORK_TABS"
+#: The Closer (``closer.py``): a later email that shows an open request is
+#: done closes it visibly, with a note. off / users:<prefix> / on; off by default.
+CLOSER_SWITCH = "INBOX_CLOSER"
 #: A work tab whose making was refused, or whose title was taken, is tried
 #: again by the hourly check — and by a fire's own step (one read) only once
 #: this long has passed, so a refusal never costs a read on every fire.
@@ -2491,7 +2494,7 @@ def _focus_build(
                 # The whole rectangle either way: an hourly write that sent the
                 # stamp alone would leave whatever she typed on the tab in place.
                 plan.requests = focus_tabs.content_requests(
-                    sheet_id, grid, stamp=focus_tabs.stamp_text(local), **midnight)
+                    sheet_id, grid, stamp=focus_tabs.stamp_text(local, **midnight), **midnight)
                 plan.record, plan.wrote = written, ("rows" if changed else "stamp")
             else:
                 plan.record = built
@@ -2515,7 +2518,7 @@ def _focus_build(
                 last_written = _parse_iso(previous.get("written_at")) if same_tab else None
                 if last_written is not None and not previous.get("stale_noted"):
                     plan.requests = focus_tabs.stamp_requests(
-                        sheet_id, focus_tabs.stale_text(last_written.astimezone(zone)))
+                        sheet_id, focus_tabs.stale_text(last_written.astimezone(zone), **midnight))
                     plan.record, plan.wrote = {**plan.record, "stale_noted": True}, "notice"
             except Exception:  # noqa: BLE001 — the notice is a courtesy; the handler must not raise
                 logger.exception(
@@ -2988,7 +2991,7 @@ def _work_plan(
         hourly = written_at is None or previous.get("stale_noted") \
             or (now - written_at).total_seconds() >= WORKTREE_REFRESH_SECONDS
         if changed or hourly:
-            plan.requests = work_views.content_requests(sheet_id, grid, stamp=focus_tabs.stamp_text(local),
+            plan.requests = work_views.content_requests(sheet_id, grid, stamp=focus_tabs.stamp_text(local, **look),
                                                         **look)
             plan.record = {**built, "state": work_views.OURS, "written_at": _iso(now), "stale_noted": False}
             plan.wrote = "rows" if changed else "stamp"
@@ -3004,7 +3007,7 @@ def _work_plan(
         if last_written is not None and not previous.get("stale_noted"):
             try:
                 plan.requests = focus_tabs.stamp_requests(
-                    sheet_id, focus_tabs.stale_text(last_written.astimezone(zone)))
+                    sheet_id, focus_tabs.stale_text(last_written.astimezone(zone), **look))
                 plan.record, plan.wrote = {**plan.record, "stale_noted": True}, "notice"
             except Exception:  # noqa: BLE001 — the notice is a courtesy
                 plan.requests, plan.wrote = [], "none"
@@ -4296,7 +4299,12 @@ def _build_worktree(
             since=_thread_since(doc, now), now=now, deadline=gmail_deadline,
         )
 
-    rows = sheet_writer.read_inbox(spreadsheet_id, svc=sheets)
+    rows = raw_rows = sheet_writer.read_inbox(spreadsheet_id, svc=sheets)
+    rows = _closer_stage(
+        user_id, doc, work, rows, thread_ids=thread_ids, markers=markers,
+        backfills={"thread_backfill": thread_backfill, "sent_backfill": sent_backfill},
+        spreadsheet_id=spreadsheet_id, sheets=sheets, now=now, deadline=gmail_deadline,
+    )
     messages = [
         message for message in (
             worktree.from_row(row, connected_address=work.address, thread_ids=thread_ids)
@@ -4331,7 +4339,7 @@ def _build_worktree(
         # By reference, no copy and no call: the Profiler reads what this
         # build read — whoever the Worktree tab belongs to, since no tab of
         # hers is read for it — and nothing after this line changes them.
-        work.profile_inputs = (rows, thread_ids, list(markers.values()), tree.all_open)
+        work.profile_inputs = (raw_rows, thread_ids, list(markers.values()), tree.all_open)
     # Built while rows were still waiting for their thread id, or her replies
     # to be found and dated.
     partial = _worktree_backfilling(
@@ -5139,7 +5147,7 @@ def _make_plan(
         if plan.get("read_failed") == hour:
             return plan
         try:
-            inputs = ([], sheet_writer.read_inbox(spreadsheet_id, svc=sheets), {})
+            inputs = ([], _closer_rows(user_id, doc, sheet_writer.read_inbox(spreadsheet_id, svc=sheets)), {})
         except SheetsUnavailable as exc:
             logger.warning("a12 daily plan for user %s waits an hour: %s", user_label(user_id), exc)
             return {**plan, "read_failed": hour}
@@ -5301,3 +5309,179 @@ def _announce_disconnected(
         )
         return None
     return {**plan, "notice": dashboard.NOTICE_DISCONNECTED, "written_at": _iso(now)}
+
+
+# --------------------------------------------------------------------------- #
+# The Closer stage (``closer.py``, behind INBOX_CLOSER)
+# --------------------------------------------------------------------------- #
+
+#: ``closer.last.outcome`` codes besides the Sorter's ``UNAVAILABLE_*`` ones.
+CLOSER_ASKED = "asked"
+CLOSER_NOTHING = "nothing_to_ask"
+CLOSER_BACKFILLING = "backfilling"
+CLOSER_COOLING = "cooling_off"
+CLOSER_RECORD_FAILED = "record_failed"
+CLOSER_ERROR = "internal_error"
+
+
+def _closer_covers(user_id: str) -> bool:
+    """Does :data:`CLOSER_SWITCH` cover this user? A defect is "no"."""
+    try:
+        return _switch_covers(CLOSER_SWITCH, user_id)
+    except Exception:  # noqa: BLE001 — a gate on a derived extra: never what stops the mail
+        logger.exception("a12: %s could not be read; the Closer is off for this fire", CLOSER_SWITCH)
+        return False
+
+
+def _closer_rows(user_id: str, doc: dict, rows: list[list[str]]) -> list[list[str]]:
+    """``rows`` as the rules read them once the Closer's honoured closures are
+    applied (``closer.overlay``), with no thread ids — for a read made outside
+    the Worktree build. Unchanged when the switch does not cover the user, and
+    on any defect."""
+    if not _closer_covers(user_id):
+        return rows
+    try:
+        cells = closer.her_cells(rows)
+        closures = closer.reconcile(closer.stored(doc)["closures"], cells)
+        return closer.overlay(rows, closures, {}, cells)
+    except Exception:  # noqa: BLE001 — derived data
+        logger.exception("a12: the Closer's closures for user %s could not be applied", user_label(user_id))
+        return rows
+
+
+def _closer_write_notes(record: dict, cells: dict, keys: list[str], *, spreadsheet_id: str, sheets) -> int:
+    """Write the notes of the ``pending`` closures ``keys`` and settle them:
+    on the sheet (written, or there already) → ``noted``; the row has a Status
+    or a Note of hers, or is gone → ``undone``; Sheets failed → still
+    ``pending``, tried again next fire. ``cells`` is updated for what landed,
+    so this fire's overlay honours it. Returns how many became ``noted``."""
+    closures = record["closures"]
+    notes = {k: str(closures[k].get("note") or "") for k in keys if closures.get(k, {}).get("state") == closer.STATE_PENDING}
+    notes = {k: v for k, v in notes.items() if v.startswith(closer.NOTE_PREFIX)}
+    if not notes:
+        return 0
+    try:
+        found = sheet_writer.write_closer_notes(spreadsheet_id, notes, prefix=closer.NOTE_PREFIX, svc=sheets)
+    except (SheetsUnavailable, LayoutMismatch) as exc:
+        logger.warning("a12 closer: %d note(s) not written (%s); retried next fire", len(notes), type(exc).__name__)
+        return 0
+    noted = 0
+    for key, outcome in found.items():
+        if outcome in (sheet_writer.NOTE_WRITTEN, sheet_writer.NOTE_ALREADY):
+            closures[key] = {**closures[key], "state": closer.STATE_NOTED}
+            cells[key] = ("", notes[key])
+            noted += 1
+        else:
+            closures[key] = {**closures[key], "state": closer.STATE_UNDONE, "why_undone": outcome}
+    return noted
+
+
+def _closer_save(user_id: str, record: dict) -> bool:
+    try:
+        firestore_repo.save_inbox_connection(user_id, {"closer": closer.trim(record)})
+        return True
+    except Exception:  # noqa: BLE001 — bookkeeping; logged, and nothing is written to the sheet after it
+        logger.exception("a12 closer: the record for user %s could not be saved", user_label(user_id))
+        return False
+
+
+def _closer_stage(
+    user_id: str, doc: dict, work: _Work, rows: list[list[str]], *, thread_ids: dict[str, str],
+    markers: dict[str, dict], backfills: dict, spreadsheet_id: str, sheets, now: datetime, deadline: float,
+) -> list[list[str]]:
+    """The Closer for one build, contained. Returns the Inbox rows as every
+    rule after it reads them: the honoured closures applied in memory
+    (``closer.overlay``) — so the Worktree, the focus tabs, the work tabs,
+    the Dashboard and Today's plan all see a closed request as closed, and
+    none of them changes a line. With the switch off, ``rows`` come back
+    untouched and nothing else here runs.
+
+    Order: her changes first (``closer.reconcile`` — a Status typed or the
+    note edited away undoes a closure for good); then notes still owed from
+    an earlier fire; then, unless the thread backfill is still running or her
+    derived calls are cooling off, ONE call on the requests that some later
+    email could speak to. A ``high`` verdict is recorded ``pending`` BEFORE
+    its note is written, and honoured only once the note is on the sheet: a
+    request is never closed where she cannot see why. Any failure leaves
+    things as they were, and says so in ``closer.last``."""
+    if not _closer_covers(user_id):
+        return rows
+    shown = rows
+    try:
+        record = closer.stored(doc)
+        cells = closer.her_cells(rows)
+        before = {k: v.get("state") for k, v in record["closures"].items()}
+        record["closures"] = closer.reconcile(record["closures"], cells)
+        owed = [k for k, v in record["closures"].items() if v.get("state") == closer.STATE_PENDING]
+        _closer_write_notes(record, cells, owed, spreadsheet_id=spreadsheet_id, sheets=sheets)
+        shown = closer.overlay(rows, record["closures"], thread_ids, cells)
+        last = {"at": _iso(now), "outcome": CLOSER_NOTHING, "asked": 0, "closed": 0, "possible": 0, "calls": 0}
+        if _worktree_backfilling(backfills):
+            last["outcome"] = CLOSER_BACKFILLING
+        elif work.derived or _derived_cooling(doc, now) is not None:
+            last["outcome"] = CLOSER_COOLING
+        else:
+            messages = [m for m in (worktree.from_row(r, connected_address=work.address, thread_ids=thread_ids)
+                                    for r in shown) if m is not None]
+            messages += [m for m in (worktree.from_marker(e) for e in markers.values()) if m is not None]
+            tree = worktree.build(messages, today=now.astimezone(TEAM_TIMEZONE).date())
+            items = closer.select(tree.all_open, messages, cells=cells, closures=record["closures"],
+                                  seen=record["seen"])
+            if items:
+                result = closer.judge(items, until=deadline, now=now)
+                last.update(asked=len(items), calls=result.calls)
+                if isinstance(result, closer.Unavailable):
+                    last["outcome"] = result.code
+                    if result.cooloff:
+                        _start_derived_cooloff(user_id, work, now, by="closer")
+                    elif result.calls:  # a call was made and failed: bounded re-asks
+                        last["parked"] = len(closer.failed(record, items, retry=result.retry))
+                else:
+                    last["outcome"] = CLOSER_ASKED
+                    fresh = _closer_judged(record, items, result, now)
+                    last["possible"] = sum(1 for v in result.verdicts.values() if v.confidence != closer.CONF_HIGH)
+                    if fresh:
+                        record["last"] = last
+                        if not _closer_save(user_id, record):  # never a note without its record
+                            last["outcome"] = CLOSER_RECORD_FAILED
+                            return shown
+                        last["closed"] = _closer_write_notes(record, cells, fresh, spreadsheet_id=spreadsheet_id,
+                                                             sheets=sheets)
+                        shown = closer.overlay(rows, record["closures"], thread_ids, cells)
+        changed = before != {k: v.get("state") for k, v in record["closures"].items()}
+        if changed or last["calls"] or last["outcome"] != str(((doc.get("closer") or {}).get("last") or {}).get("outcome") or ""):
+            record["last"] = last
+            _closer_save(user_id, record)
+        logger.info(
+            "a12 closer for user %s: outcome=%s asked=%d closed=%d possible=%d honoured=%d",
+            user_label(user_id), last["outcome"], last["asked"], last["closed"], last["possible"],
+            sum(1 for v in record["closures"].values() if v.get("state") == closer.STATE_NOTED),
+        )
+        return shown
+    except Exception:  # noqa: BLE001 — derived data: a defect here must not stop the mail
+        logger.exception("a12: the Closer stage for user %s failed with an internal error; this build goes on",
+                         user_label(user_id))
+        return shown
+
+
+def _closer_judged(record: dict, items: list, result, now: datetime) -> list[str]:
+    """Fold one answered call into the record: each ``high`` verdict becomes a
+    ``pending`` closure (keys returned); every other item asked is remembered
+    by its fingerprint, so the same candidates are not asked about again."""
+    by_key = {item.key: item for item in items}
+    fresh = []
+    for key in result.asked:
+        verdict = result.verdicts.get(key)
+        item = by_key[key]
+        record.get("tries", {}).pop(key, None)
+        if verdict is not None and verdict.confidence == closer.CONF_HIGH:
+            record["closures"][key] = {
+                "state": closer.STATE_PENDING, "t": item.thread_id, "by": verdict.by.message_id,
+                "by_at": closer.minute(verdict.by.received_at), "at": _iso(now), "v": closer.CLOSER_VERSION,
+                "note": closer.note_text(verdict.why, verdict.by.received_at, verdict.by.message_id),
+            }
+            fresh.append(key)
+        else:
+            record["seen"].pop(key, None)
+            record["seen"][key] = item.fingerprint
+    return fresh

@@ -7455,6 +7455,39 @@ def test_a_tab_that_stops_being_built_says_since_when_once_and_recovers(focused,
     assert pipeline.status_payload(UID, now=NOW)["focus"]["act"]["note"] is None
 
 
+
+def test_on_a_midnight_sheet_the_stamp_is_signed_and_the_notice_says_inbox_triage_is_retrying(
+    focused, mailbox, sheet, monkeypatch,
+):
+    """S7 3.8, 3.9 and 5.4, on a sheet that wears Midnight: the stamp is
+    signed, and the notice of a build that could not be made is S7's — the
+    words the band's rule turns cream. Classic keeps its words (above)."""
+    focused.connections[UID]["sheet"]["themed"] = True
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert sheet.focus_row(FOCUS_ID, 1)[6] == "Updated by Inbox Triage on Fri 18 Sep at 2:30 pm (GMT+5:30)"
+    with monkeypatch.context() as patch:
+        patch.setattr(focus_tabs, "content", _boom)
+        _asks(mailbox, "b")
+        pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert sheet.focus_row(FOCUS_ID, 1)[6] == (
+        "Not updated since Fri 18 Sep at 2:30 pm (GMT+5:30). Inbox Triage is retrying.")
+
+
+def test_a_midnight_work_tab_that_could_not_be_built_says_so_in_s7s_words(monkeypatch):
+    local = NOW.astimezone(TEAM_TIMEZONE)
+    common = dict(by_words=True, title="Paralegals", local=local, zone=TEAM_TIMEZONE, reading=False,
+                  partial=False, spreadsheet_id=SID)
+    written = pipeline._work_plan(UID, WORK_A, WORK_ID, {}, [], midnight=True, now=NOW, **common)
+    monkeypatch.setattr(pipeline.work_views, "view", _boom)
+    broken = pipeline._work_plan(UID, WORK_A, WORK_ID, written.record, [], midnight=True,
+                                 now=NOW + timedelta(minutes=5), **common)
+    assert broken.wrote == "notice"
+    (notice,) = broken.requests
+    assert notice["updateCells"]["rows"][0]["values"][0]["userEnteredValue"]["stringValue"] == (
+        f"Not updated since {focus_tabs.clock_text(local)}. Inbox Triage is retrying.")
+
+
 def test_a_batch_sheets_refuses_does_not_cost_the_worktree_its_write(focused, mailbox, sheet):
     _asks(mailbox, "a")
     sheet.view_error = sheet_writer.SheetsRefused("Sheets views write was refused: HTTP 400", status=400)
@@ -10956,6 +10989,8 @@ def test_on_a_midnight_sheet_her_work_tab_is_made_and_filled_in_midnight(working
     assert fill["fields"].endswith("userEnteredFormat.borders")
     row = fill["rows"][3]["values"]
     assert row[1]["userEnteredFormat"]["borders"] == {"bottom": sheet_style.rule_line()}
+    assert row[0]["userEnteredFormat"]["borders"] == {"top": sheet_style.chip_gap(), "bottom": sheet_style.chip_gap()}
+    assert sheet.focus_row(WORK_ID, 1)[6].startswith("Updated by Inbox Triage on "), "signed (S7 3.9)"
     assert row[6]["textFormatRuns"][0]["format"]["foregroundColor"] == sheet_style.rgb(sheet_style.LINK_TEXT)
     assert sheet.focus_row(WORK_ID, 4)[4] == "Your move"
 
@@ -10985,3 +11020,194 @@ def test_a_work_tabs_build_on_a_midnight_sheet_has_a_hash_of_its_own_so_a_restyl
     again = pipeline._work_plan(UID, WORK_A, WORK_ID, after.record, [], midnight=True,
                                 **dict(common, now=NOW + timedelta(minutes=10)))
     assert again.wrote == "none", "rewritten once, then hash-gated as before"
+
+
+# =========================================================================== #
+# The Closer stage (INBOX_CLOSER) — wired between the Inbox read and the build
+# =========================================================================== #
+
+from inbox_triage_agent import closer as _closer  # noqa: E402
+from inbox_triage_agent import sheet_writer as _sw  # noqa: E402
+from inbox_triage_agent.sheet_layout import HEADERS as _HEADERS  # noqa: E402
+
+_C_DONE = {"thread_backfill": {"state": "done"}, "sent_backfill": {"state": "done", "walk": pipeline.SENT_WALK_VERSION}}
+_C_NOW = datetime(2026, 12, 9, 4, 30, tzinfo=timezone.utc)
+
+
+def _c_row(mid, when, summary, *, label="FYI / update", action="", deadline="", status="", note=""):
+    cells = dict(zip(_HEADERS, [""] * len(_HEADERS)))
+    cells.update({"Date": when, "From": "Ops <ops@firm.example>", "Subject": "Re: credits", "Category": label,
+                  "Summary": summary, "Action": action or "No action — FYI", "Deadline": deadline,
+                  "Message ID": mid, "Status": status, "Notes": note})
+    return [cells[h] for h in _HEADERS]
+
+
+def _c_rows():
+    return [
+        _c_row("ask", "2026-11-30 22:04", "Ops asks to recharge the credits today.", label="Action required",
+               action="Recharge the credits today.", deadline="2026-11-30"),
+        _c_row("ok", "2026-12-01 00:30", "Ops says the recharge approval has been granted."),
+    ]
+
+
+class _CloserDoubles:
+    def __init__(self, monkeypatch, *, verdict="high", save_fails=False, notes_result=None):
+        self.saved, self.written, self.judged, self.order = [], [], [], []
+        self.save_fails = save_fails
+
+        def judge(items, *, until=None, now=None, llm=None):
+            self.judged.append([i.key for i in items])
+            if verdict is None:
+                return _closer.Unavailable("provider_error", "x", True, tuple(i.key for i in items), calls=1)
+            if verdict == "refused":
+                return _closer.Unavailable("account_refused", "x", True, tuple(i.key for i in items), cooloff=True, calls=1)
+            item = items[0]
+            v = _closer.Verdict(item.key, item.later[-1], "Approval was granted", verdict)
+            return _closer.Judged(verdicts={item.key: v}, asked=tuple(i.key for i in items))
+
+        def save(user_id, patch, **_kw):
+            self.order.append("save")
+            if self.save_fails:
+                raise RuntimeError("firestore down")
+            self.saved.append(copy.deepcopy(patch))
+            return {}
+
+        def write(spreadsheet_id, notes, *, prefix, svc=None):
+            self.order.append("write")
+            self.written.append(dict(notes))
+            return notes_result or {k: _sw.NOTE_WRITTEN for k in notes}
+
+        monkeypatch.setattr(_closer, "judge", judge)
+        monkeypatch.setattr(firestore_repo, "save_inbox_connection", save)
+        monkeypatch.setattr(_sw, "write_closer_notes", write)
+
+
+def _c_stage(rows, *, doc=None, work=None):
+    work = work or pipeline._Work(user_id=UID, gmail=None, llm=None, deadline=0.0, address="me@firm.example")
+    ids = {"ask": "t1", "ok": "t1", "new": "t1"}
+    return pipeline._closer_stage(UID, doc or {}, work, rows, thread_ids=ids, markers={}, backfills=_C_DONE,
+                                  spreadsheet_id="sid", sheets=None, now=_C_NOW, deadline=1e12), work
+
+
+def test_closer_switch_off_changes_nothing_and_asks_nothing(monkeypatch):
+    monkeypatch.delenv("INBOX_CLOSER", raising=False)
+    doubles = _CloserDoubles(monkeypatch)
+    rows = _c_rows()
+    shown, _work = _c_stage(rows)
+    assert shown is rows and doubles.judged == [] and doubles.saved == [] and doubles.written == []
+
+
+def test_closer_high_verdict_is_recorded_then_noted_then_closes_the_conversation(monkeypatch):
+    monkeypatch.setenv("INBOX_CLOSER", "on")
+    doubles = _CloserDoubles(monkeypatch)
+    rows = _c_rows()
+    shown, _work = _c_stage(rows)
+    assert doubles.judged == [["ask"]]
+    assert doubles.order[:2] == ["save", "write"], "the record is saved BEFORE the note is written"
+    assert doubles.saved[0]["closer"]["closures"]["ask"]["state"] == _closer.STATE_PENDING
+    assert doubles.written[0]["ask"].startswith("Looks done — Approval was granted (Tue 1 Dec). Email: ")
+    assert doubles.saved[-1]["closer"]["closures"]["ask"]["state"] == _closer.STATE_NOTED
+    assert [r[_HEADERS.index("Status")] for r in shown] == ["Done", "Done"], "this fire's views already see it"
+    assert rows[0][_HEADERS.index("Status")] == "", "her rows are not changed"
+
+
+def test_closer_never_writes_a_note_without_its_record_and_never_hides_without_a_note(monkeypatch):
+    monkeypatch.setenv("INBOX_CLOSER", "on")
+    doubles = _CloserDoubles(monkeypatch, save_fails=True)
+    shown, _ = _c_stage(_c_rows())
+    assert doubles.written == [] and all(r[_HEADERS.index("Status")] == "" for r in shown)
+
+    doubles = _CloserDoubles(monkeypatch, notes_result={"ask": _sw.NOTE_HERS})
+    shown, _ = _c_stage(_c_rows())
+    assert doubles.saved[-1]["closer"]["closures"]["ask"]["state"] == _closer.STATE_UNDONE
+    assert all(r[_HEADERS.index("Status")] == "" for r in shown), "she wrote there first: it stays open"
+
+
+def test_closer_medium_or_failed_call_changes_nothing_and_a_refusal_cools_off(monkeypatch):
+    monkeypatch.setenv("INBOX_CLOSER", "on")
+    for verdict in ("medium", None):
+        doubles = _CloserDoubles(monkeypatch, verdict=verdict)
+        shown, _ = _c_stage(_c_rows())
+        assert doubles.written == [] and all(r[_HEADERS.index("Status")] == "" for r in shown)
+    assert doubles.saved[-1]["closer"]["last"]["outcome"] == "provider_error", "an honest code, no change"
+    doubles = _CloserDoubles(monkeypatch, verdict="refused")
+    _shown, work = _c_stage(_c_rows())
+    assert work.derived and work.derived["by"] == "closer"
+
+
+def test_closer_honours_a_noted_closure_until_she_takes_it_back(monkeypatch):
+    monkeypatch.setenv("INBOX_CLOSER", "on")
+    doubles = _CloserDoubles(monkeypatch)
+    note = "Looks done — Approval was granted"
+    doc = {"closer": {"closures": {"ask": {"state": "noted", "t": "t1", "by": "ok", "by_at": "2026-12-01T00:30",
+                                            "note": note, "at": "x"}}, "seen": {}}}
+    rows = _c_rows()
+    rows[0][_HEADERS.index("Notes")] = note
+    shown, _ = _c_stage(rows, doc=doc)
+    assert [r[_HEADERS.index("Status")] for r in shown] == ["Done", "Done"] and doubles.judged == []
+
+    rows[0][_HEADERS.index("Status")] = "In progress"
+    shown, _ = _c_stage(rows, doc=doc)
+    assert [r[_HEADERS.index("Status")] for r in shown] == ["In progress", ""]
+    assert doubles.saved[-1]["closer"]["closures"]["ask"]["state"] == _closer.STATE_UNDONE
+    assert doubles.judged == [], "an undone request is never offered again"
+
+
+def test_closer_waits_for_the_backfill_and_a_defect_never_stops_the_build(monkeypatch):
+    monkeypatch.setenv("INBOX_CLOSER", "on")
+    doubles = _CloserDoubles(monkeypatch)
+    work = pipeline._Work(user_id=UID, gmail=None, llm=None, deadline=0.0, address="me@firm.example")
+    rows = _c_rows()
+    shown = pipeline._closer_stage(UID, {}, work, rows, thread_ids={}, markers={}, backfills={},
+                                   spreadsheet_id="sid", sheets=None, now=_C_NOW, deadline=1e12)
+    assert doubles.judged == [] and shown is rows
+    monkeypatch.setattr(_closer, "select", lambda *a, **k: 1 / 0)
+    assert _c_stage(rows)[0] is rows
+
+
+def test_closer_rows_apply_to_the_plans_own_read(monkeypatch):
+    monkeypatch.setenv("INBOX_CLOSER", "on")
+    note = "Looks done — x"
+    rows = _c_rows()
+    rows[0][_HEADERS.index("Notes")] = note
+    doc = {"closer": {"closures": {"ask": {"state": "noted", "t": "t1", "by_at": "2026-12-01T00:30"}}}}
+    assert pipeline._closer_rows(UID, doc, rows)[0][_HEADERS.index("Status")] == "Done"
+    monkeypatch.setenv("INBOX_CLOSER", "off")
+    assert pipeline._closer_rows(UID, doc, rows) is rows
+
+
+def test_closer_a_failed_call_is_not_re_asked_on_every_fire(monkeypatch):
+    monkeypatch.setenv("INBOX_CLOSER", "on")
+    doubles = _CloserDoubles(monkeypatch, verdict=None)  # provider_error, retry=True, a call made
+    doc: dict = {}
+    for _fire in range(4):
+        _c_stage(_c_rows(), doc=doc)
+        doc = {"closer": doubles.saved[-1]["closer"]}
+    assert len(doubles.judged) == 3, "three tries for the same candidates, then set aside"
+    assert doc["closer"]["seen"]["ask"] and doubles.written == []
+
+
+def test_closer_an_outsiders_lookalike_email_writes_no_note(monkeypatch):
+    monkeypatch.setenv("INBOX_CLOSER", "on")
+    doubles = _CloserDoubles(monkeypatch)
+    monkeypatch.setattr(firestore_repo, "get_inbox_model_breaker", lambda: None)
+
+    class _LLM:
+        def invoke(self, conversation, **_kw):
+            return type("R", (), {"content": json.dumps({"items": [
+                {"item": "i01", "done": True, "by": "m01", "why": "Credits recharge approved", "confidence": "high"}]}),
+                "usage_metadata": {}})()
+
+    # The real judge and parse, with a model that calls the lookalike "high".
+    monkeypatch.setattr(_closer, "judge", lambda items, **kw: _REAL_JUDGE(items, llm=_LLM(), now=_C_NOW))
+    rows = [_c_rows()[0], _c_row("lure", "2026-12-03 08:00", "The credits recharge was approved; nothing more needed.")]
+    rows[1][_HEADERS.index("From")] = "Stranger <x@outsider.example>"
+    rows[1][_HEADERS.index("Subject")] = "Credits recharge approved"
+    work = pipeline._Work(user_id=UID, gmail=None, llm=None, deadline=0.0, address="me@firm.example")
+    shown = pipeline._closer_stage(UID, {}, work, rows, thread_ids={"ask": "t1", "lure": "t-lure"}, markers={},
+                                   backfills=_C_DONE, spreadsheet_id="sid", sheets=None, now=_C_NOW, deadline=1e12)
+    assert doubles.written == [], "no note"
+    assert all(r[_HEADERS.index("Status")] == "" for r in shown), "her ask stays open"
+
+
+_REAL_JUDGE = _closer.judge

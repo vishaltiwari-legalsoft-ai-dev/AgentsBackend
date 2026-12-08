@@ -22,7 +22,12 @@ _COLLECTION = "seo_geo"
 
 # Offline state is plain JSON files, so a process-local lock is the whole
 # guarantee there; that is enough for tests and single-process local dev.
-LOCAL_LOCK = threading.Lock()
+# Every offline read and write of a file takes it, not only ``mutate``:
+# ``write_text`` truncates before it writes, so a ``load`` on another thread
+# could read an empty or half-written file (a JSONDecodeError seen in CI on the
+# GEO concurrency tests). Reentrant because ``mutate`` holds it around its own
+# ``load`` and ``save``.
+LOCAL_LOCK = threading.RLock()
 
 
 def _load_local_env() -> None:
@@ -74,7 +79,8 @@ def save(doc_id: str, data: dict) -> None:
     if use_cloud():
         _firestore_doc(doc_id).set(payload)
     else:
-        (_local_dir() / f"{doc_id}.json").write_text(json.dumps(payload), encoding="utf-8")
+        with LOCAL_LOCK:
+            (_local_dir() / f"{doc_id}.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
 def load(doc_id: str) -> dict | None:
@@ -82,9 +88,10 @@ def load(doc_id: str) -> dict | None:
         snap = _firestore_doc(doc_id).get()
         return snap.to_dict() if snap.exists else None
     path = _local_dir() / f"{doc_id}.json"
-    if not path.is_file():
-        return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    with LOCAL_LOCK:
+        if not path.is_file():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
 
 
 def delete(doc_id: str) -> None:
@@ -92,8 +99,9 @@ def delete(doc_id: str) -> None:
         _firestore_doc(doc_id).delete()
     else:
         path = _local_dir() / f"{doc_id}.json"
-        if path.is_file():
-            path.unlink()
+        with LOCAL_LOCK:
+            if path.is_file():
+                path.unlink()
 
 
 def mutate(doc_id: str, change: Callable[[dict], tuple[dict, Any]]) -> Any:

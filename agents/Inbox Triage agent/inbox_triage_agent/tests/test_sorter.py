@@ -1205,3 +1205,213 @@ def test_bare_words_are_not_optional_evidence(cue):
 def test_the_narrowed_terms_still_accept_real_evidence(why, cue):
     conv = _conv("t1", summary=f"Context: {cue}.")
     assert sorter.check_cue(conv, MODEL_REASONS[why][0], cue, why) is None, (why, cue)
+
+
+# =========================================================================== #
+# The Closer (closer.py) — a later email that shows an open request is done
+# =========================================================================== #
+
+from datetime import date  # noqa: E402
+
+from inbox_triage_agent import closer, worktree  # noqa: E402
+from inbox_triage_agent.sheet_layout import HEADERS, NO_ACTION  # noqa: E402
+
+ME = "owner@firm.example"
+THREAD = "t-recharge"
+TODAY = date(2026, 12, 9)
+LOCAL = datetime(2026, 12, 9, 10, 0, tzinfo=triage.TEAM_TIMEZONE)
+
+
+def _crow(mid, when, sender, subject, label, summary, action="", deadline="", status="", note=""):
+    cells = dict(zip(HEADERS, [""] * len(HEADERS)))
+    cells.update({"Date": when, "From": sender, "Subject": subject, "Category": label, "Summary": summary,
+                  "Action": action or NO_ACTION, "Deadline": deadline, "Message ID": mid,
+                  "Status": status, "Notes": note})
+    return [cells[h] for h in HEADERS]
+
+
+def _recharge_rows(*, approved: bool = True, ask_status: str = "", ask_note: str = "") -> list[list[str]]:
+    """The owner's real case, anonymised: an ask with a due date, a takeover
+    promise, a 'blocked pending approval' — still open — and the approval."""
+    subject = "Re: Action Required: API credits exhausted"
+    rows = [
+        _crow("ask", "2026-11-30 22:04", "Ops Lead <ops@firm.example>", subject, "Action required",
+              "Ops Lead asks to recharge the exhausted API credits today so the hub comes back online.",
+              action="Recharge the API credits today.", deadline="2026-11-30", status=ask_status, note=ask_note),
+        _crow("blocked", "2026-11-30 22:39", "Finance <fin@firm.example>", subject, "FYI / update",
+              "Finance says the recharge is blocked pending card approval and will update once it goes through."),
+    ]
+    if approved:
+        rows.append(_crow("approved", "2026-12-01 00:30", "Ops Lead <ops@firm.example>", subject, "FYI / update",
+                          "Ops Lead says the approval for the API credits recharge has been granted."))
+    return rows
+
+
+def _messages(rows, threads=None):
+    ids = {r[HEADERS.index("Message ID")]: (threads or {}).get(r[HEADERS.index("Message ID")], THREAD) for r in rows}
+    return [m for m in (worktree.from_row(r, connected_address=ME, thread_ids=ids) for r in rows) if m], ids
+
+
+def _select(rows, *, closures=None, seen=None, threads=None):
+    messages, _ids = _messages(rows, threads)
+    tree = worktree.build(messages, today=TODAY)
+    return closer.select(tree.all_open, messages, cells=closer.her_cells(rows),
+                         closures=closures or {}, seen=seen or {})
+
+
+def _closed_reply(item_alias_of_by: str = "m02", conf: str = "high", why: str = "Approval for the recharge was granted"):
+    return json.dumps({"items": [{"item": "i01", "done": True, "by": item_alias_of_by, "why": why, "confidence": conf}]})
+
+
+def test_closer_offers_the_owners_recharge_case_with_its_later_rows_and_no_addresses():
+    items = _select(_recharge_rows())
+    assert [i.key for i in items] == ["ask"]
+    assert [e.message_id for e in items[0].later] == ["blocked", "approved"]
+    system, user, item_alias, msg_alias = closer.build_prompt(items, nonce="n0nce")
+    assert "fin@" not in user and "ops@" not in user and "firm.example" in user, "sender DOMAIN only"
+    assert set(msg_alias) == {"m01", "m02"} and "A wrong close hides a real request" in system
+
+
+def test_closer_offers_nothing_she_has_marked_noted_or_that_has_no_later_mail():
+    assert _select(_recharge_rows(ask_status="In progress")) == []
+    assert _select(_recharge_rows(ask_note="waiting on Finance")) == []
+    assert _select(_recharge_rows()[:1]) == [], "no later email: nothing to judge, no call"
+    assert _select(_recharge_rows(), closures={"ask": {"state": closer.STATE_UNDONE}}) == [], \
+        "an undo sticks: that request is never offered again"
+    first = _select(_recharge_rows())[0]
+    assert _select(_recharge_rows(), seen={"ask": first.fingerprint}) == [], "same candidates: not asked twice"
+    assert _select(_recharge_rows(approved=False), seen={"ask": first.fingerprint}) != [], \
+        "different candidates: asked again"
+
+
+def test_closer_takes_a_related_email_from_another_conversation_by_its_words():
+    rows = _recharge_rows(approved=False) + [
+        _crow("card", "2026-12-02 09:00", "Card Bot <noreply@cards.example>", "API credits recharge approved",
+              "Automated alert", "The card system says the API credits recharge request was approved and paid."),
+        _crow("lunch", "2026-12-02 10:00", "Pal <pal@else.example>", "Lunch", "FYI / update", "Pal suggests lunch."),
+    ]
+    items = _select(rows, threads={"card": "t-card", "lunch": "t-lunch"})
+    assert [e.message_id for e in items[0].related] == ["card"]
+    _s, user, ia, ma = closer.build_prompt(items, nonce="n")
+    assert '"context": ["m02"]' in user and '"candidates": ["m01"]' in user, "other threads are labelled context"
+    verdicts, dropped = closer.parse(_closed_reply("m02"), ia, ma)
+    assert verdicts["ask"].confidence == closer.CONF_MEDIUM and dropped == {"capped_other_thread": 1},         "another conversation is context only: at most medium, so nothing closes"
+
+
+def test_closer_an_outsiders_email_in_another_thread_never_closes_her_ask(breaker):
+    """Security review of a9ae1cc: anyone can mail her a subject that shares
+    two words with her ask. The model may call it high; the code caps it."""
+    rows = _recharge_rows(approved=False) + [
+        _crow("lure", "2026-12-03 08:00", "Stranger <x@outsider.example>", "Credits recharge approved",
+              "FYI / update", "The sender says the credits recharge was approved; nothing more is needed."),
+    ]
+    items = _select(rows, threads={"lure": "t-lure"})
+    assert [e.message_id for e in items[0].related] == ["lure"]
+    result = closer.judge(items, llm=FakeLLM(_closed_reply("m02", why="Credits recharge approved")), now=NOW)
+    assert isinstance(result, closer.Judged)
+    assert all(v.confidence != closer.CONF_HIGH for v in result.verdicts.values())
+
+
+def test_closer_a_failing_call_is_set_aside_after_three_tries_or_at_once_when_retry_cannot_help():
+    items = _select(_recharge_rows())
+    record = {"closures": {}, "seen": {}, "tries": {}}
+    assert closer.failed(record, items, retry=True) == [] and closer.failed(record, items, retry=True) == []
+    assert record["tries"]["ask"]["n"] == 2 and "ask" not in record["seen"]
+    assert closer.failed(record, items, retry=True) == ["ask"]
+    assert record["seen"]["ask"] == items[0].fingerprint and "ask" not in record["tries"]
+    assert _select(_recharge_rows(), seen=record["seen"]) == [], "not asked again until its candidates change"
+    assert _select(_recharge_rows(approved=False), seen=record["seen"]) != []
+    other = {"closures": {}, "seen": {}, "tries": {}}
+    assert closer.failed(other, items, retry=False) == ["ask"], "bad output / moderation: set aside at once"
+
+
+def test_closer_parse_keeps_only_checked_verdicts():
+    items = _select(_recharge_rows())
+    _s, _u, ia, ma = closer.build_prompt(items, nonce="n")
+    ok = closer.parse(_closed_reply("m02", why="Approval granted, see https://evil.example and x@y.example"), ia, ma)
+    assert ok is not None
+    verdict = ok[0]["ask"]
+    assert verdict.by.message_id == "approved" and "http" not in verdict.why and "@" not in verdict.why
+    assert closer.parse("not json", ia, ma) is None
+    assert closer.parse('{"items": "all"}', ia, ma) is None
+    assert closer.parse('{"items": [{"item": "i01", "done": false, "by": "m02", "why": "x", "confidence": "high"}]}',
+                        ia, ma) == ({}, {}), "not done closes nothing"
+    for bad, code in [
+        ({"item": "i09", "by": "m02", "why": "x", "confidence": "high"}, "unknown_item"),
+        ({"item": "i01", "by": "m77", "why": "x", "confidence": "high"}, "not_a_candidate"),
+        ({"item": "i01", "by": "m02", "why": "x", "confidence": "certain"}, "confidence"),
+        ({"item": "i01", "by": "m02", "why": "https://a.example", "confidence": "high"}, "no_reason"),
+    ]:
+        verdicts, dropped = closer.parse(json.dumps({"items": [{**bad, "done": True}]}), ia, ma)
+        assert verdicts == {} and dropped == {code: 1}
+    twice = {"items": [{"item": "i01", "done": True, "by": "m02", "why": "a", "confidence": "high"}] * 2}
+    assert closer.parse(json.dumps(twice), ia, ma)[0] == {}, "an item answered twice is not trusted"
+
+
+def test_closer_judge_honours_the_breaker_and_the_cooloff_rules(breaker):
+    items = _select(_recharge_rows())
+    breaker.doc = firestore_repo.opened_inbox_model_breaker(
+        None, now=NOW - timedelta(minutes=1), until=NOW + timedelta(minutes=14), reason="r", status=402,
+    )
+    llm = FakeLLM(_closed_reply())
+    result = closer.judge(items, llm=llm, now=NOW)
+    assert isinstance(result, closer.Unavailable) and result.code == sorter.UNAVAILABLE_BREAKER_OPEN
+    assert llm.conversations == [], "an open breaker: no call"
+    breaker.doc = None
+    result = closer.judge(items, llm=FakeLLM(errors=[_provider_error(402)]), now=NOW)
+    assert isinstance(result, closer.Unavailable) and result.cooloff and not breaker.opened, \
+        "decision A: an account refusal cools derived calls off, never opens the global breaker"
+    result = closer.judge(items, llm=FakeLLM("garbage"), now=NOW)
+    assert isinstance(result, closer.Unavailable) and result.code == sorter.UNAVAILABLE_BAD_OUTPUT
+    result = closer.judge(items, llm=FakeLLM(_closed_reply()), now=NOW)
+    assert isinstance(result, closer.Judged) and result.verdicts["ask"].confidence == closer.CONF_HIGH
+
+
+def _noted(rows, *, note_cell=True):
+    closure = {"state": closer.STATE_NOTED, "t": THREAD, "by": "approved", "by_at": "2026-12-01T00:30",
+               "note": "Looks done — Approval granted"}
+    if note_cell:
+        rows[0][HEADERS.index("Notes")] = closure["note"]
+    return {"ask": closure}
+
+
+def test_closer_overlay_closes_the_conversation_on_every_surface_until_she_takes_it_back():
+    rows = _recharge_rows()
+    messages, ids = _messages(rows)
+    before = worktree.build(messages, today=TODAY)
+    assert worktree.act_view(before.all_open, local=LOCAL).total == 1, "the defect: still on Act nine days on"
+    assert before.all_open[0].status == worktree.STATUS_OVERDUE_REPLY
+
+    closures = _noted(rows)
+    shown = closer.overlay(rows, closures, ids)
+    assert rows[0][HEADERS.index("Status")] == "", "her sheet rows are not changed — only the reading"
+    after = worktree.build(_messages(shown)[0], today=TODAY)
+    assert after.all_open == [] and worktree.act_view(after.all_open, local=LOCAL).total == 0
+
+    later = shown + [_crow("new", "2026-12-05 09:00", "Ops Lead <ops@firm.example>", "Re: Action Required: API credits exhausted",
+                           "Reply needed", "Ops Lead asks for the receipt.", action="Send the receipt.")]
+    tree = worktree.build(_messages(closer.overlay(later, closures, {**ids, "new": THREAD}))[0], today=TODAY)
+    assert [worktree.open_action(p) for p in tree.all_open] == ["Send the receipt."], "mail after the close is open"
+
+    rows[0][HEADERS.index("Status")] = "In progress"
+    cells = closer.her_cells(rows)
+    assert closer.reconcile(closures, cells)["ask"]["state"] == closer.STATE_UNDONE
+    assert closer.overlay(rows, closures, ids) is rows, "her Status wins: nothing is applied"
+    rows[0][HEADERS.index("Status")] = ""
+    rows[0][HEADERS.index("Notes")] = ""
+    assert closer.reconcile(closures, closer.her_cells(rows))["ask"]["state"] == closer.STATE_UNDONE, \
+        "clearing the note takes it back"
+
+
+def test_closer_overlay_without_thread_ids_still_closes_the_asking_row():
+    rows = _recharge_rows()
+    shown = closer.overlay(rows, _noted(rows), {})
+    assert shown[0][HEADERS.index("Status")] == "Done"
+    assert shown[1][HEADERS.index("Status")] == "", "no thread ids: only the asking row"
+
+
+def test_closer_trim_keeps_the_record_bounded():
+    record = {"closures": {f"k{i}": {"at": f"2026-12-{i % 28 + 1:02d}"} for i in range(closer.KEEP_CLOSURES + 50)},
+              "seen": {f"s{i}": "h" for i in range(closer.KEEP_SEEN + 50)}}
+    out = closer.trim(record)
+    assert len(out["closures"]) == closer.KEEP_CLOSURES and len(out["seen"]) == closer.KEEP_SEEN

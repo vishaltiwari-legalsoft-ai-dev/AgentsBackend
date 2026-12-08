@@ -191,8 +191,13 @@ FOCUS_MIDNIGHT_WIDTHS: tuple[int, ...] = (128, 358, 290, 170, 132, 128, 84)
 FOCUS_MIDNIGHT_WRAPS: tuple[str, ...] = (
     "OVERFLOW_CELL", "WRAP", "WRAP", "WRAP", "WRAP", "WRAP", "CLIP",
 )
-#: Midnight's three head rows, in pixels: story, how a row leaves, header.
-FOCUS_MIDNIGHT_HEAD_PIXELS: tuple[int, int, int] = (36, 24, 36)
+#: Midnight's three head rows, in pixels (S7 page anatomy, ``ux-s7-beautiful``
+#: 3.3): the dark band holding the story and the stamp, how a row leaves,
+#: the light column heads.
+FOCUS_MIDNIGHT_HEAD_PIXELS: tuple[int, int, int] = (36, 24, 28)
+#: The same as released Midnight (``midnight/1``) set them, with its dark
+#: header at row 3: what a restyle may still find and swap.
+FOCUS_MIDNIGHT_1_HEAD_PIXELS: tuple[int, int, int] = (36, 24, 36)
 #: Row 1: the story sentence (A) and the stamp (last column). Row 2: how a
 #: row leaves. Row 3: the header. All three frozen; conversations from row 4.
 FOCUS_STORY_ROW, FOCUS_HOW_ROW, FOCUS_HEADER_ROW, FOCUS_FIRST_ROW = 1, 2, 3, 4
@@ -262,6 +267,10 @@ FOCUS_ACT_DROP_OFF = (
 FOCUS_STAMP = "Updated {when}"
 FOCUS_STALE_PREFIX = "Not updated"
 FOCUS_STALE = FOCUS_STALE_PREFIX + " since {when}. The agent is retrying."
+#: The same on a Midnight sheet, signed (S7 3.9 and 5.4). The stale one
+#: alone begins with "N": the band's rule reads that first letter.
+FOCUS_STAMP_MIDNIGHT = "Updated by Inbox Triage on {when}"
+FOCUS_STALE_MIDNIGHT = FOCUS_STALE_PREFIX + " since {when}. Inbox Triage is retrying."
 #: The warning-only protection's description (Data > Protect sheets and ranges).
 FOCUS_PROTECTION_NOTE = (
     "Kept up to date by the Inbox Triage agent. Anything typed here is replaced at the next "

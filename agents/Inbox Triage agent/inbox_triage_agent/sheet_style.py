@@ -171,6 +171,13 @@ CATEGORY_STYLE: dict[str, tuple[str | None, str, bool]] = {
 #: The Dashboard's daily chart: this period, and a previous one.
 CHART_SERIES = "#1746A2"
 CHART_PREVIOUS = "#B9C5DB"
+#: S7 page anatomy (``ux-s7-beautiful`` 3.1, 3.5, 3.8): the signed stamp on
+#: the dark band, the colour of a tab the agent writes (not the one to open
+#: first), and the band of a tab whose last build failed. The values exist
+#: in the system already (chart "previous period", the attention chip).
+STAMP_ON_BAND = "#B9C5DB"
+AGENT_TAB_COLOR = "#B9C5DB"
+STALE_BAND_FILL, STALE_BAND_TEXT = "#FFF0C7", "#7A4900"
 #: Type sizes in points: notes/stamps/table heads, body and column headers,
 #: story line and section titles, the Dashboard title, an at-a-glance number.
 TYPE_BODY_PT, TYPE_NOTE_PT, TYPE_SECTION_PT, TYPE_TITLE_PT, TYPE_NUMBER_PT = 10, 9, 12, 14, 18
@@ -204,8 +211,15 @@ LINK_NUMBER_FORMAT = {"type": "TEXT", "pattern": '0;0;0;"Open email"'}
 #: (:func:`theme_requests`), or that a new one was made in it. Written last in
 #: the same atomic batch. ``FORMAT_VERSION`` is NOT bumped for it: a bump
 #: would re-run the classic pass over every sheet and reset what she changed.
+#: The value says the look's revision: ``midnight/1`` is approved Midnight;
+#: ``midnight/2`` adds S7's page anatomy (the dark band on row 1 of Act,
+#: Long-term and every work tab). A sheet at an older revision is still
+#: Midnight (:func:`is_themed`); its page tabs are brought up once
+#: (``sheet_writer._pages_once``) and the marker rewritten, last.
 THEME_MARKER_KEY = "agentos.a12.theme"
-THEME_VERSION = "midnight/1"
+THEME_PREFIX = "midnight/"
+THEME_REVISION = 2
+THEME_VERSION = f"{THEME_PREFIX}{THEME_REVISION}"
 
 # The names the classic builders below (and older imports) read.
 CLASSIC_COLUMN_WIDTHS = Classic.COLUMN_WIDTHS
@@ -754,6 +768,21 @@ def header_look(sheet_id: int, *, row: int, width: int, start: int = 0) -> dict:
     )
 
 
+def table_head_look(sheet_id: int, *, row: int, width: int, start: int = 0) -> dict:
+    """A page tab's light column heads (S7 3.1) over columns ``[start,
+    width)`` of ``row``: the band tint, 10 pt bold ink, centred, clipped."""
+    return repeat(
+        grid_range(sheet_id, row=row, end_row=row + 1, col=start, end_col=width),
+        fill=BAND_TINT, color=BODY_TEXT, bold=True, size=TYPE_BODY_PT, valign="MIDDLE",
+        wrap="CLIP", padding=HEADER_PADDING,
+    )
+
+
+def chip_gap() -> dict:
+    """The 3 px white border that keeps one "When" chip off the next."""
+    return {"style": "SOLID_THICK", "colorStyle": {"rgbColor": rgb(WHITE)}}
+
+
 def link_look(sheet_id: int, col: int, *, row: int = 1, end_row: int | None = None,
               number: bool = True) -> dict:
     """A link column from ``row`` down: link colour, no underline, clipped,
@@ -814,13 +843,31 @@ def _marker(key: str, value: str) -> dict:
     }}}
 
 
+def theme_revision(meta: dict) -> int:
+    """The Midnight revision this sheet's marker records (``midnight/N`` ->
+    N), the highest when there are several; 0 for none, or for a value that
+    is not one of ours."""
+    found = 0
+    for entry in (meta or {}).get("developerMetadata") or []:
+        value = str(entry.get("metadataValue") or "")
+        if entry.get("metadataKey") != THEME_MARKER_KEY or not value.startswith(THEME_PREFIX):
+            continue
+        number = value[len(THEME_PREFIX):]
+        if number.isdigit() and int(number) > 0:
+            found = max(found, int(number))
+    return found
+
+
 def is_themed(meta: dict) -> bool:
-    """Has this sheet the Midnight look, made or restyled by the agent?"""
-    return any(
-        entry.get("metadataKey") == THEME_MARKER_KEY
-        and str(entry.get("metadataValue") or "") == THEME_VERSION
-        for entry in (meta or {}).get("developerMetadata") or []
-    )
+    """Has this sheet the Midnight look, made or restyled by the agent, at
+    any revision?"""
+    return theme_revision(meta) > 0
+
+
+def pages_behind(meta: dict) -> bool:
+    """Midnight, at a revision before this one: its page tabs want S7's
+    anatomy (``sheet_writer._pages_once``)."""
+    return 0 < theme_revision(meta) < THEME_REVISION
 
 
 def _agent_rule_deletions(meta: dict, sheet_ids: list[int]) -> tuple[list[dict], dict[int, int]]:
@@ -869,8 +916,19 @@ def _format_requests_midnight(
             for i, (rng, cond, fmt) in enumerate(_midnight_rules_for(kind, sheet_id))
         ]
     requests.append(_marker(FORMAT_MARKER_KEY, FORMAT_VERSION))
-    requests.append(_marker(THEME_MARKER_KEY, THEME_VERSION))
+    requests.append(_marker(THEME_MARKER_KEY, theme_value_after_format(meta)))
     return requests
+
+
+def theme_value_after_format(meta: dict) -> str:
+    """The theme marker a Midnight format pass writes: this revision on a
+    sheet that has none, and otherwise the revision it already has. The
+    format pass does not touch the page tabs: on a sheet at an older
+    revision their S7 upgrade (``sheet_writer._pages_once``) is still owed,
+    and the marker must go on saying so; one at a newer revision (a rolled
+    back release) keeps it, so nothing is redone when it rolls forward."""
+    revision = theme_revision(meta)
+    return f"{THEME_PREFIX}{revision}" if revision > 0 else THEME_VERSION
 
 
 # --------------------------------------------------------------------------- #
@@ -883,7 +941,7 @@ def _format_requests_midnight(
 #: at row 2 and would be missed by a read of the head rows.
 THEME_RULES_FIELDS = (
     "developerMetadata(metadataId,metadataKey,metadataValue),"
-    "sheets(properties(sheetId,title),conditionalFormats,bandedRanges(bandedRangeId))"
+    "sheets(properties(sheetId,title,tabColorStyle),conditionalFormats,bandedRanges(bandedRangeId))"
 )
 #: The second, naming the head rows it compares: their stored fills, the
 #: widths of their columns, the heights of their rows.
@@ -936,6 +994,17 @@ def has_fill(fmt: dict, hex_colour: str) -> bool:
         return False
     want = rgb(hex_colour)
     return all(round(float(stored.get(k) or 0) * 255) == round(want[k] * 255) for k in ("red", "green", "blue"))
+
+
+def is_unfilled(fmt: dict) -> bool:
+    """Has a stored cell format no fill of anyone's: none at all, or white
+    (Sheets may hand white back for a cell whose other formats were set)?
+    Any other fill — black, which Sheets sends as ``{}``, or a theme colour
+    — is someone's."""
+    fmt = fmt or {}
+    if "backgroundColor" not in fmt and "backgroundColorStyle" not in fmt:
+        return True
+    return has_fill(fmt, WHITE)
 
 
 def runs_of(columns: list[int]) -> list[tuple[int, int]]:
