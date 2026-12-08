@@ -4689,3 +4689,44 @@ def test_a_work_tab_she_deleted_is_not_in_the_restyle():
     assert sheet_writer.setup(SID, svc=sheets, theme=True).theme == sheet_writer.THEME_APPLIED
     batch = _batch_of(sheets, "batchUpdate:theme")
     assert f"'sheetId': {gone}" not in repr(batch) and sheet_style.hide_gridlines(sheets.tabs["Hiring"]) in batch
+
+
+# --------------------------------------------------------------------------- #
+# The Closer's notes — the one write into her columns, and never over hers
+# --------------------------------------------------------------------------- #
+
+
+def test_closer_notes_land_only_in_blank_rows_and_never_over_hers():
+    sheets = current_sheet()
+    for row, (mid, status, note) in enumerate(
+        [("blank", "", ""), ("status", "In progress", ""), ("noted", "", "call Asha first"),
+         ("again", "", "Looks done — earlier write")], start=1,
+    ):
+        sheets.put("Inbox", row, COL_MESSAGE_ID - 1, mid)
+        sheets.put("Inbox", row, COL_STATUS - 1, status)
+        sheets.put("Inbox", row, COL_STATUS, note)
+    notes = {m: "Looks done — approval granted. =HYPERLINK(1)" for m in ("blank", "status", "noted", "again", "gone")}
+
+    found = sheet_writer.write_closer_notes(SID, notes, prefix="Looks done", svc=sheets)
+
+    assert found == {"blank": sheet_writer.NOTE_WRITTEN, "status": sheet_writer.NOTE_HERS,
+                     "noted": sheet_writer.NOTE_HERS, "again": sheet_writer.NOTE_ALREADY,
+                     "gone": sheet_writer.NOTE_GONE}
+    assert sheets.cell("Inbox", 1, COL_STATUS) == notes["blank"]
+    assert sheets.cell("Inbox", 1, COL_STATUS - 1) == "", "her Status is never written"
+    assert sheets.cell("Inbox", 2, COL_STATUS) == "" and sheets.cell("Inbox", 3, COL_STATUS) == "call Asha first"
+    write = next(c[1] for c in sheets.calls if c[0] == "values.batchUpdate")
+    assert write["body"]["valueInputOption"] == "RAW", "the note carries a model's words"
+    assert [d["range"] for d in write["body"]["data"]] == ["Inbox!K2"]
+
+
+def test_closer_notes_write_nothing_when_nothing_is_blank_and_refuse_a_foreign_layout():
+    sheets = current_sheet()
+    sheets.put("Inbox", 1, COL_MESSAGE_ID - 1, "m1")
+    sheets.put("Inbox", 1, COL_STATUS - 1, "Done")
+    assert sheet_writer.write_closer_notes(SID, {"m1": "Looks done — x"}, prefix="Looks done", svc=sheets) \
+        == {"m1": sheet_writer.NOTE_HERS}
+    assert not [c for c in sheets.calls if c[0] == "values.batchUpdate"]
+    sheets.grid["Inbox"][0] = list(LEGACY_HEADERS)
+    with pytest.raises(LayoutMismatch):
+        sheet_writer.write_closer_notes(SID, {"m1": "Looks done — x"}, prefix="Looks done", svc=sheets)

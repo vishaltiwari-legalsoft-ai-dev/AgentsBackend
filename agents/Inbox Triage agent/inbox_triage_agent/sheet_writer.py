@@ -2387,3 +2387,68 @@ def write_rows(
         f"Sheets row write got no answer in {WRITE_ATTEMPTS} attempts and the sheet does not "
         "show it; nothing was written."
     )
+
+
+# --------------------------------------------------------------------------- #
+# The Closer's notes (``closer.py``)
+# --------------------------------------------------------------------------- #
+
+#: What :func:`write_closer_notes` found for one message.
+NOTE_WRITTEN = "written"
+NOTE_ALREADY = "already"
+NOTE_HERS = "hers"
+NOTE_GONE = "gone"
+
+
+def write_closer_notes(
+    spreadsheet_id: str, notes: dict[str, str], *, prefix: str, svc=None,
+) -> dict[str, str]:
+    """Put each ``{message id: text}`` into the Notes cell of that message's
+    Inbox row — ONLY where its Status and its Notes are both blank. The one
+    write into her columns the agent makes, and it never writes over anything:
+    a row with a Status or a Note of hers is ``hers`` and is left alone; a
+    Note that already starts with ``prefix`` (an earlier write that landed
+    before its record did) is ``already``; a message with no row is ``gone``.
+
+    Rows are found by reading the hidden id column, Status and Notes in ONE
+    read just before the ONE write (RAW: the text carries a model's words),
+    so a row she moved is found where it is now."""
+    if not notes:
+        return {}
+    svc = svc or service()
+    status_col, notes_col = column_letter(COL_STATUS), column_letter(COL_STATUS + 1)
+    data = _run(
+        svc.spreadsheets().values().batchGet(
+            spreadsheetId=spreadsheet_id,
+            ranges=[INBOX_HEADER_RANGE, MESSAGE_ID_RANGE, f"{INBOX_TAB}!{status_col}:{notes_col}"],
+        ),
+        what="closer notes read",
+    )
+    ranges = data.get("valueRanges") or []
+    _require_current_header(_first_row(ranges[0] if ranges else {}))
+    ids = (ranges[1] if len(ranges) > 1 else {}).get("values") or []
+    hers = (ranges[2] if len(ranges) > 2 else {}).get("values") or []
+    out = {message_id: NOTE_GONE for message_id in notes}
+    writes: list[dict] = []
+    for row_number, row in enumerate(ids, start=1):
+        message_id = str(row[0]).strip() if row and row_number > 1 else ""
+        if message_id not in notes or out[message_id] != NOTE_GONE:
+            continue
+        cells = hers[row_number - 1] if row_number - 1 < len(hers) else []
+        status = str(cells[0]).strip() if len(cells) > 0 else ""
+        note = str(cells[1]).strip() if len(cells) > 1 else ""
+        if not status and note.startswith(prefix):
+            out[message_id] = NOTE_ALREADY
+        elif status or note:
+            out[message_id] = NOTE_HERS
+        else:
+            out[message_id] = NOTE_WRITTEN
+            writes.append({"range": f"{INBOX_TAB}!{notes_col}{row_number}", "values": [[notes[message_id]]]})
+    if writes:
+        _run(
+            svc.spreadsheets().values().batchUpdate(
+                spreadsheetId=spreadsheet_id, body={"valueInputOption": "RAW", "data": writes},
+            ),
+            what="closer notes write",
+        )
+    return out
