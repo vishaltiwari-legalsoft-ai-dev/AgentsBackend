@@ -1583,7 +1583,7 @@ def tabs_on(monkeypatch, store, as_user):
     as_user(OWNER)
     doc = _connected_doc()
     doc["backfill"]["state"] = "done"
-    doc["profile"] = {"state": "ready", "at": TAB_NOW.isoformat(), "items": _kinds("Interview scheduling", "Client billing")}
+    doc["profile"] = {"state": "ready", "v": profiler.PROFILE_VERSION, "at": TAB_NOW.isoformat(), "items": _kinds("Interview scheduling", "Client billing")}
     store.connections[OWNER["id"]] = doc
     return store
 
@@ -1654,7 +1654,7 @@ def test_duplicates_titles_in_her_sheet_long_descriptions_and_an_eighth_tab_are_
 
 def test_a_moved_list_or_a_key_or_id_that_is_not_hers_is_409_and_nothing_changes_anywhere(tabs_on, trail):
     other = COLLEAGUE["id"]
-    tabs_on.connections[other] = {**_connected_doc(), "profile": {"state": "ready", "items": _kinds("Payroll runs")},
+    tabs_on.connections[other] = {**_connected_doc(), "profile": {"state": "ready", "v": profiler.PROFILE_VERSION, "items": _kinds("Payroll runs")},
                                   "tabs": {"items": [{"id": "t_0000ffff", "name": "Payroll", "source": "own",
                                                       "key": None, "state": "ours"}], "version": 1}}
     mine, theirs = copy.deepcopy(tabs_on.connections[OWNER["id"]]), copy.deepcopy(tabs_on.connections[other])
@@ -1718,6 +1718,33 @@ def test_examples_serve_her_own_subjects_only_uncached_unlogged_and_unrecorded(t
     assert trail == [], "a read records nothing"
 
 
+def test_a_name_description_or_key_far_past_any_rule_is_refused_before_it_is_read(tabs_on, trail):
+    for item in ({"name": "x" * 2001}, {"name": "Fine name", "about": "y" * 2001},
+                 {"key": "k" * 65, "name": "Fine name"}, {"id": "t" * 65, "name": "Fine name"}):
+        resp = client.put("/api/inbox/tabs", json={"version": 0, "items": [item]})
+        assert resp.status_code == 422, (item, resp.text)
+    assert "tabs" not in tabs_on.connections[OWNER["id"]] and trail == []
+
+
+def test_a_proposal_from_an_older_profiler_can_be_neither_saved_from_nor_shown(tabs_on, trail):
+    stored = tabs_on.connections[OWNER["id"]]["profile"]
+    stored["v"] = profiler.PROFILE_VERSION - 1
+    key = stored["items"][0]["key"]
+    resp = client.put("/api/inbox/tabs", json={"version": 0, "items": [{"key": key, "name": "Interviews"}]})
+    assert resp.status_code == 409 and resp.json() == STALE
+    assert client.get("/api/inbox/tabs/examples", params={"key": key}).status_code == 404
+    assert "tabs" not in tabs_on.connections[OWNER["id"]] and trail == []
+
+
+def test_examples_hold_a_subject_stored_before_the_display_rules_to_them(tabs_on, trail):
+    item = tabs_on.connections[OWNER["id"]]["profile"]["items"][0]
+    item["sample_subjects"] = ['=HYPERLINK("http://x.example")', "Reset your password at https://x.example/r",
+                               "Interview moved to Friday"]
+    resp = client.get("/api/inbox/tabs/examples", params={"key": item["key"]})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["subjects"] == ["Interview moved to Friday"]
+
+
 def test_with_inbox_profile_off_every_tabs_route_is_404_and_the_status_carries_no_tabs(tabs_on, trail, monkeypatch):
     monkeypatch.delenv("INBOX_PROFILE")
     before = copy.deepcopy(tabs_on.connections)
@@ -1743,7 +1770,7 @@ def test_the_tabs_routes_need_her_connection_and_make_no_document(tabs_on, trail
 
 
 def test_every_tabs_route_reads_and_writes_the_callers_document_and_no_other(tabs_on, monkeypatch):
-    other = {**_connected_doc(), "profile": {"state": "ready", "items": _kinds("Payroll runs")},
+    other = {**_connected_doc(), "profile": {"state": "ready", "v": profiler.PROFILE_VERSION, "items": _kinds("Payroll runs")},
              "tabs": {"items": [{"id": "t_0000ffff", "name": "Payroll", "source": "own", "key": None, "state": "ours"}],
                       "version": 1}}
     tabs_on.connections[COLLEAGUE["id"]] = copy.deepcopy(other)

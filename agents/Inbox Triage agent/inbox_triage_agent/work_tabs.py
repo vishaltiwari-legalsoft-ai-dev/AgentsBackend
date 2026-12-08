@@ -40,7 +40,10 @@ import unicodedata
 from datetime import datetime
 
 from . import focus_tabs
-from .profile import ABOUT_MAX_CHARS, NAME_FORBIDDEN, NAME_LEADS, NAME_MAX_CHARS, NAME_MIN_CHARS
+from .profile import (
+    ABOUT_MAX_CHARS, NAME_FORBIDDEN, NAME_LEADS, NAME_MAX_CHARS, NAME_MIN_CHARS, PROFILE_VERSION,
+    clean_for_display,
+)
 from .sorter import _clean
 
 #: The most work tabs she keeps on at once (the card's ``max_tabs``).
@@ -199,8 +202,13 @@ def stored(doc: dict | None) -> dict:
 
 def proposal(profile: dict | None) -> dict[str, dict]:
     """Her stored proposal's items by key (``profile.items``, whatever its
-    state: a failed re-run keeps the proposal that stood)."""
-    items = (profile or {}).get("items") if isinstance(profile, dict) else None
+    state: a failed re-run keeps the proposal that stood) — and none at all
+    when the proposal was made by an older Profiler (``v`` is not
+    :data:`profile.PROFILE_VERSION`): the status hides those, so a save or an
+    examples request cannot use them either (security review S5)."""
+    if not isinstance(profile, dict) or profile.get("v") != PROFILE_VERSION:
+        return {}
+    items = profile.get("items")
     return {
         item["key"]: item for item in (items if isinstance(items, list) else [])
         if isinstance(item, dict) and isinstance(item.get("key"), str) and item["key"]
@@ -438,6 +446,9 @@ def examples(profile: dict | None, key: str) -> list[str]:
     if suggestion is None:
         raise ExamplesUnknown()
     subjects = suggestion.get("sample_subjects")
-    out = [_clean(subject, EXAMPLE_CHARS) for subject in (subjects if isinstance(subjects, list) else [])
-           if isinstance(subject, str)]
+    # Held to the display rules on read as well (``clean_for_display``: no
+    # formula lead, no HTML tag, nothing with a link, address, long digit run
+    # or credential word), so a subject stored before a rule existed is too.
+    out = [_clean(clean_for_display(subject), EXAMPLE_CHARS)
+           for subject in (subjects if isinstance(subjects, list) else []) if isinstance(subject, str)]
     return [subject for subject in out if subject][:EXAMPLES_MAX]

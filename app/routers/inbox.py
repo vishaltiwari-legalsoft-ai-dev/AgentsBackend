@@ -83,13 +83,14 @@ class WorkTabIn(BaseModel):
     """One row of the list she wants. ``id``: a tab she already has (so a
     rename keeps it). ``key``: a suggestion of her proposal she kept. Neither:
     a tab of her own. ``name`` and ``about`` are checked by the server's own
-    rules, with no length limit here — a pasted name gets the sentence that
-    says what to fix, not a silent cut."""
+    rules (30 / 120 characters, with the sentence that says what to fix); the
+    limit here is only a guard far above those, so a huge body is refused
+    before it is processed character by character (security review S5)."""
 
     id: Optional[str] = Field(default=None, max_length=64)
     key: Optional[str] = Field(default=None, max_length=64)
-    name: Optional[str] = None
-    about: Optional[str] = None
+    name: Optional[str] = Field(default=None, max_length=2000)
+    about: Optional[str] = Field(default=None, max_length=2000)
 
 
 class WorkTabsIn(BaseModel):
