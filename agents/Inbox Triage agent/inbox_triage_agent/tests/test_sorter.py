@@ -1292,6 +1292,37 @@ def test_closer_takes_a_related_email_from_another_conversation_by_its_words():
     ]
     items = _select(rows, threads={"card": "t-card", "lunch": "t-lunch"})
     assert [e.message_id for e in items[0].related] == ["card"]
+    _s, user, ia, ma = closer.build_prompt(items, nonce="n")
+    assert '"context": ["m02"]' in user and '"candidates": ["m01"]' in user, "other threads are labelled context"
+    verdicts, dropped = closer.parse(_closed_reply("m02"), ia, ma)
+    assert verdicts["ask"].confidence == closer.CONF_MEDIUM and dropped == {"capped_other_thread": 1},         "another conversation is context only: at most medium, so nothing closes"
+
+
+def test_closer_an_outsiders_email_in_another_thread_never_closes_her_ask(breaker):
+    """Security review of a9ae1cc: anyone can mail her a subject that shares
+    two words with her ask. The model may call it high; the code caps it."""
+    rows = _recharge_rows(approved=False) + [
+        _crow("lure", "2026-12-03 08:00", "Stranger <x@outsider.example>", "Credits recharge approved",
+              "FYI / update", "The sender says the credits recharge was approved; nothing more is needed."),
+    ]
+    items = _select(rows, threads={"lure": "t-lure"})
+    assert [e.message_id for e in items[0].related] == ["lure"]
+    result = closer.judge(items, llm=FakeLLM(_closed_reply("m02", why="Credits recharge approved")), now=NOW)
+    assert isinstance(result, closer.Judged)
+    assert all(v.confidence != closer.CONF_HIGH for v in result.verdicts.values())
+
+
+def test_closer_a_failing_call_is_set_aside_after_three_tries_or_at_once_when_retry_cannot_help():
+    items = _select(_recharge_rows())
+    record = {"closures": {}, "seen": {}, "tries": {}}
+    assert closer.failed(record, items, retry=True) == [] and closer.failed(record, items, retry=True) == []
+    assert record["tries"]["ask"]["n"] == 2 and "ask" not in record["seen"]
+    assert closer.failed(record, items, retry=True) == ["ask"]
+    assert record["seen"]["ask"] == items[0].fingerprint and "ask" not in record["tries"]
+    assert _select(_recharge_rows(), seen=record["seen"]) == [], "not asked again until its candidates change"
+    assert _select(_recharge_rows(approved=False), seen=record["seen"]) != []
+    other = {"closures": {}, "seen": {}, "tries": {}}
+    assert closer.failed(other, items, retry=False) == ["ask"], "bad output / moderation: set aside at once"
 
 
 def test_closer_parse_keeps_only_checked_verdicts():

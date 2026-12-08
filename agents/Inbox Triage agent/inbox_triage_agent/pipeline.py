@@ -5434,6 +5434,8 @@ def _closer_stage(
                     last["outcome"] = result.code
                     if result.cooloff:
                         _start_derived_cooloff(user_id, work, now, by="closer")
+                    elif result.calls:  # a call was made and failed: bounded re-asks
+                        last["parked"] = len(closer.failed(record, items, retry=result.retry))
                 else:
                     last["outcome"] = CLOSER_ASKED
                     fresh = _closer_judged(record, items, result, now)
@@ -5471,6 +5473,7 @@ def _closer_judged(record: dict, items: list, result, now: datetime) -> list[str
     for key in result.asked:
         verdict = result.verdicts.get(key)
         item = by_key[key]
+        record.get("tries", {}).pop(key, None)
         if verdict is not None and verdict.confidence == closer.CONF_HIGH:
             record["closures"][key] = {
                 "state": closer.STATE_PENDING, "t": item.thread_id, "by": verdict.by.message_id,

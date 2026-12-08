@@ -11139,3 +11139,40 @@ def test_closer_rows_apply_to_the_plans_own_read(monkeypatch):
     assert pipeline._closer_rows(UID, doc, rows)[0][_HEADERS.index("Status")] == "Done"
     monkeypatch.setenv("INBOX_CLOSER", "off")
     assert pipeline._closer_rows(UID, doc, rows) is rows
+
+
+def test_closer_a_failed_call_is_not_re_asked_on_every_fire(monkeypatch):
+    monkeypatch.setenv("INBOX_CLOSER", "on")
+    doubles = _CloserDoubles(monkeypatch, verdict=None)  # provider_error, retry=True, a call made
+    doc: dict = {}
+    for _fire in range(4):
+        _c_stage(_c_rows(), doc=doc)
+        doc = {"closer": doubles.saved[-1]["closer"]}
+    assert len(doubles.judged) == 3, "three tries for the same candidates, then set aside"
+    assert doc["closer"]["seen"]["ask"] and doubles.written == []
+
+
+def test_closer_an_outsiders_lookalike_email_writes_no_note(monkeypatch):
+    monkeypatch.setenv("INBOX_CLOSER", "on")
+    doubles = _CloserDoubles(monkeypatch)
+    monkeypatch.setattr(firestore_repo, "get_inbox_model_breaker", lambda: None)
+
+    class _LLM:
+        def invoke(self, conversation, **_kw):
+            return type("R", (), {"content": json.dumps({"items": [
+                {"item": "i01", "done": True, "by": "m01", "why": "Credits recharge approved", "confidence": "high"}]}),
+                "usage_metadata": {}})()
+
+    # The real judge and parse, with a model that calls the lookalike "high".
+    monkeypatch.setattr(_closer, "judge", lambda items, **kw: _REAL_JUDGE(items, llm=_LLM(), now=_C_NOW))
+    rows = [_c_rows()[0], _c_row("lure", "2026-12-03 08:00", "The credits recharge was approved; nothing more needed.")]
+    rows[1][_HEADERS.index("From")] = "Stranger <x@outsider.example>"
+    rows[1][_HEADERS.index("Subject")] = "Credits recharge approved"
+    work = pipeline._Work(user_id=UID, gmail=None, llm=None, deadline=0.0, address="me@firm.example")
+    shown = pipeline._closer_stage(UID, {}, work, rows, thread_ids={"ask": "t1", "lure": "t-lure"}, markers={},
+                                   backfills=_C_DONE, spreadsheet_id="sid", sheets=None, now=_C_NOW, deadline=1e12)
+    assert doubles.written == [], "no note"
+    assert all(r[_HEADERS.index("Status")] == "" for r in shown), "her ask stays open"
+
+
+_REAL_JUDGE = _closer.judge
