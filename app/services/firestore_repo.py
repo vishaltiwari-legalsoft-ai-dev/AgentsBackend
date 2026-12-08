@@ -2051,6 +2051,38 @@ def delete_inbox_connection(user_id: str) -> None:
     _db().collection(INBOX_CONNECTIONS).document(user_id).delete()
 
 
+def change_inbox_connection(
+    user_id: str, change: Callable[[Optional[dict[str, Any]]], Optional[dict[str, Any]]],
+) -> Optional[dict[str, Any]]:
+    """Read ``inbox_triage/{user_id}`` and merge ``change(doc)`` into it in ONE
+    transaction — for the panel's writes that depend on what is stored (her
+    work tabs, the day's count of fresh suggestions), so a fire or a second
+    tab writing in between is not overwritten by a stale read.
+
+    ``change`` is handed the document as stored, ``None`` when there is none,
+    and returns the patch to merge (whole sub-maps, as for
+    :func:`save_inbox_connection`; a list is replaced whole) or ``None`` to
+    write nothing. An exception it raises writes nothing and reaches the
+    caller. Firestore re-runs it on contention, so it must not act on
+    anything but its argument. Returns the document as it stands after,
+    ``None`` when there is none. Same caveat as :func:`take_inbox_lease`:
+    not emulator-tested; the offline tests drive it through the in-memory
+    transaction."""
+    _require_inbox_user(user_id)
+    ref = _db().collection(INBOX_CONNECTIONS).document(user_id)
+
+    def _apply(txn) -> bool:
+        snaps = [snap for snap in txn.get_all([ref]) if snap.exists]
+        patch = change((snaps[0].to_dict() or {}) if snaps else None)
+        if not patch:
+            return False
+        txn.set(ref, {**patch, "user_id": user_id, "updated_at": _now()}, merge=True)
+        return True
+
+    _transact(_apply)
+    return get_inbox_connection(user_id)
+
+
 def list_connected_inbox_user_ids() -> list[str]:
     """User ids whose connection document says Gmail is connected — i.e. the
     documents that can hold a sealed token (a revoke or a disconnect clears
@@ -2771,7 +2803,7 @@ def inbox_route_shard(thread_id: str) -> int:
 def _require_inbox_user(user_id: Any) -> str:
     """The caller's user id, refused when it is empty or would make a path."""
     if not isinstance(user_id, str) or not user_id or "/" in user_id:
-        raise ValueError("a12 routes: a user id is required and cannot contain '/'")
+        raise ValueError("a12: a user id is required and cannot contain '/'")
     return user_id
 
 

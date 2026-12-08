@@ -190,6 +190,13 @@ A12_PANEL_ROUTES = [
     ("POST", "/api/inbox/sheet/check"),
     ("POST", "/api/inbox/disconnect"),
 ]
+#: Slice S5's "Work tabs" card, behind INBOX_PROFILE.
+A12_TABS_ROUTES = [
+    ("PUT", "/api/inbox/tabs"),
+    ("POST", "/api/inbox/tabs/suggest"),
+    ("POST", "/api/inbox/tabs/dismiss"),
+    ("GET", "/api/inbox/tabs/examples"),
+]
 
 
 @pytest.fixture()
@@ -445,7 +452,7 @@ def test_the_ledger_and_the_cron_registry_know_these_routes():
     from app.routers.tests import test_route_tenancy_conformance as ledger
     from app.services.cron_registry import CRON_REGISTRY
 
-    for method, path in A12_PANEL_ROUTES:
+    for method, path in A12_PANEL_ROUTES + A12_TABS_ROUTES:
         assert ledger.ROUTE_LEDGER[(method, path)] == (ledger.TENANT_SCOPED, ledger.INTERNAL_ONLY)
     assert ledger.ROUTE_LEDGER[("POST", "/api/inbox/cron/poll")] == (ledger.CRON_SECRET, ledger.INTERNAL_ONLY)
     entry = next(e for e in CRON_REGISTRY if e["id"] == "inbox-poll-5min")
@@ -1531,3 +1538,244 @@ def test_the_revoked_report_is_due_on_the_first_poll_slot_of_each_hour(monkeypat
     assert inbox._revoked_report_due(hour) and inbox._revoked_report_due(hour + 299)
     assert not any(inbox._revoked_report_due(hour + 300 * slot) for slot in range(1, 12))
     assert inbox._revoked_report_due(hour + 3600)
+
+
+# --------------------------------------------------------------------------- #
+# Slice S5: the "Work tabs" card (s5-api-contract.md). INBOX_PROFILE gates it;
+# every route acts on the caller's own document and no other; nothing is made
+# in the sheet; the server repeats every name rule with the spec's own words.
+# --------------------------------------------------------------------------- #
+
+import logging  # noqa: E402
+
+from inbox_triage_agent import profile as profiler  # noqa: E402
+
+TAB_NOW = datetime(2026, 9, 18, 9, 0, tzinfo=timezone.utc)
+CONTRACT_RESERVED = ["Inbox", "Upcoming", "Worktree", "Dashboard", "Act within 3 days", "Long-term"]
+STALE = {"code": "stale", "message": "This list was changed somewhere else since you opened it, so nothing was saved."}
+
+
+def _kinds(*names: str) -> list[dict]:
+    """A ready proposal's items, as the Profiler stores them."""
+    return [{"key": profiler._tab_key(name), "name": name, "about": f"About {name.lower()}", "conversations": 9,
+             "sample_subjects": [f"{name} subject {n}" for n in range(3)], "evidence": "signal", "signals": []}
+            for name in names]
+
+
+def _tabs_request(method: str, path: str, **kwargs):
+    """Each tabs route with the smallest body it takes."""
+    if method == "PUT":
+        kwargs.setdefault("json", {"version": 0, "items": []})
+    if method == "GET":
+        kwargs.setdefault("params", {"key": "0123456789"})
+    return client.request(method, path, **kwargs)
+
+
+@pytest.fixture()
+def tabs_on(monkeypatch, store, as_user):
+    """INBOX_PROFILE on, the owner signed in, her 90-day read done and a ready
+    proposal stored; no route may touch the sheet."""
+    monkeypatch.setenv("INBOX_PROFILE", "on")
+    monkeypatch.setattr(pipeline, "_utcnow", lambda: TAB_NOW)
+    for name in ("check", "write_rows", "write_worktree", "write_plan", "write_views", "read_inbox",
+                 "views_standing", "service"):
+        monkeypatch.setattr(sheet_writer, name, lambda *a, _n=name, **k: pytest.fail(f"sheet_writer.{_n} from a tabs route"))
+    as_user(OWNER)
+    doc = _connected_doc()
+    doc["backfill"]["state"] = "done"
+    doc["profile"] = {"state": "ready", "at": TAB_NOW.isoformat(), "items": _kinds("Interview scheduling", "Client billing")}
+    store.connections[OWNER["id"]] = doc
+    return store
+
+
+def test_put_tabs_saves_her_list_answers_the_tabs_block_and_records_one_change_with_counts_only(tabs_on, trail):
+    key = tabs_on.connections[OWNER["id"]]["profile"]["items"][0]["key"]
+    resp = client.put("/api/inbox/tabs", json={"version": 0, "items": [
+        {"key": key, "name": "Interviews", "about": None},
+        {"key": None, "name": "Board prep", "about": "Papers for the board"},
+    ]})
+    assert resp.status_code == 200, resp.text
+    assert set(resp.json()) == {"tabs"}
+    tabs = resp.json()["tabs"]
+    assert [(i["name"], i["source"], i["key"], i["state"], i["gid"]) for i in tabs["items"]] == [
+        ("Interviews", "suggested", key, "being_made", None), ("Board prep", "own", None, "being_made", None)]
+    assert (tabs["answered_at"], tabs["dismissed_at"], tabs["version"], tabs["max_tabs"], tabs["reserved"]) == (
+        TAB_NOW.isoformat(), None, 1, 7, CONTRACT_RESERVED)
+    assert [row["action"] for row in trail] == ["work_tabs_saved"] and trail[0]["usage_action"] is None
+    assert "Interviews" not in trail[0]["task"] and "Board" not in trail[0]["task"], "counts only: names stay hers"
+
+    status = client.get("/api/inbox/status").json()
+    assert set(status) == STATUS_KEYS | {"tabs"} and status["tabs"] == tabs
+
+
+NAME_RULES = [
+    ("", "too_short", "Give this tab a name."),
+    (" \n\t ", "too_short", "Give this tab a name."),
+    (None, "too_short", "Give this tab a name."),
+    ("A", "too_short", "Use at least 2 characters."),
+    ("x" * 31, "too_long", "Keep the name to 30 characters. This one has 31."),
+    *[(f"Bad{ch}name", "bad_character", "A tab name can't use \\ / ? * [ ] or a colon.") for ch in "\\/?*[]:"],
+    *[(f"{ch}Hiring", "leading_symbol", "Start the name with a letter or a number.") for ch in "=+-@'"],
+    *[(f"  {name.upper()} ", "reserved", f"“{name.upper()}” is one of the agent's own tabs. Choose another name.")
+      for name in CONTRACT_RESERVED],
+]
+
+
+@pytest.mark.parametrize("name,code,message", NAME_RULES)
+def test_every_name_rule_is_the_servers_too_with_the_specs_own_words(tabs_on, trail, name, code, message):
+    before = copy.deepcopy(tabs_on.connections[OWNER["id"]])
+    resp = client.put("/api/inbox/tabs", json={"version": 0, "items": [{"key": None, "name": "Fine name"},
+                                                                       {"key": None, "name": name}]})
+    assert resp.status_code == 422, resp.text
+    assert resp.json() == {"errors": [{"index": 1, "field": "name", "code": code, "message": message}]}
+    assert tabs_on.connections[OWNER["id"]] == before and trail == [], "nothing saved, nothing recorded"
+
+
+def test_duplicates_titles_in_her_sheet_long_descriptions_and_an_eighth_tab_are_refused_together(tabs_on, trail):
+    tabs_on.connections[OWNER["id"]]["sheet"]["tab_titles"] = [{"title": "Clients", "id": 42}]
+    items = [{"name": "Hiring"}, {"name": " hiring  "}, {"name": "CLIENTS"},
+             {"name": "Board prep", "about": "x" * 121}] + [{"name": f"Kind {n}"} for n in range(5)]
+    resp = client.put("/api/inbox/tabs", json={"version": 0, "items": items})
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["errors"] == [
+        {"index": 1, "field": "name", "code": "duplicate",
+         "message": "Two tabs can't share a name. “hiring” is already in this list."},
+        {"index": 2, "field": "name", "code": "used_in_sheet",
+         "message": "Your sheet already has a tab named “CLIENTS”. Choose another name, or rename that tab in your sheet."},
+        {"index": 3, "field": "about", "code": "too_long",
+         "message": "Keep the description to 120 characters. This one has 121."},
+        {"index": 7, "field": "items", "code": "too_many",
+         "message": "7 work tabs is the most the agent keeps. Untick one to add another."},
+    ]
+    assert trail == [] and "tabs" not in tabs_on.connections[OWNER["id"]]
+    resp = client.put("/api/inbox/tabs", json={"version": 0, "items": [{"name": f"Kind {n}"} for n in range(7)]})
+    assert resp.status_code == 200 and len(resp.json()["tabs"]["items"]) == 7, "seven is the most, and allowed"
+
+
+def test_a_moved_list_or_a_key_or_id_that_is_not_hers_is_409_and_nothing_changes_anywhere(tabs_on, trail):
+    other = COLLEAGUE["id"]
+    tabs_on.connections[other] = {**_connected_doc(), "profile": {"state": "ready", "items": _kinds("Payroll runs")},
+                                  "tabs": {"items": [{"id": "t_0000ffff", "name": "Payroll", "source": "own",
+                                                      "key": None, "state": "ours"}], "version": 1}}
+    mine, theirs = copy.deepcopy(tabs_on.connections[OWNER["id"]]), copy.deepcopy(tabs_on.connections[other])
+    their_key = theirs["profile"]["items"][0]["key"]
+    for body in ({"version": 3, "items": []},
+                 {"version": 0, "items": [{"key": their_key, "name": "Payroll runs"}]},
+                 {"version": 0, "items": [{"id": "t_0000ffff", "name": "Payroll"}]}):
+        resp = client.put("/api/inbox/tabs", json=body)
+        assert resp.status_code == 409, resp.text
+        assert resp.json() == STALE
+    resp = client.get("/api/inbox/tabs/examples", params={"key": their_key})
+    assert resp.status_code == 404 and "Payroll" not in resp.text
+    assert tabs_on.connections[OWNER["id"]] == mine and tabs_on.connections[other] == theirs and trail == []
+
+
+def test_a_put_without_its_version_or_its_items_is_400_with_a_sentence(tabs_on, trail):
+    for body in ({"items": []}, {"version": 0}, {"version": 0, "items": [{"name": "A b", "key": "k"}, {"name": "C d", "key": "k"}]}):
+        resp = client.put("/api/inbox/tabs", json=body)
+        assert resp.status_code == 400, (body, resp.text)
+        assert isinstance(resp.json()["detail"], str) and "\n" not in resp.json()["detail"]
+    assert "tabs" not in tabs_on.connections[OWNER["id"]] and trail == []
+
+
+def test_suggest_answers_202_three_times_a_day_then_429_and_records_each_ask(tabs_on, trail, monkeypatch):
+    for _ in range(3):
+        resp = client.post("/api/inbox/tabs/suggest")
+        assert resp.status_code == 202 and resp.json() == {"profile": {"state": "requested"}}
+    stored = tabs_on.connections[OWNER["id"]]["profile"]
+    assert (stored["state"], stored["asks"]) == ("requested", {"day": "2026-09-18", "count": 3})
+    assert client.get("/api/inbox/status").json()["profile"]["suggest_left"] == 0
+    resp = client.post("/api/inbox/tabs/suggest")
+    assert resp.status_code == 429
+    assert resp.json() == {"code": "limit", "message": "Asked 3 times today. You can ask again tomorrow."}
+    assert [row["action"] for row in trail] == ["work_tabs_suggest"] * 3, "a refused ask is not recorded"
+    monkeypatch.setattr(pipeline, "_utcnow", lambda: TAB_NOW + timedelta(days=1))
+    assert client.post("/api/inbox/tabs/suggest").status_code == 202
+
+
+def test_dismiss_answers_the_tabs_block_saying_when_and_records_it(tabs_on, trail):
+    resp = client.post("/api/inbox/tabs/dismiss")
+    assert resp.status_code == 200 and set(resp.json()) == {"tabs"}
+    assert resp.json()["tabs"]["dismissed_at"] == TAB_NOW.isoformat() and resp.json()["tabs"]["items"] == []
+    assert [row["action"] for row in trail] == ["work_tabs_dismissed"]
+
+
+def test_examples_serve_her_own_subjects_only_uncached_unlogged_and_unrecorded(tabs_on, trail, caplog):
+    item = tabs_on.connections[OWNER["id"]]["profile"]["items"][0]
+    item["sample_subjects"] = ["Zanzibar interview with Priya Rathore on Friday about the senior paralegal role",
+                               "Slot moved", "Third", "Fourth is never sent"]
+    with caplog.at_level(logging.DEBUG):
+        resp = client.get("/api/inbox/tabs/examples", params={"key": item["key"]})
+        missing = client.get("/api/inbox/tabs/examples", params={"key": "0123456789"})
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["cache-control"] == "no-store"
+    body = resp.json()
+    assert body["key"] == item["key"] and len(body["subjects"]) == 3
+    assert all(len(subject) <= 60 for subject in body["subjects"]) and body["subjects"][0].endswith("…")
+    assert missing.status_code == 404
+    for secret in ("Zanzibar", "Priya", "Rathore", "Slot moved", "Third"):
+        assert secret not in caplog.text, f"{secret!r} reached a log"
+    assert trail == [], "a read records nothing"
+
+
+def test_with_inbox_profile_off_every_tabs_route_is_404_and_the_status_carries_no_tabs(tabs_on, trail, monkeypatch):
+    monkeypatch.delenv("INBOX_PROFILE")
+    before = copy.deepcopy(tabs_on.connections)
+    for method, path in A12_TABS_ROUTES:
+        resp = _tabs_request(method, path)
+        assert resp.status_code == 404, (method, path, resp.text)
+        assert resp.json() == {"detail": "Work tabs are not switched on for this account."}, \
+            "the feature's own 404, not a missing route"
+    status = client.get("/api/inbox/status").json()
+    assert set(status) == STATUS_KEYS and status["profile"]["state"] == "off"
+    assert tabs_on.connections == before and trail == []
+
+
+def test_the_tabs_routes_need_her_connection_and_make_no_document(tabs_on, trail):
+    tabs_on.connections.clear()
+    for method, path in A12_TABS_ROUTES:
+        resp = _tabs_request(method, path)
+        if method == "GET":
+            assert resp.json() == {"detail": "There are no examples for that suggestion."}
+        else:
+            assert resp.status_code == 400 and "Connect Gmail" in resp.json()["detail"], (method, resp.text)
+    assert tabs_on.connections == {} and trail == []
+
+
+def test_every_tabs_route_reads_and_writes_the_callers_document_and_no_other(tabs_on, monkeypatch):
+    other = {**_connected_doc(), "profile": {"state": "ready", "items": _kinds("Payroll runs")},
+             "tabs": {"items": [{"id": "t_0000ffff", "name": "Payroll", "source": "own", "key": None, "state": "ours"}],
+                      "version": 1}}
+    tabs_on.connections[COLLEAGUE["id"]] = copy.deepcopy(other)
+    asked: list[str] = []
+    for name in ("get_inbox_connection", "change_inbox_connection", "save_inbox_connection"):
+        real = getattr(tabs_on, name)
+        monkeypatch.setattr(firestore_repo, name,
+                            lambda uid, *a, _real=real, **k: asked.append(uid) or _real(uid, *a, **k))
+    key = tabs_on.connections[OWNER["id"]]["profile"]["items"][0]["key"]
+    assert client.put("/api/inbox/tabs", json={"version": 0, "items": [{"key": key, "name": "Hiring"}]}).status_code == 200
+    assert client.post("/api/inbox/tabs/suggest").status_code == 202
+    assert client.post("/api/inbox/tabs/dismiss").status_code == 200
+    assert client.get("/api/inbox/tabs/examples", params={"key": key}).status_code == 200
+    assert set(asked) == {OWNER["id"]}
+    assert tabs_on.connections[COLLEAGUE["id"]] == other
+
+
+@pytest.mark.parametrize("method, path", A12_TABS_ROUTES)
+def test_every_tabs_route_is_open_to_any_signed_in_member(real_auth, store, method, path, monkeypatch):
+    monkeypatch.setenv("INBOX_PROFILE", "on")
+    store.connections["user-plain"] = _connected_doc()
+    resp = _tabs_request(method, path, headers=_bearer("user-plain", "plain.member@legalsoft.com"))
+    assert resp.status_code != 403, (method, path, resp.text)
+    assert resp.status_code in (200, 202, 404), (method, path, resp.status_code, resp.text)
+
+
+@pytest.mark.parametrize("method, path", A12_TABS_ROUTES)
+def test_a_geo_only_account_is_refused_by_the_scope_wall_on_every_tabs_route(real_auth, store, method, path, monkeypatch):
+    from app.scopes import SCOPE_REFUSED
+
+    monkeypatch.setenv("INBOX_PROFILE", "on")
+    for name in ("get_inbox_connection", "change_inbox_connection"):
+        monkeypatch.setattr(firestore_repo, name, lambda *a, **k: pytest.fail("a GEO-only account must not reach the store"))
+    resp = _tabs_request(method, path, headers=_bearer("user-geo", "contractor@aivirtual.com"))
+    assert resp.status_code == 403 and resp.json()["detail"] == SCOPE_REFUSED

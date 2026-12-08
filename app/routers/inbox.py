@@ -13,8 +13,12 @@ Error contract: 503 when this deployment is not configured for the feature
 (OAuth client, token key, offline) — a sentence, never a stack; 400 for a
 bad state or an unparseable sheet reference; 502 when Google or the model
 refused; 409 when the stored grant is no longer honoured. No route ever
-returns a token, and no body carries mail content. The cron's own status
-contract is on :func:`cron_poll`.
+returns a token, and no body carries mail content — except ``tabs/examples``,
+which serves the caller's OWN stored sample subjects and logs none. The
+"Work tabs" routes (S5) answer the contract's own shapes for their refusals
+(``s5-api-contract.md``): 404 when ``INBOX_PROFILE`` does not cover the
+caller, 422 ``{errors}``, 409 ``{code: stale}``, 429 ``{code: limit}``.
+The cron's own status contract is on :func:`cron_poll`.
 """
 
 from __future__ import annotations
@@ -23,16 +27,17 @@ import logging
 import os
 import time
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Iterator, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 
 from app.routers.auth import is_allowed_email
 from app.security import get_current_user, is_geo_only, require_cron_caller
 from app.services import firestore_repo
 from app.services.run_tracking import CHANGE, CRON, JOB, Activity, ActivityTrail, silent
-from inbox_triage_agent import InboxOffline, gmail_oauth, pipeline, user_label
+from inbox_triage_agent import InboxOffline, gmail_oauth, pipeline, user_label, work_tabs
 from inbox_triage_agent.gmail_client import GmailUnavailable
 from inbox_triage_agent.gmail_oauth import (
     BadState, ExchangeFailed, OAuthNotConfigured, RevokedGrant, TokenKeyMissing,
@@ -74,12 +79,46 @@ class SheetIn(BaseModel):
     ref: str
 
 
+class WorkTabIn(BaseModel):
+    """One row of the list she wants. ``id``: a tab she already has (so a
+    rename keeps it). ``key``: a suggestion of her proposal she kept. Neither:
+    a tab of her own. ``name`` and ``about`` are checked by the server's own
+    rules, with no length limit here — a pasted name gets the sentence that
+    says what to fix, not a silent cut."""
+
+    id: Optional[str] = Field(default=None, max_length=64)
+    key: Optional[str] = Field(default=None, max_length=64)
+    name: Optional[str] = None
+    about: Optional[str] = None
+
+
+class WorkTabsIn(BaseModel):
+    items: Optional[list[WorkTabIn]] = Field(default=None, max_length=work_tabs.MAX_REQUEST_ITEMS)
+    #: ``tabs.version`` as she opened the list; required.
+    version: Optional[int] = None
+
+
+#: The work tabs' refusals that are a JSON body of the contract's own shape,
+#: not a ``detail`` sentence.
+_TABS_ANSWERS = (work_tabs.WorkTabsRejected, work_tabs.WorkTabsStale, work_tabs.SuggestLimit)
+
+
+def _tabs_answer(exc: Exception) -> JSONResponse:
+    if isinstance(exc, work_tabs.WorkTabsRejected):
+        return JSONResponse(status_code=422, content={"errors": exc.errors})
+    if isinstance(exc, work_tabs.WorkTabsStale):
+        return JSONResponse(status_code=409, content={"code": "stale", "message": work_tabs.MSG_STALE})
+    return JSONResponse(status_code=429, content={"code": "limit", "message": work_tabs.MSG_LIMIT})
+
+
 @contextmanager
 def _mapped_errors() -> Iterator[None]:
     """The agent's exceptions → the honest HTTP status, with the agent's own
     sentence as the detail. Anything not listed is a 500 the catch-all logs."""
     try:
         yield
+    except (work_tabs.WorkTabsOff, work_tabs.ExamplesUnknown) as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except InboxOffline as exc:
         raise HTTPException(status_code=503, detail="Inbox Triage is switched off on this deployment.") from exc
     except (OAuthNotConfigured, TokenKeyMissing) as exc:
@@ -180,6 +219,75 @@ def disconnect(
         + ("Google permission revoked" if result.google_revoked else "Google revoke NOT confirmed")
     )
     return {**payload, "google_revoked": result.google_revoked}
+
+
+# ------------------------- the "Work tabs" card (S5) -------------------------
+# Contract: s5-api-contract.md. Behind INBOX_PROFILE (404 for anyone it does
+# not cover). The caller's own document only; nothing is made in the sheet.
+# Refusals that are the contract's JSON shapes (422 errors, 409 stale, 429
+# limit) record nothing on the trail; neither does a 400/404 (raised).
+
+@router.put("/inbox/tabs", response_model=None)
+def put_tabs(
+    body: WorkTabsIn,
+    user: dict = Depends(get_current_user),
+    act: Activity = trail.records("work_tabs_saved", "Work tabs saved", unit=CHANGE),
+) -> dict | JSONResponse:
+    """The whole list she wants. Answers ``{"tabs": …}`` (the status block)."""
+    if body.items is None:
+        raise HTTPException(status_code=400, detail="The list of tabs is missing, so nothing was saved.")
+    try:
+        with _mapped_errors():
+            tabs = pipeline.save_work_tabs(
+                str(user["id"]), [item.model_dump() for item in body.items], version=body.version,
+            )
+    except _TABS_ANSWERS as exc:
+        act.skip("refused: nothing was saved")
+        return _tabs_answer(exc)
+    kept = sum(1 for item in tabs["items"] if item["state"] not in (work_tabs.OFF, work_tabs.DELETED))
+    # Counts only: tab names are hers, and may be words from her mail.
+    act.note(f"Work tabs saved — {kept} kept, {len(tabs['items']) - kept} off")
+    return {"tabs": tabs}
+
+
+@router.post("/inbox/tabs/suggest", status_code=202, response_model=None)
+def suggest_tabs(
+    user: dict = Depends(get_current_user),
+    act: Activity = trail.records("work_tabs_suggest", "Fresh tab suggestions asked for", unit=CHANGE),
+) -> dict | JSONResponse:
+    """"Suggest again" / "Try again": the Profiler is asked for a fresh
+    proposal at its next chance. 202; 429 past three a day."""
+    try:
+        with _mapped_errors():
+            return pipeline.suggest_work_tabs(str(user["id"]))
+    except _TABS_ANSWERS as exc:
+        act.skip("refused: today's asks are used up")
+        return _tabs_answer(exc)
+
+
+@router.post("/inbox/tabs/dismiss")
+def dismiss_tabs(
+    user: dict = Depends(get_current_user),
+    act: Activity = trail.records("work_tabs_dismissed", "Work tabs: not now", unit=CHANGE),
+) -> dict:
+    """"Not now". Answers ``{"tabs": …}`` with ``dismissed_at``."""
+    with _mapped_errors():
+        tabs = pipeline.dismiss_work_tabs(str(user["id"]))
+    return {"tabs": tabs}
+
+
+@router.get("/inbox/tabs/examples")
+def tab_examples(
+    response: Response,
+    key: str = Query(..., min_length=1, max_length=64),
+    user: dict = Depends(get_current_user),
+) -> dict:
+    """Up to three sample subjects of one of HER suggestions, cut to 60
+    characters. Third parties' words: never logged here, never cached."""
+    with _mapped_errors():
+        body = pipeline.work_tab_examples(str(user["id"]), key)
+    response.headers["Cache-Control"] = "no-store"
+    return body
 
 
 # --------------------------------- cron -----------------------------------

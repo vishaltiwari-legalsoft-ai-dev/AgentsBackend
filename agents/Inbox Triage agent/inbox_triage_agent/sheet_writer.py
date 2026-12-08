@@ -280,6 +280,10 @@ class Setup:
     time_zone: str = ""
     #: One entry per focus tab set-up was asked for; empty when it was not.
     focus: tuple[FocusResult, ...] = ()
+    #: ``(title, sheet id)`` of every tab, from the metadata read set-up makes
+    #: anyway, plus the tabs it created itself before the Dashboard. For the
+    #: work tabs' "a tab with that title is already in your sheet" rule.
+    tab_titles: tuple[tuple[str, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -317,6 +321,9 @@ class SheetCheck:
     worktree_sheet_id: int | None = field(default=None, compare=False)
     #: The focus tabs set-up was asked for, one :class:`FocusResult` each.
     focus: tuple[FocusResult, ...] = field(default=(), compare=False)
+    #: ``(title, sheet id)`` of every tab (:attr:`Setup.tab_titles`); empty
+    #: for every answer that is not ``ok``, which has no standing to say.
+    tab_titles: tuple[tuple[str, int], ...] = field(default=(), compare=False)
 
 
 def service(timeout: float = SHEETS_TIMEOUT_SECONDS):
@@ -508,7 +515,7 @@ def check(
         CHECK_OK, title, done.formatting, done.worktree, done.ordering, done.ordering_note,
         dashboard=done.dashboard, dashboard_sheet_id=done.dashboard_sheet_id,
         dashboard_created=done.dashboard_created, time_zone=done.time_zone,
-        worktree_sheet_id=done.worktree_sheet_id, focus=done.focus,
+        worktree_sheet_id=done.worktree_sheet_id, focus=done.focus, tab_titles=done.tab_titles,
     )
 
 
@@ -878,6 +885,7 @@ def setup(
         dashboard=board.state, dashboard_sheet_id=board.sheet_id, dashboard_created=board.created,
         time_zone=str((meta.get("properties") or {}).get("timeZone") or ""),
         focus=focused,
+        tab_titles=tuple(tabs.items()),
     )
 
 

@@ -346,6 +346,15 @@ ROUTE_LEDGER: dict[tuple[str, str], tuple[str, str]] = {
     ("PUT", "/api/inbox/sheet"): (TENANT_SCOPED, INTERNAL_ONLY),
     ("POST", "/api/inbox/sheet/check"): (TENANT_SCOPED, INTERNAL_ONLY),
     ("GET", "/api/inbox/status"): (TENANT_SCOPED, INTERNAL_ONLY),
+    # The "Work tabs" card (v2 slice S5), behind INBOX_PROFILE. The same
+    # document and the same rule: the id is the token's. A ``key`` or an
+    # ``id`` in the body is looked up in the caller's OWN proposal and tabs
+    # only, and one that is not there is a 409 — never a read of anyone
+    # else's; ``examples`` answers 404 for a key not in her own proposal.
+    ("PUT", "/api/inbox/tabs"): (TENANT_SCOPED, INTERNAL_ONLY),
+    ("POST", "/api/inbox/tabs/suggest"): (TENANT_SCOPED, INTERNAL_ONLY),
+    ("POST", "/api/inbox/tabs/dismiss"): (TENANT_SCOPED, INTERNAL_ONLY),
+    ("GET", "/api/inbox/tabs/examples"): (TENANT_SCOPED, INTERNAL_ONLY),
     # The MR routes that stay PRIVATE to the caller after the shared workspace
     # (2026-09-21): a report a person builds, their list of them, their schedule
     # runs and their targets. Every one is keyed on ``user["id"]`` — the run a

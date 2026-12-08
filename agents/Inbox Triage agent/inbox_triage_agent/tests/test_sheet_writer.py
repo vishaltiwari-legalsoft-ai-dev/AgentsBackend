@@ -1067,6 +1067,26 @@ def test_check_on_an_already_set_up_sheet_writes_nothing_but_the_layout_and_the_
     assert sheets.row("Inbox", 0, 11)[9:] == ["State", "My notes"]
 
 
+def test_the_check_reports_every_tab_title_from_the_read_it_already_makes():
+    """S5's ``used_in_sheet`` rule reads the titles the hourly check records.
+    They come from the metadata read set-up makes anyway: no call is added,
+    and an answer that is not ``ok`` reports none."""
+    sheets = current_sheet()
+    sheets.tabs["Clients"] = 77
+    sheets.grid["Clients"] = []
+    result = _check(sheets)
+    assert sheets.names() == ["get", "values.batchGet", "batchUpdate:layout"], "not one call more"
+    assert dict(result.tab_titles) == sheets.tabs and ("Clients", 77) in result.tab_titles
+    assert result == sheet_writer.SheetCheck("ok", "Her inbox"), "a report on the pass, not part of the answer"
+
+    fresh = FakeSheets()
+    made = _check(fresh)
+    assert {"Inbox", "Upcoming", "Worktree"} <= {title for title, _ in made.tab_titles}, "tabs set-up made count too"
+    refused = FakeSheets()
+    refused.fail["get"] = _http_error(403)
+    assert _check(refused).tab_titles == ()
+
+
 def test_a_refused_row_call_is_sheets_unavailable_not_a_raw_http_error():
     """The fire catches ``SheetsUnavailable`` and records it on ``last_poll``;
     it does not catch ``HttpError``. She un-shares the sheet, or renames the

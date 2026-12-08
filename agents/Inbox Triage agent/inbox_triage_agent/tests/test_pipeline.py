@@ -132,6 +132,17 @@ class FakeStore:
     def delete_inbox_connection(self, user_id):
         self.connections.pop(user_id, None)
 
+    def change_inbox_connection(self, user_id, change):
+        """The real primitive's contract: ``change`` is handed the document as
+        stored (``None`` when there is none), its patch is merged in one step,
+        an exception it raises writes nothing, and the document as it then
+        stands comes back (``None`` when there is none)."""
+        self.events.append(f"change:{user_id}")
+        patch = change(copy.deepcopy(self.connections.get(user_id)))
+        if patch:
+            self.save_inbox_connection(user_id, patch)
+        return copy.deepcopy(self.connections.get(user_id))
+
     def take_inbox_lease(self, user_id, *, now, until, owner=""):
         """The real primitive's contract, with the real rule: one atomic
         read-and-take, the document back on success, ``None`` when held."""
@@ -611,7 +622,7 @@ class FakeLLM:
 #: Every ``firestore_repo`` function the a12 code calls — patched as a set so
 #: nothing can fall through to the real (offline-guarded) client.
 STORE_SEAMS = (
-    "get_inbox_connection", "save_inbox_connection", "delete_inbox_connection",
+    "get_inbox_connection", "save_inbox_connection", "delete_inbox_connection", "change_inbox_connection",
     "list_inbox_messages", "save_inbox_messages", "delete_inbox_messages", "get_users_by_ids",
     "get_inbox_thread_index", "save_inbox_thread_index",
     "get_inbox_routes", "save_inbox_routes", "delete_inbox_routes",
@@ -1118,7 +1129,9 @@ def test_status_for_a_user_who_never_connected_is_enabled_with_nulls(store, shee
                    "stored": 0, "dropped": 0, "act": 0, "long": 0, "optional": 0, "unsorted": 0,
                    "would_leave_act": 0},
         # S3: the Profiler's stored proposal; off for everyone until INBOX_PROFILE.
-        "profile": {"state": "off", "reason_code": None, "seen": None, "need": None, "at": None, "tabs": []},
+        "profile": {"state": "off", "reason_code": None, "reason": None, "seen": None, "need": None, "at": None,
+                    "tabs": [], "suggest_left": None},
+        # S5: no ``tabs`` key at all while INBOX_PROFILE does not cover her.
         "rows_24h": 0, "needs_review": 0, "generated_at": NOW.isoformat(),
     }
 
@@ -4734,6 +4747,10 @@ class _MemRef:
     @property
     def key(self):
         return (self.collection, self.id)
+
+    def get(self, transaction=None):
+        self._db.reads += 1
+        return _MemSnap(self, self._db.docs.get(self.key))
 
 
 class _MemSnap:
@@ -9144,6 +9161,10 @@ from inbox_triage_agent import profile  # noqa: E402
 VENDOR = '"Vik Patel" <vik@vendorx.example>'
 PROFILE_LOGS = "agentos.inbox"
 SEPT_18 = "2026-09-18"
+#: The status ``profile`` block for a caller the switch does not cover.
+PROFILE_OFF_BLOCK = {"state": "off", "reason_code": None, "reason": None, "seen": None, "need": None,
+                     "at": None, "tabs": [], "suggest_left": None}
+PROFILE_BLOCK_KEYS = set(PROFILE_OFF_BLOCK)
 
 
 class FakeProfilerModel:
@@ -9259,8 +9280,7 @@ def test_with_inbox_profile_off_nothing_of_the_profiler_runs_and_nothing_is_stor
     assert connected.connections[UID]["profile"] == stood, "nothing written, nothing deleted"
     assert not any("profile" in event for event in connected.events if event.startswith("save:"))
     assert profiling.prompts == []
-    assert pipeline.status_payload(UID, now=NOW)["profile"] == {
-        "state": "off", "reason_code": None, "seen": None, "need": None, "at": None, "tabs": []}
+    assert pipeline.status_payload(UID, now=NOW)["profile"] == PROFILE_OFF_BLOCK
 
 
 def test_shadow_a_covered_user_gets_a_proposal_stored_and_nothing_is_shown_or_made(
@@ -9303,10 +9323,11 @@ def test_shadow_a_covered_user_gets_a_proposal_stored_and_nothing_is_shown_or_ma
     # The panel's payload: names and counts — no example subject, no signal.
     status = pipeline.status_payload(UID, now=NOW)["profile"]
     assert status == {
-        "state": "ready", "reason_code": None,
-        "seen": {"conversations": 66, "days": stored["seen"]["days"]},
+        "state": "ready", "reason_code": None, "reason": None,
+        "seen": {"conversations": 66, "days": stored["seen"]["days"], "span_days": stored["seen"]["span_days"]},
         "need": {"conversations": 60, "days": 14}, "at": NOW.isoformat(),
         "tabs": [{"key": tab["key"], "name": "Zebra orders", "about": "Mail about zebra", "conversations": 6}],
+        "suggest_left": 3,
     }
     assert "Zebra order " not in json.dumps(status) and "signals" not in json.dumps(status)
 
@@ -9735,13 +9756,15 @@ def test_a_worktree_of_hers_with_no_focus_tab_is_never_read_for_the_profiler(pro
 
 def test_status_carries_profile_for_every_caller_and_says_what_a_covered_user_is_waiting_for(profiling, connected):
     """The S5 API contract's ``profile`` block (s5-api-contract.md): the same
-    six keys for every caller, ``state`` one of its words, ``seen`` and
-    ``need`` as ``{conversations, days}``, ``tabs`` as key/name/about/count."""
+    eight keys for every caller, ``state`` one of its words, ``seen`` as
+    ``{conversations, days, span_days}`` and ``need`` as ``{conversations,
+    days}``, ``tabs`` as key/name/about/count, ``reason`` only beside
+    ``unavailable``, and ``suggest_left`` the asks left today."""
     doc = connected.connections[UID]
     doc["backfill"]["state"] = "running"
     waiting = pipeline.status_payload(UID, now=NOW)["profile"]
-    assert waiting == {"state": "waiting", "reason_code": None, "seen": None,
-                       "need": {"conversations": 60, "days": 14}, "at": None, "tabs": []}
+    assert waiting == {"state": "waiting", "reason_code": None, "reason": None, "seen": None,
+                       "need": {"conversations": 60, "days": 14}, "at": None, "tabs": [], "suggest_left": 3}
     doc["backfill"]["state"] = "done"
     assert pipeline.status_payload(UID, now=NOW)["profile"]["state"] == "requested"
     never = pipeline.status_payload("nobody-yet-000000", now=NOW)["profile"]
@@ -9756,10 +9779,30 @@ def test_status_carries_profile_for_every_caller_and_says_what_a_covered_user_is
         if stored is not None:
             doc["profile"] = stored
         told = pipeline.status_payload(UID, now=NOW)["profile"]
-        assert set(told) == {"state", "reason_code", "seen", "need", "at", "tabs"}
+        assert set(told) == PROFILE_BLOCK_KEYS
         assert told["state"] in contract_states, told["state"]
-        assert told["seen"] is None or set(told["seen"]) == {"conversations", "days"}
+        assert told["seen"] is None or set(told["seen"]) == {"conversations", "days", "span_days"}
     assert told["state"] == "off", "a state this code does not know: the panel is told to show nothing"
+    # ``span_days`` comes as stored, and is null for a record from before it existed.
+    doc["profile"] = {"state": "not_enough", "reason_code": "few_conversations",
+                      "seen": {"conversations": 23, "days": 9, "span_days": 30, "newsletters": 4}}
+    assert pipeline.status_payload(UID, now=NOW)["profile"]["seen"] == {"conversations": 23, "days": 9, "span_days": 30}
+    doc["profile"]["seen"] = {"conversations": 23, "days": 9}
+    assert pipeline.status_payload(UID, now=NOW)["profile"]["seen"] == {"conversations": 23, "days": 9, "span_days": None}
+    # ``reason``: the stored sentence (ours, never an exception's words), only while it is unavailable.
+    doc["profile"] = {"state": "unavailable", "reason_code": "error", "code": "provider_error",
+                      "reason": "The AI provider returned an error;\nno work tabs were suggested.‮"}
+    told = pipeline.status_payload(UID, now=NOW)["profile"]
+    assert told["reason"] == "The AI provider returned an error; no work tabs were suggested."
+    doc["profile"] = {"state": "not_enough", "reason_code": "no_clear_groups", "reason": "stale words"}
+    assert pipeline.status_payload(UID, now=NOW)["profile"]["reason"] is None
+    # ``suggest_left``: three a (UTC) day, counted under ``profile.asks``.
+    doc["profile"] = {"state": "ready", "at": NOW.isoformat(), "items": [], "asks": {"day": SEPT_18, "count": 2}}
+    assert pipeline.status_payload(UID, now=NOW)["profile"]["suggest_left"] == 1
+    doc["profile"]["asks"] = {"day": "2026-09-17", "count": 3}
+    assert pipeline.status_payload(UID, now=NOW)["profile"]["suggest_left"] == 3, "yesterday's asks do not count"
+    doc["profile"]["asks"] = {"day": SEPT_18, "count": 9}
+    assert pipeline.status_payload(UID, now=NOW)["profile"]["suggest_left"] == 0
     # Whatever a record holds, the panel renders: a damaged one never fails the status.
     doc["profile"] = {"state": "ready", "items": "not a list", "seen": 7, "at": 3}
     damaged = pipeline.status_payload(UID, now=NOW)["profile"]
@@ -9772,8 +9815,7 @@ def test_status_carries_profile_for_every_caller_and_says_what_a_covered_user_is
     assert shown["tabs"] == [{"key": "k1", "name": "Hiring", "about": "Candidates", "conversations": 42}]
     assert "Interview" not in json.dumps(shown) and "acme" not in json.dumps(shown)
     doc["profile"] = {"state": "confirmed"}   # a state of a later slice: say nothing about it
-    assert pipeline.status_payload(UID, now=NOW)["profile"] == {
-        "state": "off", "reason_code": None, "seen": None, "need": None, "at": None, "tabs": []}
+    assert pipeline.status_payload(UID, now=NOW)["profile"] == PROFILE_OFF_BLOCK
 
 
 # -- every connect asks the question again (the owner, 2026-12-08) ------------- #
@@ -9917,3 +9959,410 @@ def test_with_inbox_profile_off_a_connect_writes_what_it_always_wrote(reconnecti
     assert [event for event in reconnecting.events[mark:] if event.startswith("save:")] == [
         "save:backfill,checkpoint,gmail,last_poll,lease_owner,lease_until,needs_review,recent_fires,refresh_token_enc",
         "save:backfill"], "the two writes a connect always made, key for key"
+
+
+# --------------------------------------------------------------------------- #
+# Slice S5 — the work tabs she confirms in the panel: ``tabs`` on her
+# connection document, behind INBOX_PROFILE like the proposal it answers.
+# The panel's calls create nothing in the sheet; the next slice (S4) makes
+# and fills every tab left ``being_made``.
+# --------------------------------------------------------------------------- #
+
+from inbox_triage_agent import work_tabs  # noqa: E402
+
+#: The contract's lists, written out: a change to either is a contract change.
+CONTRACT_RESERVED = ["Inbox", "Upcoming", "Worktree", "Dashboard", "Act within 3 days", "Long-term"]
+TABS_BLOCK_KEYS = {"items", "answered_at", "dismissed_at", "reconnected_at", "max_tabs", "reserved", "fixed", "version"}
+TAB_ITEM_KEYS = {"id", "name", "about", "source", "key", "state", "open", "your_move", "gid", "created_at", "state_at"}
+
+
+def _proposal(*names: str) -> list[dict]:
+    """A ready proposal's items as ``profile.to_profile`` stores them."""
+    return [{"key": profile._tab_key(name), "name": name, "about": f"About {name.lower()}",
+             "conversations": 10 + index, "sample_subjects": [f"{name} subject {n}" for n in range(3)],
+             "evidence": "signal",
+             "signals": [{"kind": "keyword", "value": name.split()[0].lower(), "hit": 0.8, "precision": 0.9}]}
+            for index, name in enumerate(names)]
+
+
+def _ask(name, *, key=None, about=None, id=None) -> dict:
+    """One row of a PUT as the router hands it on."""
+    return {"key": key, "name": name, "about": about, "id": id}
+
+
+def _tab(tab_id: str, name: str, state: str = "ours", **extra) -> dict:
+    return {"id": tab_id, "name": name, "about": "", "source": "own", "key": None, "state": state,
+            "created_at": "2026-09-01T00:00:00+00:00", **extra}
+
+
+@pytest.fixture()
+def tabbing(connected, monkeypatch) -> FakeStore:
+    """INBOX_PROFILE on, her 90-day read done, and a ready proposal of three
+    kinds of work on her document. Nothing of the sheet may be touched."""
+    monkeypatch.setenv("INBOX_PROFILE", "on")
+    for name in ("check", "write_rows", "write_worktree", "write_plan", "write_views", "read_inbox", "views_standing"):
+        monkeypatch.setattr(sheet_writer, name, lambda *a, _n=name, **k: pytest.fail(f"sheet_writer.{_n} from the panel"))
+    doc = connected.connections[UID]
+    doc["backfill"]["state"] = "done"
+    doc["profile"] = {"state": "ready", "at": NOW.isoformat(),
+                      "items": _proposal("Interview scheduling", "Client billing", "Vendor contracts")}
+    return connected
+
+
+def test_her_first_answer_is_stored_whole_with_server_ids_and_nothing_is_made_in_the_sheet(tabbing):
+    interviews, billing, _vendors = tabbing.connections[UID]["profile"]["items"]
+    block = pipeline.save_work_tabs(UID, [
+        _ask("Interviews", key=interviews["key"]),          # a suggestion she kept and renamed
+        _ask("Client billing", key=billing["key"]),         # one kept as it was proposed
+        _ask("  Board   prep\n", about=" Papers for the\tquarterly board "),  # one of her own
+    ], version=0, now=NOW)
+
+    stored = tabbing.connections[UID]["tabs"]
+    ids = [item["id"] for item in stored["items"]]
+    assert all(re.fullmatch(r"t_[0-9a-f]{8}", tab_id) for tab_id in ids) and len(set(ids)) == 3
+    assert stored["items"][0] == {
+        "id": ids[0], "name": "Interviews", "about": "About interview scheduling", "source": "suggested",
+        "key": interviews["key"], "state": "being_made", "created_at": NOW.isoformat(), "state_at": NOW.isoformat(),
+        "signals": interviews["signals"], "evidence": "signal",
+    }, "a kept suggestion carries its verified signals: a later proposal cannot take them from her tab"
+    assert stored["items"][2] == {
+        "id": ids[2], "name": "Board prep", "about": "Papers for the quarterly board", "source": "own",
+        "key": None, "state": "being_made", "created_at": NOW.isoformat(), "state_at": NOW.isoformat(),
+    }, "trimmed, spaces collapsed, line breaks and tabs gone"
+    assert (stored["answered_at"], stored["dismissed_at"], stored["version"]) == (NOW.isoformat(), None, 1)
+
+    assert set(block) == TABS_BLOCK_KEYS and all(set(item) == TAB_ITEM_KEYS for item in block["items"])
+    assert block["items"][0] == {
+        "id": ids[0], "name": "Interviews", "about": "About interview scheduling", "source": "suggested",
+        "key": interviews["key"], "state": "being_made", "open": None, "your_move": None, "gid": None,
+        "created_at": NOW.isoformat(), "state_at": NOW.isoformat(),
+    }
+    assert (block["version"], block["max_tabs"], block["reserved"]) == (1, 7, CONTRACT_RESERVED)
+    assert "subject" not in json.dumps(block) and "signals" not in json.dumps(block)
+    assert tabbing.connections[UID]["profile"]["items"][0]["sample_subjects"], "the proposal itself is left as it was"
+
+
+def test_a_rename_by_id_keeps_the_tab_and_a_left_out_tab_is_turned_off_and_can_be_brought_back(tabbing):
+    """The coordinator's 1 and 2: an existing tab sent with its ``id`` is the
+    same tab whatever it is now called (its id, its sheet tab, its state);
+    one left out stays in the list as ``off``; sent again by its id, it is
+    turned back on (``being_made``: S4 finds its tab or makes it again)."""
+    doc = tabbing.connections[UID]
+    doc["tabs"] = {"items": [_tab("t_00000001", "Interviews", sheet_id=712400),
+                             _tab("t_00000002", "Board prep", sheet_id=712401)],
+                   "answered_at": "2026-09-01T00:00:00+00:00", "version": 4}
+
+    pipeline.save_work_tabs(UID, [_ask("Hiring", id="t_00000001")], version=4, now=NOW)
+    items = tabbing.connections[UID]["tabs"]["items"]
+    assert [(i["id"], i["name"], i["state"], i.get("sheet_id")) for i in items] == [
+        ("t_00000001", "Hiring", "ours", 712400),          # renamed: the same tab (S4 renames it in her sheet)
+        ("t_00000002", "Board prep", "off", 712401),       # left out: off, never removed, never deleted from her sheet
+    ]
+    assert items[0]["created_at"] == "2026-09-01T00:00:00+00:00"
+    block = pipeline.status_payload(UID, now=NOW)["tabs"]
+    assert [(i["id"], i["state"], i["gid"]) for i in block["items"]] == [
+        ("t_00000001", "ours", 712400), ("t_00000002", "off", None)], "a link only to a tab the agent keeps"
+
+    assert "state_at" not in items[0] and items[1]["state_at"] == NOW.isoformat(), \
+        "a state the save changed says when; one it left alone is untouched"
+
+    back = NOW + timedelta(hours=2)
+    pipeline.save_work_tabs(UID, [_ask("Hiring", id="t_00000001"), _ask("Board prep", id="t_00000002")],
+                            version=5, now=back)
+    items = tabbing.connections[UID]["tabs"]["items"]
+    assert [(i["id"], i["state"]) for i in items] == [("t_00000001", "ours"), ("t_00000002", "being_made")]
+    assert items[1]["state_at"] == back.isoformat() and items[1]["created_at"] == "2026-09-01T00:00:00+00:00", \
+        "turned back on: \"being made\" since now, not since the tab was first saved"
+    assert tabbing.connections[UID]["tabs"]["version"] == 6
+
+
+def test_an_unchanged_list_is_still_her_answer(tabbing, monkeypatch):
+    """The coordinator's 3: "Keep these tabs" after a reconnect sends her list
+    as it stands; it is recorded as her answer for this connection, and
+    nothing about the tabs changes."""
+    doc = tabbing.connections[UID]
+    doc["tabs"] = {"items": [_tab("t_00000001", "Hiring", sheet_id=712400)],
+                   "answered_at": "2026-09-01T00:00:00+00:00", "dismissed_at": "2026-09-05T00:00:00+00:00",
+                   "reconnected_at": "2026-09-17T09:00:00+00:00", "version": 2}
+    items_before = copy.deepcopy(doc["tabs"]["items"])
+
+    block = pipeline.save_work_tabs(UID, [_ask("Hiring", id="t_00000001")], version=2, now=NOW)
+
+    stored = tabbing.connections[UID]["tabs"]
+    assert stored["items"] == items_before
+    assert (stored["answered_at"], stored["dismissed_at"], stored["reconnected_at"]) == (
+        NOW.isoformat(), None, "2026-09-17T09:00:00+00:00"), "her latest decision is an answer, after the reconnect"
+    assert block["answered_at"] == NOW.isoformat() and block["version"] == 3
+
+
+def test_matching_without_an_id_goes_by_key_then_by_name_and_states_move_only_where_she_asked(tabbing):
+    doc = tabbing.connections[UID]
+    billing_key = doc["profile"]["items"][1]["key"]
+    doc["tabs"] = {"items": [
+        _tab("t_00000001", "Billing", source="suggested", key=billing_key, sheet_id=712400),
+        _tab("t_00000002", "Board prep", sheet_id=712401),
+        _tab("t_00000003", "Old kind", "off", sheet_id=712402),
+        _tab("t_00000004", "Gone", "deleted"),
+        _tab("t_00000005", "Taken", "claimed"),
+        _tab("t_00000006", "Broke", "failed"),
+        _tab("t_00000007", "Left gone", "deleted"),
+    ], "version": 1}
+
+    pipeline.save_work_tabs(UID, [
+        _ask("Invoices", key=billing_key),     # by its key, renamed
+        _ask("board  PREP"),                   # by name, case and spacing ignored
+        _ask("Old kind"),                      # ticked again
+        _ask("Gone"),                          # "Bring it back"
+        _ask("Taken over", id="t_00000005"),   # a claimed tab renamed: tried again
+        _ask("Broke"),                         # a failed tab sent again: tried again
+    ], version=1, now=NOW)
+
+    items = {i["id"]: i for i in tabbing.connections[UID]["tabs"]["items"]}
+    assert len(items) == 7, "nothing was added: every row found its tab"
+    assert (items["t_00000001"]["name"], items["t_00000001"]["state"], items["t_00000001"]["key"]) == (
+        "Invoices", "ours", billing_key)
+    assert (items["t_00000002"]["name"], items["t_00000002"]["state"]) == ("board PREP", "ours")
+    assert {tab_id: items[tab_id]["state"] for tab_id in ("t_00000003", "t_00000004", "t_00000005", "t_00000006")} == {
+        "t_00000003": "being_made", "t_00000004": "being_made", "t_00000005": "being_made", "t_00000006": "being_made"}
+    assert items["t_00000007"]["state"] == "deleted", "a deleted tab left out stays deleted: it is not in her sheet"
+    assert [i["id"] for i in tabbing.connections[UID]["tabs"]["items"]] == [
+        "t_00000001", "t_00000002", "t_00000003", "t_00000004", "t_00000005", "t_00000006", "t_00000007"], \
+        "her order first, then the tabs she left out"
+
+    # A claimed tab sent again under the SAME name stays claimed: nothing changed for S4 to try.
+    taken = next(i for i in tabbing.connections[UID]["tabs"]["items"] if i["id"] == "t_00000005")
+    taken["state"], taken["name"] = "claimed", "Taken"
+    pipeline.save_work_tabs(UID, [_ask("Taken")], version=2, now=NOW)
+    taken = next(i for i in tabbing.connections[UID]["tabs"]["items"] if i["id"] == "t_00000005")
+    assert (taken["name"], taken["state"]) == ("Taken", "claimed")
+
+
+def test_a_list_that_moved_or_a_key_or_id_that_is_not_hers_is_refused_and_nothing_is_written(tabbing):
+    other = "user-zzzz"
+    tabbing.connections[other] = {**_connected_doc(), "profile": {"state": "ready", "items": _proposal("Payroll runs")},
+                                  "tabs": {"items": [_tab("t_0000ffff", "Payroll")], "version": 1}}
+    tabbing.connections[UID]["tabs"] = {"items": [_tab("t_00000001", "Hiring")], "version": 2}
+    mine, theirs = copy.deepcopy(tabbing.connections[UID]), copy.deepcopy(tabbing.connections[other])
+    their_key = theirs["profile"]["items"][0]["key"]
+
+    for items, version in (
+        ([_ask("Hiring", id="t_00000001")], 1),                 # the list moved since she opened it
+        ([_ask("Payroll runs", key=their_key)], 2),             # a key of someone else's proposal
+        ([_ask("Payroll", id="t_0000ffff")], 2),                # an id of someone else's tab
+        ([_ask("Anything", key="0123456789")], 2),              # a key nobody proposed to her
+    ):
+        with pytest.raises(work_tabs.WorkTabsStale):
+            pipeline.save_work_tabs(UID, items, version=version, now=NOW)
+    assert tabbing.connections[UID] == mine and tabbing.connections[other] == theirs
+    with pytest.raises(work_tabs.ExamplesUnknown):
+        pipeline.work_tab_examples(UID, their_key)
+    assert {event for event in tabbing.events if event.startswith("change:")} == {f"change:{UID}"}, \
+        "only her own document was ever asked for"
+
+
+def test_a_put_needs_its_version_and_repeats_no_suggestion_or_tab(tabbing):
+    key = tabbing.connections[UID]["profile"]["items"][0]["key"]
+    with pytest.raises(ValueError):
+        pipeline.save_work_tabs(UID, [_ask("Hiring")], version=None, now=NOW)
+    with pytest.raises(ValueError):
+        pipeline.save_work_tabs(UID, [_ask("A b", key=key), _ask("C d", key=key)], version=0, now=NOW)
+    tabbing.connections[UID]["tabs"] = {"items": [_tab("t_00000001", "Hiring")], "version": 0}
+    with pytest.raises(ValueError):
+        pipeline.save_work_tabs(UID, [_ask("A b", id="t_00000001"), _ask("C d", id="t_00000001")], version=0, now=NOW)
+    assert tabbing.connections[UID]["tabs"] == {"items": [_tab("t_00000001", "Hiring")], "version": 0}
+
+
+def test_a_name_her_sheet_already_holds_is_refused_unless_it_is_that_tabs_own(tabbing):
+    """``used_in_sheet`` reads the titles the hourly sheet check records
+    (``sheet.tab_titles``). Her own tab of that title, and an agent's tab she
+    renamed to it, both make the name unavailable — Sheets keeps titles
+    unique — except the tab this very row is."""
+    doc = tabbing.connections[UID]
+    doc["sheet"]["tab_titles"] = [{"title": "Inbox", "id": 0}, {"title": "Clients", "id": 42},
+                                  {"title": "Overview", "id": 712000}, {"title": "Hiring", "id": 712400}]
+    doc["tabs"] = {"items": [_tab("t_00000001", "Hiring", sheet_id=712400)], "version": 0}
+
+    for name in ("clients", "Overview"):
+        with pytest.raises(work_tabs.WorkTabsRejected) as refused:
+            pipeline.save_work_tabs(UID, [_ask(name)], version=0, now=NOW)
+        assert refused.value.errors == [{
+            "index": 0, "field": "name", "code": "used_in_sheet",
+            "message": f"Your sheet already has a tab named “{name}”. Choose another name, or rename that tab in your sheet.",
+        }]
+    pipeline.save_work_tabs(UID, [_ask("Hiring", id="t_00000001")], version=0, now=NOW)
+    assert tabbing.connections[UID]["tabs"]["version"] == 1, "her own work tab's title is its own"
+    with pytest.raises(work_tabs.WorkTabsRejected) as refused:
+        # Until S4 renames the old tab, "Hiring" is still a title in her sheet.
+        pipeline.save_work_tabs(UID, [_ask("Recruiting", id="t_00000001"), _ask("Hiring")], version=1, now=NOW)
+    assert [(e["index"], e["code"]) for e in refused.value.errors] == [(1, "used_in_sheet")]
+
+    del tabbing.connections[UID]["sheet"]["tab_titles"]
+    pipeline.save_work_tabs(UID, [_ask("Clients")], version=1, now=NOW)
+    assert "Clients" in [i["name"] for i in tabbing.connections[UID]["tabs"]["items"]], \
+        "no titles recorded yet (before the first check after the deploy): S4's claimed state is the net"
+
+
+def test_the_stored_list_is_bounded_by_dropping_the_oldest_tabs_she_turned_off(tabbing, monkeypatch):
+    monkeypatch.setattr(work_tabs, "MAX_STORED_ITEMS", 4)
+    tabbing.connections[UID]["tabs"] = {"items": [
+        _tab(f"t_0000000{n}", f"Kind {n}", "off", created_at=f"2026-09-0{n}T00:00:00+00:00") for n in range(1, 6)
+    ], "version": 0}
+    pipeline.save_work_tabs(UID, [_ask("Kind 5", id="t_00000005"), _ask("New one")], version=0, now=NOW)
+    names = [i["name"] for i in tabbing.connections[UID]["tabs"]["items"]]
+    assert names == ["Kind 5", "New one", "Kind 3", "Kind 4"], "the oldest off tabs went first; nothing she keeps"
+
+
+def test_suggest_asks_for_a_fresh_proposal_three_times_a_utc_day(tabbing):
+    for count in (1, 2, 3):
+        assert pipeline.suggest_work_tabs(UID, now=NOW) == {"profile": {"state": "requested"}}
+        stored = tabbing.connections[UID]["profile"]
+        assert (stored["state"], stored["build_forced_at"], stored["asks"]) == (
+            "requested", None, {"day": SEPT_18, "count": count})
+    assert stored["items"], "the proposal that stood stays until a new one is ready"
+    assert pipeline._profile_wanted(stored, NOW), "the Profiler is asked for a run again, by its own rules"
+    before = copy.deepcopy(tabbing.connections[UID])
+    with pytest.raises(work_tabs.SuggestLimit):
+        pipeline.suggest_work_tabs(UID, now=NOW + timedelta(hours=10))
+    assert tabbing.connections[UID] == before
+    assert pipeline.status_payload(UID, now=NOW)["profile"]["suggest_left"] == 0
+    tomorrow = datetime(2026, 9, 19, 0, 5, tzinfo=timezone.utc)
+    assert pipeline.suggest_work_tabs(UID, now=tomorrow) == {"profile": {"state": "requested"}}
+    assert tabbing.connections[UID]["profile"]["asks"] == {"day": "2026-09-19", "count": 1}
+
+
+def test_dismiss_records_not_now_and_a_later_answer_clears_it(tabbing):
+    block = pipeline.dismiss_work_tabs(UID, now=NOW)
+    assert block["dismissed_at"] == NOW.isoformat() and block["items"] == [] and block["version"] == 0
+    assert tabbing.connections[UID]["tabs"] == {"dismissed_at": NOW.isoformat()}, "nothing else is written"
+    later = NOW + timedelta(days=2)
+    block = pipeline.save_work_tabs(UID, [_ask("Board prep")], version=0, now=later)
+    assert (block["dismissed_at"], block["answered_at"]) == (None, later.isoformat())
+
+
+def test_examples_are_at_most_three_of_her_stored_subjects_cut_to_sixty_and_cleaned(tabbing):
+    item = tabbing.connections[UID]["profile"]["items"][0]
+    item["sample_subjects"] = ["Interview on Friday‮ for the paralegal role, second round with the partners",
+                               "Re:\tslot\nmove", "Third", "Fourth one is never sent"]
+    told = pipeline.work_tab_examples(UID, item["key"])
+    assert told["key"] == item["key"] and len(told["subjects"]) == 3
+    assert all(len(subject) <= 60 for subject in told["subjects"])
+    assert told["subjects"][0].endswith("…") and "‮" not in told["subjects"][0]
+    assert told["subjects"][1:] == ["Re: slot move", "Third"]
+    with pytest.raises(work_tabs.ExamplesUnknown):
+        pipeline.work_tab_examples(UID, "0123456789")
+
+
+def test_every_work_tabs_call_is_refused_while_inbox_profile_does_not_cover_her_and_needs_her_document(tabbing, monkeypatch):
+    monkeypatch.delenv("INBOX_PROFILE")
+    before = copy.deepcopy(tabbing.connections)
+    for call in (lambda: pipeline.save_work_tabs(UID, [_ask("Hiring")], version=0, now=NOW),
+                 lambda: pipeline.suggest_work_tabs(UID, now=NOW),
+                 lambda: pipeline.dismiss_work_tabs(UID, now=NOW),
+                 lambda: pipeline.work_tab_examples(UID, "0123456789")):
+        with pytest.raises(work_tabs.WorkTabsOff):
+            call()
+    assert tabbing.connections == before
+    monkeypatch.setenv("INBOX_PROFILE", "on")
+    for call in (lambda: pipeline.save_work_tabs("nobody-yet-000000", [_ask("Hiring")], version=0, now=NOW),
+                 lambda: pipeline.suggest_work_tabs("nobody-yet-000000", now=NOW),
+                 lambda: pipeline.dismiss_work_tabs("nobody-yet-000000", now=NOW)):
+        with pytest.raises(ValueError, match="Connect Gmail"):
+            call()
+    assert "nobody-yet-000000" not in tabbing.connections, "no document is made for someone who never connected"
+
+
+def test_status_carries_tabs_only_where_inbox_profile_covers_her_and_reads_every_field_with_a_default(
+    tabbing, monkeypatch,
+):
+    doc = tabbing.connections[UID]
+    doc["tabs"] = copy.deepcopy(HER_TABS)   # S3's record: no key, no created_at
+    told = pipeline.status_payload(UID, now=NOW)
+    assert told["tabs"] == {
+        "items": [{"id": "t_ab12", "name": "Hiring", "about": "Candidates and interviews", "source": "suggested",
+                   "key": None, "state": "ours", "open": None, "your_move": None, "gid": 712400,
+                   "created_at": None, "state_at": None}],
+        "answered_at": "2026-09-10T08:00:00+00:00", "dismissed_at": None, "reconnected_at": None,
+        "max_tabs": 7, "reserved": CONTRACT_RESERVED, "fixed": [], "version": 3,
+    }
+    assert work_tabs.RESERVED == tuple(CONTRACT_RESERVED) == profile.RESERVED_TAB_NAMES
+
+    # ``fixed``: the fixed tabs that exist or will exist for her — those INBOX_FOCUS_TABS gives her,
+    # less one she deleted or one of hers that holds the title.
+    monkeypatch.setenv("INBOX_FOCUS_TABS", "on")
+    assert pipeline.status_payload(UID, now=NOW)["tabs"]["fixed"] == ["Act within 3 days"]
+    monkeypatch.setenv("INBOX_SORTER", "on")
+    monkeypatch.setenv("INBOX_SORTER_APPLY", "on")
+    assert pipeline.status_payload(UID, now=NOW)["tabs"]["fixed"] == ["Act within 3 days", "Long-term"]
+    doc["focus"] = {"act": {"state": "ours"}, "long": {"state": "deleted"}}
+    assert pipeline.status_payload(UID, now=NOW)["tabs"]["fixed"] == ["Act within 3 days"]
+    doc["focus"] = {"act": {"state": "claimed"}, "long": {"state": "failed"}}
+    assert pipeline.status_payload(UID, now=NOW)["tabs"]["fixed"] == ["Long-term"]
+
+    # Nothing stored yet: the block is there and empty.
+    doc.pop("tabs")
+    empty = pipeline.status_payload(UID, now=NOW)["tabs"]
+    assert (empty["items"], empty["answered_at"], empty["dismissed_at"], empty["reconnected_at"], empty["version"]) == (
+        [], None, None, None, 0)
+    # A damaged record never fails the status, and junk is not shown.
+    doc["tabs"] = {"items": ["junk", {"id": "t_1", "name": "", "state": "ours"}, {"id": "t_2", "name": "X", "state": "made"},
+                            {"id": "t_3", "name": "Ok", "state": "failed", "sheet_id": "7", "open": -1, "your_move": 2}],
+                   "version": "7", "answered_at": 5}
+    damaged = pipeline.status_payload(UID, now=NOW)["tabs"]
+    assert [(i["id"], i["state"], i["gid"], i["open"], i["your_move"]) for i in damaged["items"]] == [
+        ("t_3", "failed", None, None, 2)]
+    assert (damaged["version"], damaged["answered_at"]) == (0, None)
+
+    # The switch off: no block at all, and the proposal says off.
+    monkeypatch.delenv("INBOX_PROFILE")
+    told = pipeline.status_payload(UID, now=NOW)
+    assert "tabs" not in told and told["profile"] == PROFILE_OFF_BLOCK
+    # A defect while reading: no block (the card is not drawn); the rest of the status renders.
+    monkeypatch.setenv("INBOX_PROFILE", "on")
+    monkeypatch.setattr(work_tabs, "block", _leaky)
+    told = pipeline.status_payload(UID, now=NOW)
+    assert "tabs" not in told and told["profile"]["state"] == "ready"
+
+
+def test_the_sheet_check_records_her_tab_titles_and_an_answer_that_is_not_ok_records_none(connected, monkeypatch):
+    titles = (("Inbox", 0), ("Upcoming", 11), ("Clients", 42))
+    monkeypatch.setattr(sheet_writer, "check", lambda sid, **kw: SheetCheck("ok", "Her inbox", tab_titles=titles))
+    doc = pipeline.recheck_sheet(UID, email=EMAIL)
+    assert doc["sheet"]["tab_titles"] == [{"title": "Inbox", "id": 0}, {"title": "Upcoming", "id": 11},
+                                          {"title": "Clients", "id": 42}]
+    assert "tab_titles" not in json.dumps(pipeline.status_payload(UID, now=NOW)), "never sent to the panel"
+    monkeypatch.setattr(sheet_writer, "check", lambda sid, **kw: SheetCheck("not_shared", ""))
+    assert pipeline.recheck_sheet(UID, email=EMAIL)["sheet"]["tab_titles"] == [], \
+        "an answer that is not ok has no standing to say what the sheet holds"
+
+
+def test_the_stores_change_primitive_reads_and_merges_her_document_in_one_transaction(mem_db, monkeypatch):
+    """The real ``firestore_repo.change_inbox_connection`` over the in-memory
+    Firestore: one read and at most one write per attempt, the patch merged
+    (lists replaced whole, other keys kept), a refusal writes nothing, and
+    only the last attempt of a contended transaction lands."""
+    key = (firestore_repo.INBOX_CONNECTIONS, UID)
+    seen: list = []
+    assert firestore_repo.change_inbox_connection(UID, lambda doc: seen.append(doc)) is None
+    assert seen == [None] and mem_db.commits == [], "no document: handed None, nothing written"
+
+    mem_db.docs[key] = {"user_id": UID, "profile": {"state": "ready"},
+                        "tabs": {"items": [{"id": "t_1"}, {"id": "t_2"}], "reconnected_at": "R", "version": 1}}
+    after = firestore_repo.change_inbox_connection(UID, lambda doc: {"tabs": {"items": [{"id": "t_2"}], "version": 2}})
+    assert after["tabs"] == {"items": [{"id": "t_2"}], "reconnected_at": "R", "version": 2}
+    assert after["profile"] == {"state": "ready"} and after["user_id"] == UID and len(mem_db.commits) == 1
+
+    def refuse(doc):
+        raise work_tabs.WorkTabsStale()
+
+    with pytest.raises(work_tabs.WorkTabsStale):
+        firestore_repo.change_inbox_connection(UID, refuse)
+    assert len(mem_db.commits) == 1, "a refusal inside the transaction writes nothing"
+
+    monkeypatch.setattr(firestore_repo, "_transact", _mem_transact(mem_db, retries=2))
+    attempts: list[int] = []
+    firestore_repo.change_inbox_connection(
+        UID, lambda doc: attempts.append(1) or {"tabs": {"version": doc["tabs"]["version"] + 1}})
+    assert len(attempts) == 3 and mem_db.docs[key]["tabs"]["version"] == 3 and len(mem_db.commits) == 2
+    assert [k for k in mem_db.docs] == [key], "no other document was ever written"
+    with pytest.raises(ValueError):
+        firestore_repo.change_inbox_connection("user/other", lambda doc: {"x": 1})

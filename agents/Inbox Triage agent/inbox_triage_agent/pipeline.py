@@ -136,7 +136,7 @@ from app.services import firestore_repo
 
 from . import (
     ROLLOUT_PREFIX_CHARS, daily_plan, dashboard, focus_tabs, gmail_client, gmail_oauth, rollout,
-    sheet_writer, sorter, summarise, user_label, worktree,
+    sheet_writer, sorter, summarise, user_label, work_tabs, worktree,
 )
 # As ``profiler``: ``connect`` has a local called ``profile`` (Gmail's).
 from . import profile as profiler
@@ -911,10 +911,31 @@ def _check_and_store(
             # The spreadsheet's own zone, read at every check; kept as it was
             # when a check did not carry one.
             **({"time_zone": result.time_zone} if result.time_zone else {}),
+            # Every tab's title and sheet id, from the read set-up makes
+            # anyway (S5): what the work tabs' "already in your sheet" rule
+            # reads. Never sent to the panel. Empty for an answer that is not
+            # ``ok`` — like ``title``, it is not the caller's to know then.
+            "tab_titles": _titles_record(result) if result.status == CHECK_OK else [],
         },
         **(extra or {}),
     })
     return _activate_backfill(user_id, doc)
+
+
+#: Tabs one check records at most, and a title's length (Sheets' own cap).
+TAB_TITLES_MAX, TAB_TITLE_CHARS = 200, 100
+
+
+def _titles_record(result: SheetCheck) -> list[dict]:
+    """``sheet.tab_titles``: ``[{title, id}]``, a list so a merge replaces it
+    whole, bounded. A derived extra: an entry that is not a title and an id
+    is left out, never a reason for the check to fail."""
+    out: list[dict] = []
+    for entry in tuple(result.tab_titles or ())[:TAB_TITLES_MAX]:
+        title, sheet_id = (tuple(entry) + (None, None))[:2] if isinstance(entry, (tuple, list)) else (None, None)
+        if isinstance(title, str) and isinstance(sheet_id, int) and not isinstance(sheet_id, bool):
+            out.append({"title": title[:TAB_TITLE_CHARS], "id": sheet_id})
+    return out
 
 
 def _activate_backfill(user_id: str, doc: dict) -> dict:
@@ -1026,7 +1047,9 @@ def status_payload(user_id: str, *, now: datetime | None = None) -> dict:
     """What the panel renders, in one read of the caller's own document and
     one of the global model breaker.
     Every key is present for every caller — a user who never connected gets
-    nulls. ``enabled`` is always true: any signed-in user who reaches this may
+    nulls — except ``tabs``, which only a caller ``INBOX_PROFILE`` covers
+    gets (its absence is what keeps the "Work tabs" card off the panel).
+    ``enabled`` is always true: any signed-in user who reaches this may
     use a12 (a GEO-only account is refused by the scope wall before it gets
     here). The field stays because the console reads it. The sealed token is
     never here."""
@@ -1054,7 +1077,7 @@ def status_payload(user_id: str, *, now: datetime | None = None) -> dict:
         if model["open"] and model_until is not None and model_until > _parse_iso(next_poll):
             # The same for the model breaker, for every inbox at once.
             next_poll = _iso(model_until)
-    return {
+    payload = {
         "enabled": True,
         "service_account_email": sheet_writer.service_account_email(),
         "gmail": {
@@ -1120,11 +1143,18 @@ def status_payload(user_id: str, *, now: datetime | None = None) -> dict:
         # contract's shape — ``state`` is off (whenever ``INBOX_PROFILE``
         # does not cover the caller) / waiting / requested / ready /
         # not_enough / unavailable. Never an example subject or a signal.
-        "profile": _profile_status(user_id, doc),
+        "profile": _profile_status(user_id, doc, now=now),
         "rows_24h": rows_in_window(doc.get("recent_fires") or [], now),
         "needs_review": int(doc.get("needs_review") or 0),
         "generated_at": _iso(now),
     }
+    # Added 2026-12-08 (S5), read with a default on the console: her work
+    # tabs (``work_tabs.block``). Only for a caller ``INBOX_PROFILE`` covers —
+    # absent, the "Work tabs" card is not drawn.
+    tabs = _tabs_status(user_id, doc)
+    if tabs is not None:
+        payload["tabs"] = tabs
+    return payload
 
 
 # --------------------------------------------------------------------------- #
@@ -3095,8 +3125,8 @@ def _profile_record(previous: dict, result, now: datetime, *, forced: bool) -> d
       verdict. A pass that could not ask at all (no time, no model, the
       breaker) is recorded with its code and counted as nothing — and leaves
       a forced build still waiting for its run.
-    * ``answered_at`` / ``dismissed_at`` / ``suggest_left`` are hers and the
-      panel's: never named here, so the merge never touches them."""
+    * ``asks`` (the day's "Suggest again" count, :func:`suggest_work_tabs`)
+      is the panel's: never named here, so the merge never touches it."""
     record = profiler.to_profile(result, at=now)
     failed = isinstance(result, profiler.Unavailable)
     counted = not failed or bool(result.calls)
@@ -3215,23 +3245,40 @@ def _profile_pass(
     )
 
 
-def _profile_status(user_id: str, doc: dict) -> dict:
+def _suggests_left(record: dict, now: datetime) -> int:
+    """Fresh proposals she may still ask for today (``profile.asks``, counted
+    per UTC day by :func:`suggest_work_tabs`)."""
+    asks = record.get("asks")
+    used = (_count(asks.get("count")) or 0) if isinstance(asks, dict) and asks.get("day") == _profile_day(now) else 0
+    return max(0, work_tabs.SUGGESTS_PER_DAY - used)
+
+
+#: The longest ``profile.reason`` the panel is told.
+PROFILE_REASON_CHARS = 200
+
+
+def _profile_status(user_id: str, doc: dict, *, now: datetime | None = None) -> dict:
     """``profile`` for the panel, as the S5 API contract fixes it
-    (``s5-api-contract.md``): ``{state, reason_code, seen, need, at, tabs}``,
-    every key present for every caller, and nothing of a user the switch
-    does not cover.
+    (``s5-api-contract.md``): ``{state, reason_code, reason, seen, need, at,
+    tabs, suggest_left}``, every key present for every caller, and nothing of
+    a user the switch does not cover.
 
     ``state``: ``off`` (not on for the caller — also for a stored state this
     code does not know: say nothing) · ``waiting`` (nothing to show yet and
     her mail is still being read) · ``requested`` (a run is due; also after
     every connect, once the read is done) · ``ready`` · ``not_enough`` ·
-    ``unavailable``. ``seen`` is ``{conversations, days}`` and ``need`` the
-    two minimums. ``tabs`` are the stored proposal reduced to ``key``,
-    ``name``, ``about`` and ``conversations``, and only while it is
-    ``ready``. The example subjects (third-party subject lines) and the
-    routing signals stay in the store: examples are served by their own
-    endpoint, with its own review."""
-    out: dict = {"state": PROFILE_OFF, "reason_code": None, "seen": None, "need": None, "at": None, "tabs": []}
+    ``unavailable``. ``seen`` is ``{conversations, days, span_days}`` (the
+    last null for a record from before it) and ``need`` the two minimums.
+    ``reason`` is the stored sentence, only beside ``unavailable`` — always
+    ours (``profile.py`` builds it of constants and a status code), cleaned
+    and capped all the same. ``suggest_left``: "Suggest again" asks left
+    today. ``tabs`` are the stored proposal reduced to ``key``, ``name``,
+    ``about`` and ``conversations``, and only while it is ``ready``. The
+    example subjects (third-party subject lines) and the routing signals stay
+    in the store: examples are served by their own endpoint."""
+    now = now or _utcnow()
+    out: dict = {"state": PROFILE_OFF, "reason_code": None, "reason": None, "seen": None, "need": None,
+                 "at": None, "tabs": [], "suggest_left": None}
     try:
         if not _profile_covers(user_id):
             return out
@@ -3241,17 +3288,21 @@ def _profile_status(user_id: str, doc: dict) -> dict:
         if state not in known:
             return out  # a later slice's state: this code says nothing about it
         out["need"] = {"conversations": profiler.MIN_CONVERSATIONS, "days": profiler.MIN_ACTIVE_DAYS}
+        out["suggest_left"] = _suggests_left(record, now)
         if state in ("", PROFILE_REQUESTED):
             reading = (doc.get("backfill") or {}).get("state") != BACKFILL_DONE or _worktree_backfilling(doc)
             out["state"] = PROFILE_WAITING if reading else PROFILE_REQUESTED
             return out
         out["state"] = state
         out["reason_code"] = str(record.get("reason_code") or "") or None
+        if state == profiler.STATE_UNAVAILABLE and isinstance(record.get("reason"), str):
+            out["reason"] = sorter._clean(record["reason"], PROFILE_REASON_CHARS) or None
         at = record.get("at")
         out["at"] = at if isinstance(at, str) and at else None
         seen, need = record.get("seen"), record.get("need")
         if isinstance(seen, dict):
             out["seen"] = {name: _count(seen.get(name)) or 0 for name in ("conversations", "days")}
+            out["seen"]["span_days"] = _count(seen.get("span_days"))
         if isinstance(need, dict) and all(_count(need.get(name)) for name in ("conversations", "days")):
             out["need"] = {name: need[name] for name in ("conversations", "days")}
         items = record.get("items")
@@ -3264,6 +3315,145 @@ def _profile_status(user_id: str, doc: dict) -> dict:
     except Exception as exc:  # noqa: BLE001 — the panel must render whatever a record holds
         _profile_trace("reading the Profiler's status", user_id, exc)
     return out
+
+
+# --------------------------------------------------------------------------- #
+# The work tabs (S5) — her answer to the proposal, from the panel's "Work tabs"
+# card. Behind INBOX_PROFILE. Every call reads and writes the caller's own
+# document only, through one store transaction; none touches the sheet: a tab
+# left ``being_made`` is the next slice's (S4) to make and fill.
+# --------------------------------------------------------------------------- #
+
+def _require_work_tabs(user_id: str) -> None:
+    if not _profile_covers(user_id):
+        raise work_tabs.WorkTabsOff()
+
+
+def _fixed_titles(user_id: str, doc: dict) -> list[str]:
+    """The fixed tabs that exist, or will, for her: the ones
+    ``INBOX_FOCUS_TABS`` (and for "Long-term" the Sorter's switches) give her,
+    less one she deleted and one whose title a tab of hers already holds."""
+    keys = _focus_keys(user_id)
+    return [
+        tab.title for tab in focus_tabs.TABS
+        if tab.key in keys and _focus_record(doc, tab.key).get("state") not in (focus_tabs.DELETED, focus_tabs.CLAIMED)
+    ]
+
+
+def _tabs_block(user_id: str, doc: dict | None) -> dict:
+    doc = doc or {}
+    return work_tabs.block(work_tabs.stored(doc), fixed=_fixed_titles(user_id, doc))
+
+
+def _tabs_status(user_id: str, doc: dict) -> dict | None:
+    """``tabs`` for the panel, or ``None`` — the key is then left out and the
+    card is not drawn: for a caller ``INBOX_PROFILE`` does not cover, and on a
+    defect while reading (an empty list would read as "no tabs yet" and
+    invite her to make them again)."""
+    try:
+        if not _profile_covers(user_id):
+            return None
+        return _tabs_block(user_id, doc)
+    except Exception as exc:  # noqa: BLE001 — the panel must render whatever a record holds
+        _profile_trace("reading the work tabs' status", user_id, exc)
+        return None
+
+
+def _tabs_log(user_id: str, outcome: str, record: dict | None = None) -> None:
+    """One line per change: codes and counts, never a name."""
+    items = (record or {}).get("items") or []
+    off = sum(1 for item in items if item.get("state") in (work_tabs.OFF, work_tabs.DELETED))
+    logger.info(
+        "a12 tabs: user=%s outcome=%s tabs=%d off=%d version=%s", user_label(user_id), outcome,
+        len(items) - off, off, (record or {}).get("version", "-"),
+    )
+
+
+def save_work_tabs(
+    user_id: str, items: list[dict], *, version: int | None, now: datetime | None = None,
+) -> dict:
+    """``PUT /api/inbox/tabs``: the whole list she wants, ``[{key, name,
+    about, id}]`` — ``id`` for a tab she already has, ``key`` for a
+    suggestion she kept, neither for a tab of her own. Applied by
+    :func:`work_tabs.merged` inside one transaction on her document, against
+    what is stored at commit time. Returns the tabs block.
+
+    Refused, nothing written: ``ValueError`` (400) without a ``version``, for
+    a suggestion or a tab named twice, or with no connection document;
+    :class:`work_tabs.WorkTabsStale` (409); :class:`work_tabs.WorkTabsRejected`
+    (422); :class:`work_tabs.WorkTabsOff` (404)."""
+    _require_work_tabs(user_id)
+    if version is None:
+        raise ValueError(work_tabs.MSG_NO_VERSION)
+    rows = work_tabs.asked_rows(items)
+    when = now or _utcnow()
+
+    def change(doc: dict | None) -> dict:
+        if doc is None:
+            raise ValueError(work_tabs.MSG_NOT_CONNECTED)
+        return {"tabs": work_tabs.merged(
+            work_tabs.stored(doc), rows, version=version, offered=work_tabs.proposal(_profile_stored(doc)),
+            titles=work_tabs.sheet_titles(doc), now=when,
+        )}
+
+    doc = firestore_repo.change_inbox_connection(user_id, change)
+    _tabs_log(user_id, "saved", work_tabs.stored(doc))
+    return _tabs_block(user_id, doc)
+
+
+def suggest_work_tabs(user_id: str, *, now: datetime | None = None) -> dict:
+    """``POST /api/inbox/tabs/suggest``: ask the Profiler for a fresh
+    proposal — ``profile.state = requested``, exactly as a connect asks, and
+    run by the same rules (the read done, the time in a fire, at most
+    :data:`PROFILE_RUNS_PER_DAY` runs). The proposal that stands stays until
+    a new one is ready. At most :data:`work_tabs.SUGGESTS_PER_DAY` asks a UTC
+    day, counted under ``profile.asks`` in the same transaction:
+    :class:`work_tabs.SuggestLimit` (429) past it."""
+    _require_work_tabs(user_id)
+    when = now or _utcnow()
+    day = _profile_day(when)
+
+    def change(doc: dict | None) -> dict:
+        if doc is None:
+            raise ValueError(work_tabs.MSG_NOT_CONNECTED)
+        record = _profile_stored(doc)
+        left = _suggests_left(record, when)
+        if left <= 0:
+            raise work_tabs.SuggestLimit()
+        used = work_tabs.SUGGESTS_PER_DAY - left
+        return {"profile": {"state": PROFILE_REQUESTED, "build_forced_at": None,
+                            "asks": {"day": day, "count": used + 1}}}
+
+    firestore_repo.change_inbox_connection(user_id, change)
+    _tabs_log(user_id, "suggest_asked")
+    return {"profile": {"state": PROFILE_REQUESTED}}
+
+
+def dismiss_work_tabs(user_id: str, *, now: datetime | None = None) -> dict:
+    """``POST /api/inbox/tabs/dismiss``: "Not now". Records when, and nothing
+    else — no tab changes, no reminder (decision D2). A later save clears it."""
+    _require_work_tabs(user_id)
+    when = now or _utcnow()
+
+    def change(doc: dict | None) -> dict:
+        if doc is None:
+            raise ValueError(work_tabs.MSG_NOT_CONNECTED)
+        return {"tabs": {"dismissed_at": _iso(when)}}
+
+    doc = firestore_repo.change_inbox_connection(user_id, change)
+    _tabs_log(user_id, "dismissed", work_tabs.stored(doc))
+    return _tabs_block(user_id, doc)
+
+
+def work_tab_examples(user_id: str, key: str) -> dict:
+    """``GET /api/inbox/tabs/examples`` (its one parameter, ``key``, names a
+    suggestion — no credential): up to three sample subjects of the caller's
+    OWN suggestion ``key`` (:func:`work_tabs.examples`).
+    :class:`work_tabs.ExamplesUnknown` (404) for a key her proposal does not
+    hold. Third-party words: nothing here logs them, or anything at all."""
+    _require_work_tabs(user_id)
+    doc = firestore_repo.get_inbox_connection(user_id) or {}
+    return {"key": key, "subjects": work_tabs.examples(_profile_stored(doc), key)}
 
 
 def revoked_connections(now: datetime | None = None) -> tuple[int, int, list[str]]:
