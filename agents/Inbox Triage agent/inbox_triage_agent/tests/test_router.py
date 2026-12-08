@@ -32,8 +32,8 @@ COLLEAGUE = {"id": "user-bbbb", "email": "him@legalsoft.com",
              "session_id": "s", "timezone": "UTC"}
 STATUS_KEYS = {
     "enabled", "service_account_email", "gmail", "sheet", "backfill", "last_poll",
-    "next_poll_at", "sheet_breaker", "model_breaker", "deferred", "rows_24h", "needs_review",
-    "generated_at",
+    "next_poll_at", "sheet_breaker", "model_breaker", "deferred", "focus", "rows_24h",
+    "needs_review", "generated_at",
 }
 
 
@@ -43,6 +43,15 @@ def _isolated_overrides():
     yield
     fastapi_app.dependency_overrides.clear()
     fastapi_app.dependency_overrides.update(saved)
+
+
+@pytest.fixture(autouse=True)
+def _no_revoked_report(monkeypatch):
+    """The hourly revoked-connections line is due by the wall clock (the
+    first poll of each hour). Off here unless a test turns it on, so no test
+    depends on the minute it runs at."""
+    monkeypatch.setattr(inbox, "_revoked_report_due", lambda now=None: False)
+    monkeypatch.setattr(inbox, "_revoked_reported_hour", None)
 
 
 @pytest.fixture()
@@ -1442,3 +1451,83 @@ def test_a_poison_inbox_that_is_deferred_for_a_while_loses_and_doubles_nothing(w
     trace = _walk_fires(store, sheets, clock, 8, start=6)
     ids = _walk_ids(sheets["sheet-ua"])
     assert sorted(ids) == ["h1", "p1"] and len(ids) == len(set(ids)), trace
+
+
+# --------------------------------------------------------------------------- #
+# The cron says, once an hour, when a connection has sat revoked for a day
+# --------------------------------------------------------------------------- #
+
+def _revoked_doc(hours: float) -> dict:
+    """What ``pipeline._mark_revoked`` leaves: no token, the address kept."""
+    doc = _connected_doc()
+    doc.pop("refresh_token_enc")
+    doc["gmail"].update(connected=False, revoked_at=(
+        datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat())
+    return doc
+
+
+def _poll(monkeypatch):
+    monkeypatch.setenv("INBOX_CRON_KEY", "test-only-key")
+    monkeypatch.setattr(pipeline, "fire", lambda uid, *, email, budget_seconds: FireReport(user_id=uid))
+    return client.post("/api/inbox/cron/poll", headers={"x-cron-key": "test-only-key"})
+
+
+def test_the_first_poll_of_the_hour_names_connections_revoked_for_over_a_day_by_label_only(
+    monkeypatch, store, trail, members_domain, caplog,
+):
+    from inbox_triage_agent import user_label
+
+    _member(store, OWNER)
+    store.connections["user-week"] = _revoked_doc(8 * 24 + 0.5)
+    store.connections["user-day"] = _revoked_doc(30.5)
+    store.connections["user-fresh"] = _revoked_doc(3)
+    monkeypatch.setattr(inbox, "_revoked_report_due", lambda now=None: True)
+    with caplog.at_level("WARNING", logger="agentos.inbox"):
+        resp = _poll(monkeypatch)
+        again = _poll(monkeypatch)
+
+    assert resp.status_code == again.status_code == 200 and resp.json()["ok"] == 1,         "a revoked connection is not a failed poll: the line is what the alert reads"
+    lines = [r.getMessage() for r in caplog.records if "revoked connections" in r.getMessage()]
+    assert lines == [
+        f"a12 revoked connections: n=2 oldest_hours=192 users={user_label('user-week')},{user_label('user-day')}"
+    ], "once an hour, however many polls land in it"
+    assert all(r.levelname == "WARNING" for r in caplog.records if "revoked connections" in r.getMessage())
+    assert "@" not in lines[0] and "user-week" not in lines[0], "labels only"
+    assert store.events.count("revoked") == 1, "one bounded query, not one a poll"
+    assert trail == [], "and an idle fire is still silent on the trail"
+
+
+def test_no_line_when_nothing_has_been_revoked_that_long_and_no_query_outside_the_hourly_slot(
+    monkeypatch, store, trail, members_domain, caplog,
+):
+    _member(store, OWNER)
+    store.connections["user-fresh"] = _revoked_doc(3)
+    with caplog.at_level("WARNING", logger="agentos.inbox"):
+        assert _poll(monkeypatch).status_code == 200
+        assert "revoked" not in store.events, "not due: the query is not made"
+        monkeypatch.setattr(inbox, "_revoked_report_due", lambda now=None: True)
+        assert _poll(monkeypatch).status_code == 200
+    assert store.events.count("revoked") == 1
+    assert not [r for r in caplog.records if "revoked connections" in r.getMessage()]
+
+
+def test_a_revoked_report_that_cannot_be_made_never_fails_the_poll(monkeypatch, store, trail, members_domain, caplog):
+    _member(store, OWNER)
+    monkeypatch.setattr(inbox, "_revoked_report_due", lambda now=None: True)
+
+    def down(limit=200):
+        raise RuntimeError("firestore unavailable")
+
+    monkeypatch.setattr(firestore_repo, "list_revoked_inbox_connections", down)
+    with caplog.at_level("ERROR", logger="agentos.inbox"):
+        resp = _poll(monkeypatch)
+    assert resp.status_code == 200 and resp.json()["ok"] == 1
+    assert [r for r in caplog.records if r.exc_info], "said, with its trace"
+
+
+def test_the_revoked_report_is_due_on_the_first_poll_slot_of_each_hour(monkeypatch):
+    monkeypatch.undo()  # the real rule, not this module's default-off
+    hour = 1_800_000_000 - 1_800_000_000 % 3600
+    assert inbox._revoked_report_due(hour) and inbox._revoked_report_due(hour + 299)
+    assert not any(inbox._revoked_report_due(hour + 300 * slot) for slot in range(1, 12))
+    assert inbox._revoked_report_due(hour + 3600)

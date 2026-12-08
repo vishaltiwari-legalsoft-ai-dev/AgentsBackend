@@ -2056,6 +2056,36 @@ def list_connected_inbox_user_ids() -> list[str]:
     return [str((doc.to_dict() or {}).get("user_id") or doc.id) for doc in query.stream()]
 
 
+#: The most revoked connections one report reads. A revoked connection is
+#: rare and is ended by a reconnect or a disconnect, so this is a ceiling on
+#: one query's cost, not a page size.
+INBOX_REVOKED_REPORT_LIMIT = 200
+
+
+def list_revoked_inbox_connections(limit: int = INBOX_REVOKED_REPORT_LIMIT) -> list[dict[str, Any]]:
+    """``[{"user_id", "revoked_at"}]`` for connections whose Gmail grant was
+    revoked and never reconnected: ``gmail.connected`` is ``False`` exactly
+    there — a fire that finds the grant gone writes it with ``revoked_at``,
+    a reconnect writes ``True``, and a disconnect removes the ``gmail`` map
+    altogether, so a user who left on purpose does not match.
+
+    The mirror of :func:`list_connected_inbox_user_ids`, which is why the
+    cron cannot see these users: one equality filter on a map subfield, served
+    by the automatic single-field index, bounded by ``limit``. Only the two
+    fields are returned — never an address, a token or a sheet."""
+    query = _db().collection(INBOX_CONNECTIONS).where(
+        filter=firestore.FieldFilter("gmail.connected", "==", False)
+    ).limit(int(limit))
+    out: list[dict[str, Any]] = []
+    for doc in query.stream():
+        data = doc.to_dict() or {}
+        out.append({
+            "user_id": str(data.get("user_id") or doc.id),
+            "revoked_at": (data.get("gmail") or {}).get("revoked_at"),
+        })
+    return out
+
+
 def inbox_lease_free(current: Optional[dict[str, Any]], now: datetime) -> bool:
     """The lease rule, pure so the fake store in the a12 tests applies the SAME
     rule the transaction does: free when no document, no ``lease_until``, an

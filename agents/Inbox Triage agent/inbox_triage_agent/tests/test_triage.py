@@ -366,3 +366,101 @@ def test_the_table_covers_every_category_and_other_only_once():
     seen = [c[5] for c in REGRESSION_CASES]
     assert set(seen) == set(CATEGORIES)
     assert seen.count("other") == 1, "other is the last resort, not the bucket"
+
+
+# --------------------------------------------------------------------------- #
+# The deadline's lower bound stands on when the mail ARRIVED (2026-12-08)
+# --------------------------------------------------------------------------- #
+
+def test_a_deadline_that_had_passed_when_the_mail_arrived_is_dropped_and_the_reading_is_kept():
+    """The sender writes the ``Date:`` header; Gmail writes the received time.
+    Anchored on the header alone, one email dated a fortnight back could carry
+    a deadline a fortnight back — "Overdue 14 days", in red, at the top of the
+    tab, on the day it arrived.
+
+    Such a date is DROPPED, not refused: mail pulled in from another account,
+    or delivered days late, is honest mail, and must not start landing as
+    "needs review". The summary, the category and the action are kept — it is
+    an undated request — and nothing is asked of the model a second time."""
+    header, arrived = date(2026, 11, 24), date(2026, 12, 8)
+    for passed in ("2026-11-23", "2026-11-24", "2026-12-01", "2026-12-06"):
+        out = validate(_reply(deadline=passed, category="reply_needed"), email_date=header, received_date=arrived)
+        assert out == Verdict(summary=GOOD_SUMMARY, deadline=None, category="reply_needed", action=GOOD_ACTION), passed
+    kept = validate(_reply(deadline="2026-12-07"), email_date=header, received_date=arrived)
+    assert kept.deadline == date(2026, 12, 7), "one day back from the day it arrived, as for any mail"
+    assert validate(_reply(deadline="2026-12-20"), email_date=header, received_date=arrived).deadline == date(2026, 12, 20)
+    assert validate(_reply(deadline="2027-11-24"), email_date=header, received_date=arrived).deadline == \
+        date(2027, 11, 24), "the far edge is still a year from the email's own date"
+
+
+def test_what_was_refused_before_the_floor_moved_is_refused_exactly_as_it_was():
+    """Below the OLD floor (the header's date less a day), past the far edge,
+    and a deadline with no action: none of these became acceptable."""
+    header, arrived = date(2026, 11, 24), date(2026, 12, 8)
+    outside = "The deadline was outside a year of the email's date."
+    for deadline in ("2026-11-22", "2026-09-01", "2027-11-25"):
+        out = validate(_reply(deadline=deadline), email_date=header, received_date=arrived)
+        assert isinstance(out, Rejected) and out.reason == outside, deadline
+    for deadline in ("2026-11-25", "2026-12-20"):  # one that is dropped, one that is kept: neither excuses it
+        out = validate(_reply(deadline=deadline, action=None), email_date=header, received_date=arrived)
+        assert isinstance(out, Rejected) and out.reason == "The reply gave a deadline but no action."
+
+
+@pytest.mark.parametrize("header,arrived", [
+    (D, D),                                   # the normal case: sent and received the same day
+    (D, None),                                # a caller that passes no received date: as before
+    (D, date(2026, 9, 15)),                   # received "before" it was sent (a fast clock): the header rules
+    (date(2026, 6, 20), date(2026, 6, 20)),   # the 90-day backfill: Gmail's own time for an old mail is old
+])
+def test_the_window_is_unchanged_for_mail_whose_header_is_honest(header, arrived):
+    from datetime import timedelta
+
+    kwargs = {} if arrived is None else {"received_date": arrived}
+    back, on, far = header - timedelta(days=1), header, header + timedelta(days=365)
+    for inside in (back, on, far):
+        assert isinstance(validate(_reply(deadline=inside.isoformat()), email_date=header, **kwargs), Verdict)
+    for outside in (back - timedelta(days=1), far + timedelta(days=1)):
+        assert isinstance(validate(_reply(deadline=outside.isoformat()), email_date=header, **kwargs), Rejected)
+
+
+def test_summarise_hands_the_validator_gmails_received_date():
+    """End to end at the seam: a header a fortnight older than the arrival,
+    and a reply whose deadline sits between the two."""
+    from datetime import datetime
+
+    from inbox_triage_agent import summarise
+    from inbox_triage_agent.gmail_client import Message
+
+    class Scripted:
+        def __init__(self, deadlines):
+            self.deadlines, self.asked = list(deadlines), 0
+
+        def invoke(self, conversation):
+            self.asked += 1
+            reply = _reply(deadline=self.deadlines.pop(0), category="action_required")
+            return type("R", (), {"content": reply, "usage_metadata": None})()
+
+    def message(header: str) -> Message:
+        return Message(
+            id="m1", thread_id="t1", received_at=datetime(2026, 12, 8, 10, 0, tzinfo=TEAM_TIMEZONE),
+            from_="a@b.example", to="her@firm.example", date_header=header, subject="Filing",
+            body_text="Please file by the date in the letter.",
+        )
+
+    backdated = "Tue, 24 Nov 2026 10:00:00 +0530"
+    llm = Scripted(["2026-11-25"])
+    out = summarise.summarise(message(backdated), llm=llm)
+    assert out == Verdict(summary=GOOD_SUMMARY, deadline=None, category="action_required", action=GOOD_ACTION), \
+        "the row is kept with its action and no deadline: not needs review"
+    assert llm.asked == 1, "one model call: nothing is re-asked"
+    llm = Scripted(["2026-12-10"])
+    out = summarise.summarise(message(backdated), llm=llm)
+    assert isinstance(out, Verdict) and out.deadline == date(2026, 12, 10) and llm.asked == 1
+    llm = Scripted(["2026-11-20", "2026-11-20"])  # before even the header's own floor: as it always was
+    out = summarise.summarise(message(backdated), llm=llm)
+    assert isinstance(out, Rejected) and llm.asked == 2
+
+    honest = "Tue, 08 Dec 2026 09:00:00 +0530"
+    llm = Scripted(["2026-12-07"])
+    out = summarise.summarise(message(honest), llm=llm)
+    assert isinstance(out, Verdict) and llm.asked == 1, "an honest header: exactly as before"

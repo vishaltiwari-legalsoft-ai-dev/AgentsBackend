@@ -203,6 +203,10 @@ def summarise(message: Message, *, llm=None) -> Verdict | Rejected:
         nonce=nonce,
     )
     email_date = triage.email_date_ist(message.date_header, fallback=message.received_at.date())
+    # Gmail's own time for the message: a deadline that had already passed on
+    # that day is dropped from the reading — the ``Date:`` header is the
+    # sender's to write (``triage.validate``).
+    received_date = message.received_at.date()
     conversation = [SystemMessage(content=system), HumanMessage(content=user)]
 
     try:
@@ -211,7 +215,7 @@ def summarise(message: Message, *, llm=None) -> Verdict | Rejected:
         return Rejected(FLAGGED_REASON)
     except _RefusedRequest as exc:
         return Rejected(str(exc))
-    verdict = triage.validate(reply, email_date=email_date)
+    verdict = triage.validate(reply, email_date=email_date, received_date=received_date)
     if isinstance(verdict, Verdict):
         return verdict
     logger.info("a12 %s: reply rejected (%s); asking once more", message.id, verdict.reason)
@@ -226,7 +230,7 @@ def summarise(message: Message, *, llm=None) -> Verdict | Rejected:
         return Rejected(FLAGGED_REASON)
     except _RefusedRequest as exc:
         return Rejected(str(exc))
-    verdict = triage.validate(reply, email_date=email_date)
+    verdict = triage.validate(reply, email_date=email_date, received_date=received_date)
     if isinstance(verdict, Rejected):
         logger.info("a12 %s: reply rejected twice (%s); needs review", message.id, verdict.reason)
     return verdict
