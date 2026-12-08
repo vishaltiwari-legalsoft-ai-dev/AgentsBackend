@@ -108,9 +108,46 @@ def test_the_live_single_field_exemptions_are_recorded(spec):
     live = {("mr_snapshots", "raw"), ("mr_snapshots", "prev_month_raw"),
             ("mr_snapshots", "canonical"), ("seo_geo", "answers"),
             *(("inbox_triage_thread_index", field) for field in ("t", "k", "r", "g", "p"))}
-    assert set(exempt) == live
+    assert set(exempt) - PENDING_EXEMPTIONS == live
     for key, override in exempt.items():
         assert override["indexes"] == [], f"{key} must have its indexes disabled"
         assert override.get("_why"), f"undocumented exemption: {key}"
+        if key in PENDING_EXEMPTIONS:
+            continue
         assert "as applied to lsbrandkit" in override["_why"], key
         assert "NOT YET APPLIED" not in override["_why"], key
+
+
+#: Recorded in the file but not yet applied to any database. Each says so in
+#: its ``_why``; once applied, move it to ``live`` above and reword the text.
+PENDING_EXEMPTIONS = {("inbox_triage_routes", "routes"), ("inbox_triage_routes", "expire_at")}
+
+
+def test_the_pending_exemptions_say_they_are_not_applied(spec):
+    exempt = {(o["collectionGroup"], o["fieldPath"]): o for o in spec["fieldOverrides"]}
+    for key in PENDING_EXEMPTIONS:
+        assert key in exempt, f"pending exemption missing from the file: {key}"
+        assert exempt[key]["indexes"] == []
+        assert "NOT YET APPLIED" in exempt[key]["_why"], key
+        assert "as applied to lsbrandkit" not in exempt[key]["_why"], key
+
+
+def test_the_a12_routes_ttl_is_recorded_on_the_field_the_store_writes(spec):
+    """The TTL policy and the code must name the same field, or the policy
+    silently deletes nothing."""
+    ttl = [o for o in spec["fieldOverrides"] if o.get("ttl")]
+    assert [(o["collectionGroup"], o["fieldPath"]) for o in ttl] == [("inbox_triage_routes", "expire_at")]
+    src = (BACKEND / "app" / "services" / "firestore_repo.py").read_text(encoding="utf-8")
+    assert '"expire_at": now.astimezone(timezone.utc) + timedelta(days=INBOX_ROUTES_TTL_DAYS)' in src
+
+
+def test_the_a12_routes_are_read_and_written_by_id_only():
+    """The routes need no composite index because the store never queries
+    them: every access is a document id assembled from the caller's user id.
+    A ``.where(`` / ``.stream(`` / ``.order_by(`` in that block means a query
+    shape the index file does not cover, and a tenancy review."""
+    src = (BACKEND / "app" / "services" / "firestore_repo.py").read_text(encoding="utf-8")
+    block = src.split("# ---- the routes (S2)")[1].split("\n# ------")[0]
+    assert "def get_inbox_routes" in block and "def save_inbox_routes" in block
+    for call in (".where(", ".stream(", ".order_by(", ".collection_group("):
+        assert call not in block, f"the routes block now queries ({call})"

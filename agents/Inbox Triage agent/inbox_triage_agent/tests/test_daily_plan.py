@@ -638,9 +638,10 @@ def test_all_ungrounded_is_unavailable_not_an_all_clear(breaker):
 # --------------------------------------------------------------------------- #
 
 
-def _assert_unavailable(result, code: str, *, retry: bool, opened: bool = False):
+def _assert_unavailable(result, code: str, *, retry: bool, cooloff: bool = False):
     assert isinstance(result, Unavailable), result
-    assert result.code == code and result.retry is retry and result.breaker_opened is opened
+    assert result.code == code and result.retry is retry and result.cooloff is cooloff
+    assert result.breaker_opened is False, "decision A: the plan never opens the global breaker"
     assert result.reason.endswith("today's plan was not written.")
     assert len(result.reason) < 160
     for leak in ("sk-or", "Error code", "Traceback", "priya", "Priya"):
@@ -678,32 +679,21 @@ def test_no_model_offline_or_without_a_key(breaker, monkeypatch):
     _assert_unavailable(generate(_basic(), now=NOW), daily_plan.UNAVAILABLE_NO_MODEL, retry=True)
 
 
-@pytest.mark.parametrize("status", [401, 402])
-def test_account_refusal_opens_the_global_breaker(breaker, status):
+@pytest.mark.parametrize("status", [401, 402, 403])
+def test_an_account_refusal_cools_off_derived_calls_and_never_opens_the_global_breaker(breaker, status):
+    """Decision A (2026-12-08): the plan asks for more than the breaker's probe,
+    so in a low-balance band the probe passes and every plan 402 would pause
+    every user's mail. The refusal stops this user's derived calls instead."""
     result = generate(_basic(), llm=FakeLLM(error=_provider_error(status)), now=NOW)
-    _assert_unavailable(result, daily_plan.UNAVAILABLE_ACCOUNT_REFUSED, retry=True, opened=True)
-    assert breaker.opened == [status]
-    assert firestore_repo.inbox_model_breaker_state(breaker.doc, NOW) == firestore_repo.MODEL_BREAKER_OPEN
-    assert "Every inbox is paused" in breaker.doc["reason"], "the pipeline's own breaker sentence"
+    _assert_unavailable(result, daily_plan.UNAVAILABLE_ACCOUNT_REFUSED, retry=True, cooloff=True)
+    assert breaker.opened == [] and breaker.doc is None
 
 
-def test_403_outside_the_post_probe_window_is_the_account(breaker):
-    result = generate(_basic(), llm=FakeLLM(error=_provider_error(403)), now=NOW)
-    _assert_unavailable(result, daily_plan.UNAVAILABLE_ACCOUNT_REFUSED, retry=True, opened=True)
-    assert breaker.opened == [403]
-
-
-def test_403_inside_the_post_probe_window_is_this_call_only(breaker):
+def test_a_403_right_after_a_passing_probe_is_still_a_cool_off_and_no_breaker(breaker):
     breaker.doc = {"open": False, "probe_result": "ok", "closed_at": (NOW - timedelta(minutes=2)).isoformat()}
     result = generate(_basic(), llm=FakeLLM(error=_provider_error(403)), now=NOW)
-    _assert_unavailable(result, daily_plan.UNAVAILABLE_REFUSED, retry=False)
+    _assert_unavailable(result, daily_plan.UNAVAILABLE_ACCOUNT_REFUSED, retry=True, cooloff=True)
     assert breaker.opened == []
-
-
-def test_402_inside_the_post_probe_window_is_still_the_account(breaker):
-    breaker.doc = {"open": False, "probe_result": "ok", "closed_at": (NOW - timedelta(minutes=2)).isoformat()}
-    result = generate(_basic(), llm=FakeLLM(error=_provider_error(402)), now=NOW)
-    _assert_unavailable(result, daily_plan.UNAVAILABLE_ACCOUNT_REFUSED, retry=True, opened=True)
 
 
 def test_moderation_403_is_this_call_only(breaker):
@@ -1025,7 +1015,7 @@ def test_a_plan_that_covers_an_alarm_is_never_asked_for_again(breaker):
     assert isinstance(result, Ok) and result.dropped == {"no_cites": 1} and len(llm.conversations) == 1
 
 
-def test_an_account_refusal_on_the_re_ask_still_opens_the_breaker(breaker):
+def test_an_account_refusal_on_the_re_ask_cools_off_and_opens_no_breaker(breaker):
     candidates = _website()
 
     class Dies(FakeLLM):
@@ -1035,8 +1025,8 @@ def test_an_account_refusal_on_the_re_ask_still_opens_the_breaker(breaker):
             return super().invoke(conversation, **kwargs)
 
     result = generate(candidates, llm=Dies(_reply(_tidy(candidates))), now=NOW)
-    _assert_unavailable(result, daily_plan.UNAVAILABLE_ACCOUNT_REFUSED, retry=True, opened=True)
-    assert breaker.opened == [402]
+    _assert_unavailable(result, daily_plan.UNAVAILABLE_ACCOUNT_REFUSED, retry=True, cooloff=True)
+    assert breaker.opened == []
 
 
 def test_a_number_in_the_text_must_be_in_a_cited_fact_too():

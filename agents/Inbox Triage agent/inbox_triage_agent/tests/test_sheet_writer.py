@@ -3890,3 +3890,138 @@ def test_a_new_focus_tab_never_takes_an_id_a_marker_of_the_agents_still_names():
     done = sheet_writer.setup(SID, svc=sheets, focus=WANTED)
     assert _focus(done) == sheet_writer.FocusResult("act", focus_tabs.OURS, 712201, created=True)
     assert [m["metadataValue"] for m in _focus_markers(sheets)] == ["712201"]
+
+
+# --------------------------------------------------------------------------- #
+# The focus tabs (v2, S2) — "Long-term": the second tab of the same registry,
+# made by the same step, right of "Act within 3 days"
+# --------------------------------------------------------------------------- #
+
+LONG = focus_tabs.LONG
+BOTH = (ACT.key, LONG.key)
+
+
+def _long_markers(sheets: FakeSheets) -> list[dict]:
+    return [m for m in sheets.metadata if m["metadataKey"] == LONG.marker_key]
+
+
+def test_long_term_is_made_whole_right_of_act_under_its_own_id_and_marker():
+    sheets = FakeSheets()
+    done = sheet_writer.setup(SID, svc=sheets, focus=BOTH)
+    assert done.focus == (
+        sheet_writer.FocusResult("act", focus_tabs.OURS, 712200, created=True),
+        sheet_writer.FocusResult("long", focus_tabs.OURS, 712300, created=True),
+    )
+    act, long = sheets.tabs["Act within 3 days"], sheets.tabs["Long-term"]
+    assert (act, long) == (712200, 712300)
+    assert sheets.names().count("batchUpdate:focus") == 2, "one atomic batch a tab"
+    assert sheets.index[long] == sheets.index[act] + 1 == sheets.index[sheets.tabs[dashboard.DASHBOARD_TAB]] + 2
+    assert sheets.grids[long] == [110, 7] and long not in sheets.tab_colors, "no colour on any tab but Act"
+    assert [m["metadataValue"] for m in _long_markers(sheets)] == ["712300"]
+    assert [m["metadataValue"] for m in _focus_markers(sheets)] == ["712200"]
+    assert len(sheets.protected[long]) == 1 and len(sheets.rules[long]) == 5
+    assert sheets.row("Long-term", 2, 7) == list(sheet_layout.FOCUS_HEADERS)
+    assert sheets.cell("Long-term", 0, 0) == "Getting your list ready."
+
+    sheets.calls.clear()
+    again = sheet_writer.setup(SID, svc=sheets, focus=BOTH)
+    assert [(r.key, r.state, r.sheet_id, r.created) for r in again.focus] == [
+        ("act", "ours", 712200, False), ("long", "ours", 712300, False)]
+    assert sheets.names() == ["get", "values.batchGet", "batchUpdate:layout"], "found by their markers: no call"
+
+
+def test_long_term_is_asked_for_by_name_and_act_alone_makes_no_long_term():
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    assert "Long-term" not in sheets.tabs and not _long_markers(sheets)
+    done = sheet_writer.setup(SID, svc=sheets, focus=BOTH)
+    assert [(r.key, r.created) for r in done.focus] == [("act", False), ("long", True)]
+
+
+def test_long_term_goes_right_of_an_act_tab_she_moved_and_where_act_would_go_when_act_is_not_the_agents():
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=WANTED)
+    sheets.index[sheets.tabs["Act within 3 days"]] = 5      # she dragged it
+    sheet_writer.setup(SID, svc=sheets, focus=BOTH)
+    assert sheets.index[sheets.tabs["Long-term"]] == 6
+
+    hers = FakeSheets(tabs={"Inbox": 1, "Upcoming": 2, "Act within 3 days": 9})
+    done = sheet_writer.setup(SID, svc=hers, focus=BOTH)
+    assert [(r.key, r.state) for r in done.focus] == [("act", "claimed"), ("long", "ours")]
+    assert hers.index[hers.tabs["Long-term"]] == hers.index[hers.tabs[dashboard.DASHBOARD_TAB]] + 1
+
+    gone = FakeSheets()
+    sheet_writer.setup(SID, svc=gone, focus=WANTED)
+    gone.delete_tab("Act within 3 days")
+    done = sheet_writer.setup(SID, svc=gone, focus=BOTH)
+    assert [(r.key, r.state) for r in done.focus] == [("act", "deleted"), ("long", "ours")]
+    assert gone.index[gone.tabs["Long-term"]] == gone.index[gone.tabs[dashboard.DASHBOARD_TAB]] + 1
+
+
+def test_long_term_renamed_is_followed_deleted_is_never_made_again_and_hers_is_left_alone():
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=BOTH)
+    sheets.rename_tab("Long-term", "Plans")
+    done = sheet_writer.setup(SID, svc=sheets, focus=BOTH)
+    assert done.focus[1] == sheet_writer.FocusResult("long", focus_tabs.OURS, 712300)
+    assert "Long-term" not in sheets.tabs and sheets.tabs["Plans"] == 712300
+
+    sheets.delete_tab("Plans")
+    sheets.calls.clear()
+    for _ in range(2):
+        done = sheet_writer.setup(SID, svc=sheets, focus=BOTH)
+        assert done.focus[1] == sheet_writer.FocusResult("long", focus_tabs.DELETED)
+        assert done.focus[0].state == focus_tabs.OURS, "Act is untouched by what happened to its neighbour"
+    assert "Long-term" not in sheets.tabs and "batchUpdate:focus" not in sheets.names()
+    assert [m["metadataValue"] for m in _long_markers(sheets)] == ["712300"], "the marker is what remembers"
+
+    for title in ("Long-term", "LONG-TERM", " long-term "):
+        claimed = FakeSheets(tabs={"Inbox": 1, "Upcoming": 2, title: 9})
+        claimed.put(title, 0, 0, "her own plans")
+        before = copy.deepcopy(claimed.grid[title])
+        done = sheet_writer.setup(SID, svc=claimed, focus=BOTH)
+        assert [(r.key, r.state, r.sheet_id) for r in done.focus] == [("act", "ours", 712200), ("long", "claimed", None)]
+        assert claimed.grid[title] == before and not _long_markers(claimed)
+        assert not claimed.rules.get(9) and not claimed.protected.get(9)
+
+
+def test_a_long_term_that_cannot_be_made_never_costs_act_and_takes_no_id_a_marker_names():
+    sheets = FakeSheets()
+    real = sheets._batch_update
+
+    def refuse_long_term(**kw):
+        if any(((r.get("addSheet") or {}).get("properties") or {}).get("title") == "Long-term"
+               for r in kw["body"]["requests"]):
+            sheets.calls.append(("batchUpdate:focus", kw))
+            return _Req(error=_http_error(400, "Invalid requests[1].addSheet: bad"))
+        return real(**kw)
+
+    sheets._batch_update = refuse_long_term
+    done = sheet_writer.setup(SID, svc=sheets, focus=BOTH)
+    sheets._batch_update = real
+    assert [(r.key, r.state) for r in done.focus] == [("act", "ours"), ("long", "failed")]
+    assert "Act within 3 days" in sheets.tabs and "Long-term" not in sheets.tabs and not _long_markers(sheets)
+
+    # A deleted tab's marker keeps its id for good: the new tab steps past it and past Act's.
+    sheets.metadata.append({"metadataId": 901, "metadataKey": "agentos.a12.focus.gone", "metadataValue": "712300"})
+    done = sheet_writer.setup(SID, svc=sheets, focus=BOTH)
+    assert done.focus[1] == sheet_writer.FocusResult("long", focus_tabs.OURS, 712301, created=True)
+    assert [m["metadataValue"] for m in _long_markers(sheets)] == ["712301"]
+
+
+def test_both_focus_tabs_and_the_worktree_are_written_in_one_batch_and_inbox_is_in_no_request():
+    sheets = current_sheet()
+    done = sheet_writer.setup(SID, svc=sheets, focus=BOTH)
+    ids = {r.key: r.sheet_id for r in done.focus}
+    before = _inbox_shape(sheets)
+    grid = focus_tabs.pending(LONG)
+    requests = (
+        focus_tabs.content_requests(ids["act"], grid, stamp="Updated one")
+        + focus_tabs.content_requests(ids["long"], grid, stamp="Updated one")
+    )
+    sheets.calls.clear()
+    sheet_writer.write_views(SID, requests, sheet_ids=set(ids.values()), svc=sheets)
+    assert sheets.names() == ["batchUpdate:views"], "one Sheets call for both tabs"
+    assert _inbox_shape(sheets) == before
+    with pytest.raises(ValueError, match="only the agent's own view tabs"):
+        sheet_writer.write_views(SID, requests, sheet_ids={ids["act"]}, svc=sheets)

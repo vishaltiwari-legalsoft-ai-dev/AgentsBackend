@@ -100,7 +100,8 @@ def parse_rollout(raw: str | None) -> Rollout:
 
 
 def rollout(name: str) -> Rollout:
-    """The staged switch ``name`` (``INBOX_FOCUS_TABS``, and from S2 on
-    ``INBOX_SORTER``, ``INBOX_PROFILE``, ``INBOX_WORK_TABS``), read from the
-    environment on every call so a change needs no restart. Unset is off."""
+    """The staged switch ``name`` (``INBOX_FOCUS_TABS``; from S2
+    ``INBOX_SORTER`` and ``INBOX_SORTER_APPLY``; later ``INBOX_PROFILE``,
+    ``INBOX_WORK_TABS``), read from the environment on every call so a change
+    needs no restart. Unset is off."""
     return parse_rollout(os.environ.get(name))

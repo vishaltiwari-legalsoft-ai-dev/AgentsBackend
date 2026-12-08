@@ -45,7 +45,7 @@ costs the hourly check no call — and rewritten only where they differ.
 Today's plan reaches it through :func:`write_plan`, text only, addressed by
 sheet id.
 
-The focus tabs (``focus_tabs.py`` — "Act within 3 days") are the agent's
+The focus tabs (``focus_tabs.py`` — "Act within 3 days", "Long-term") are the agent's
 too, and only made when set-up is asked for them: each made whole in one
 atomic batch, found again by its marker, never recreated once she deletes it,
 never written when a tab of that title is hers (:func:`_focus_once`). Their
@@ -576,6 +576,34 @@ def _metadata(spreadsheet_id: str, svc) -> dict:
     )
 
 
+@dataclass(frozen=True)
+class ViewsStanding:
+    """What one look at the sheet says about the agent's view tabs."""
+
+    #: Every sheet id the spreadsheet has now.
+    present: frozenset
+    #: ``{focus tab key: (focus_tabs.OURS | DELETED | CLAIMED | ABSENT, sheet id)}``.
+    focus: dict
+
+
+def views_standing(spreadsheet_id: str, *, svc=None) -> ViewsStanding:
+    """Which of the agent's view tabs are on the sheet NOW: one read — the
+    metadata set-up itself reads — and nothing written. For the one moment a
+    view batch was refused whole (``pipeline._write_views``): a batch that
+    names a sheet id she has deleted since the last hourly check is refused
+    for every tab in it, and the caller sends it again without that one."""
+    svc = svc or service()
+    meta = _metadata(spreadsheet_id, svc)
+    tabs = {
+        str(s["properties"]["title"]): int(s["properties"]["sheetId"])
+        for s in meta.get("sheets") or [] if s.get("properties")
+    }
+    return ViewsStanding(
+        present=frozenset(tabs.values()),
+        focus={tab.key: focus_tabs.standing(meta, tabs, tab) for tab in focus_tabs.TABS},
+    )
+
+
 def worktree_standing(meta: dict, tabs: dict[str, int]) -> tuple[str, int | None]:
     """``(WORKTREE_* state, sheet id)`` for the Worktree tab, decided before
     anything is created.
@@ -870,19 +898,29 @@ def _focus_once(
       created, read or written.
     * none yet: ONE atomic batch makes the whole tab, marker last
       (:func:`focus_tabs.creation_requests`), right of the agent's Dashboard,
-      or leftmost when it has none. Sent once: an answer that does not arrive
-      is settled by reading the marker back, never by sending again.
+      or leftmost when it has none — or, for a tab that names another
+      (``Tab.after``: "Long-term" sits right of "Act within 3 days"), right of
+      that one when it is the agent's, wherever she has put it. Sent once: an
+      answer that does not arrive is settled by reading the marker back,
+      never by sending again. One batch a tab, so a tab that cannot be made
+      never costs the one beside it.
 
     A refusal, an outage, or a defect of ours costs that tab this pass
     (``failed``) and is logged — a defect with its trace; rows are still
     written and the next hourly check tries again."""
     taken = set(tabs.values()) | ({int(board.sheet_id)} if board.sheet_id is not None else set())
     results: list[FocusResult] = []
+    #: tab key -> where a tab made on THIS pass was put (it is not in ``meta``).
+    made_at: dict[str, int] = {}
     for tab in focus_tabs.TABS:
         if tab.key not in keys:
             continue
         try:
-            result = _focus_tab_once(spreadsheet_id, svc, meta, tab, tabs=tabs, taken=taken, board=board)
+            index = _focus_index(meta, board, tab, results, made_at)
+            result = _focus_tab_once(
+                spreadsheet_id, svc, meta, tab, tabs=tabs, taken=taken, board=board, index=index)
+            if result.created:
+                made_at[tab.key] = index
         except Exception:  # noqa: BLE001 — a derived extra: never the check
             logger.exception(
                 "a12: the %s step of set-up failed with an internal error; rows are still "
@@ -893,6 +931,28 @@ def _focus_once(
             taken.add(int(result.sheet_id))
         results.append(result)
     return tuple(results)
+
+
+def _focus_index(
+    meta: dict, board: DashboardResult, tab: "focus_tabs.Tab", results: list[FocusResult],
+    made_at: dict[str, int],
+) -> int:
+    """Where a new focus tab goes: immediately right of the tab it names
+    (``Tab.after``) when THIS pass found or made that one as the agent's —
+    wherever she has dragged it — and otherwise where a focus tab always
+    went, right of the Dashboard."""
+    anchor = next(
+        (r for r in results if r.key == tab.after and r.state == focus_tabs.OURS and r.sheet_id is not None),
+        None,
+    ) if tab.after else None
+    if anchor is not None:
+        if anchor.key in made_at:
+            return made_at[anchor.key] + 1
+        for sheet in (meta or {}).get("sheets") or []:
+            properties = sheet.get("properties") or {}
+            if properties.get("sheetId") is not None and int(properties["sheetId"]) == int(anchor.sheet_id):
+                return int(properties.get("index") or 0) + 1
+    return _index_right_of_dashboard(meta, board)
 
 
 def _index_right_of_dashboard(meta: dict, board: DashboardResult) -> int:
@@ -911,7 +971,7 @@ def _index_right_of_dashboard(meta: dict, board: DashboardResult) -> int:
 
 def _focus_tab_once(
     spreadsheet_id: str, svc, meta: dict, tab: "focus_tabs.Tab", *, tabs: dict[str, int],
-    taken: set[int], board: DashboardResult,
+    taken: set[int], board: DashboardResult, index: int | None = None,
 ) -> FocusResult:
     state, sheet_id = focus_tabs.standing(meta, tabs, tab)
     if state == focus_tabs.CLAIMED:
@@ -950,7 +1010,8 @@ def _focus_tab_once(
     # would be taken for the deleted one.
     new_id = focus_tabs.free_sheet_id(tab, taken, meta)
     requests = focus_tabs.creation_requests(
-        meta, tab, sheet_id=new_id, index=_index_right_of_dashboard(meta, board),
+        meta, tab, sheet_id=new_id,
+        index=_index_right_of_dashboard(meta, board) if index is None else index,
     )
     _raw_only(requests, what="a focus tab")
 

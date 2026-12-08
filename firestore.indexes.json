@@ -17,6 +17,8 @@
     "2026-12-01; staging has none yet. Recommended, never required - the a12",
     "thread index works without them and needs no composite index at all",
     "(reads are by doc id).",
+    "The inbox_triage_routes 'routes' override and the TTL on its 'expire_at'",
+    "(2026-12-08) are NOT YET APPLIED anywhere; both recommended, not required.",
     "Applying a new index stays a deliberate, separate step:",
     "    firebase deploy --only firestore:indexes --project <project>",
     "or, per index, `gcloud firestore indexes composite create ...` against the",
@@ -152,6 +154,19 @@
       "_why": "Single-field indexes DISABLED (indexes: []), as applied to lsbrandkit on 2026-12-01. The a12 thread index: a map keyed by message id, read whole by document id and never filtered or ordered on. Auto-indexing it costs an index entry per leaf (~2.2k leaves a shard today) on every write and counts toward the per-document index-entry limit.",
       "collectionGroup": "inbox_triage_thread_index",
       "fieldPath": "p",
+      "indexes": []
+    },
+    {
+      "_why": "NOT YET APPLIED (recorded 2026-12-08, a12 v2 slice S2). Single-field indexes DISABLED (indexes: []). The a12 routes: a map keyed by Gmail thread id, each entry {w, r, wv, ws, t, tv, ts, at, seen, h, n}, read whole by document id (firestore_repo.get_inbox_routes) and never filtered or ordered on. Auto-indexing costs 12-20 index entries per conversation on every write and counts toward the 40,000-entries-a-document limit. Recommended, not required: INBOX_ROUTES_MAX_PER_SHARD keeps a shard under the limit without it. Apply to lsbrandkit before INBOX_SORTER is switched on.",
+      "collectionGroup": "inbox_triage_routes",
+      "fieldPath": "routes",
+      "indexes": []
+    },
+    {
+      "_why": "NOT YET APPLIED (recorded 2026-12-08, a12 v2 slice S2). TTL policy on expire_at (a Timestamp: each shard's last write + INBOX_ROUTES_TTL_DAYS = 120), with its single-field indexes DISABLED (never queried). Removes route shards nobody writes any more: one a late fire re-created after a disconnect, orphans of a rollback. A shard untouched 120 days holds only conversations silent past the 90-day window, so nothing visible is deleted; every write moves expire_at on. Apply with gcloud firestore fields ttls update (see the a12 S2 notes); deletion runs within about a day of expiry and is billed as deletes.",
+      "collectionGroup": "inbox_triage_routes",
+      "fieldPath": "expire_at",
+      "ttl": true,
       "indexes": []
     }
   ]
