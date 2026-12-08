@@ -45,6 +45,28 @@ One fire, in order:
    written in the SAME batch as the Worktree's body — so a changed build is
    one Sheets write and no extra read. A defect there costs that tab, is
    logged with its trace, and the fire goes on.
+5b'. The **Sorter** (``INBOX_SORTER``), between that build and its write, and
+   only on a fire that builds anyway: the open requests with no usable due
+   date that wait on her are read by a model as now / later / optional
+   (``sorter.py``), a batch at a time, with what is left of the fire and at
+   most :data:`SORTER_STAGE_SECONDS`; every reading is stored per
+   conversation (``inbox_triage_routes``) with the fingerprint of the facts
+   it was made on. ``INBOX_SORTER_APPLY`` makes the focus tabs use them:
+   "optional" leaves "Act within 3 days", and "later" moves to the
+   "Long-term" tab, which exists for that user from then on (and stays on
+   Act for as long as there is no such tab of the agent's to hold it).
+   Derived data, and contained: nothing in it can stop the mail being
+   written or recorded, and a conversation with no usable reading is shown
+   exactly as slice one showed it.
+
+**Derived calls never touch the global model breaker.** The Sorter's and the
+plan's model calls are bigger than the breaker's probe, so a provider that
+refuses the ACCOUNT on one of them (401, 402, a non-moderation 403) says
+nothing the breaker should act on: that user's derived calls cool off for
+:data:`DERIVED_COOLOFF_SECONDS` (``derived_calls`` on the connection
+document) and no Sorter or plan call is made for them meanwhile. Nobody's
+mail is paused and the cron goes on to the next user. Only a triage call
+opens the breaker.
 5c. **Today's plan**, on the Dashboard tab: once a day from 08:00 in the
    SPREADSHEET's own time zone, retried at 09:00 and 10:00 only after a
    failure worth retrying, made from the rows and processes the Worktree
@@ -90,6 +112,7 @@ import logging
 import os
 import time
 import uuid
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -100,7 +123,7 @@ from app.services import firestore_repo
 
 from . import (
     ROLLOUT_PREFIX_CHARS, daily_plan, dashboard, focus_tabs, gmail_client, gmail_oauth, rollout,
-    sheet_writer, summarise, user_label, worktree,
+    sheet_writer, sorter, summarise, user_label, worktree,
 )
 from .gmail_client import GmailUnavailable, HistoryExpired, MessageGone
 from .gmail_oauth import (
@@ -239,6 +262,54 @@ FOCUS_SWITCH = "INBOX_FOCUS_TABS"
 #: ``focus.<tab>.error`` when a defect of ours, not Sheets, kept a build off
 #: its tab. Our words: an exception's own could carry anything.
 FOCUS_INTERNAL_ERROR = "An internal error (logged)."
+#: The staged switch for the Sorter (S2), same values as :data:`FOCUS_SWITCH`.
+#: Covering a user makes every build of theirs run the Sorter stage and store
+#: what it read, and say in one log line what WOULD move — and changes no tab:
+#: shadow mode, on real mail.
+SORTER_SWITCH = "INBOX_SORTER"
+#: The staged switch that makes the focus tabs USE the stored readings, and
+#: gives the user the "Long-term" tab. It does nothing for a user unless
+#: :data:`SORTER_SWITCH` and :data:`FOCUS_SWITCH` cover them too.
+SORTER_APPLY_SWITCH = "INBOX_SORTER_APPLY"
+#: What the two switches come to for one user (:func:`_sorter_mode`).
+SORTER_OFF, SORTER_SHADOW, SORTER_APPLIED = "off", "shadow", "applied"
+#: The most wall clock one fire gives the Sorter's model calls, counted from
+#: the stage's start. A call is made only if it can END inside this and inside
+#: the fire's own share less the write reserves, so the stage can never take
+#: another inbox's time; 45s is room for the usual six calls of ~4s (measured
+#: p95 4.3s a 40-item batch) and for exactly one call that runs to its 30s
+#: socket deadline.
+SORTER_STAGE_SECONDS = 45.0
+#: ``sorter.outcome`` on the connection document. Codes only.
+SORTER_OK, SORTER_IDLE, SORTER_WAITING, SORTER_ERROR = "ok", "idle", "waiting", "error"
+#: Nobody was asked: this user's derived calls are cooling off.
+SORTER_COOLING = "cooling_off"
+#: How long one user's DERIVED model calls (the Sorter, Today's plan) stay
+#: off after the provider refused the account on one of them. 15 minutes —
+#: three fires, the model breaker's own cool-off — so an account that was
+#: topped up is noticed within a quarter of an hour and a dead one costs
+#: each user at most four small refused calls an hour. Mail triage is not
+#: affected by it in any way.
+DERIVED_COOLOFF_SECONDS = 900.0
+#: The outcome's code when the stored readings could not be read at all.
+SORTER_ROUTES_UNREAD = "routes_unread"
+#: ``Unavailable`` codes that mean no call was made — nothing was asked of the
+#: model, so no attempt is charged to anyone.
+_SORTER_NOT_ASKED = frozenset({
+    sorter.UNAVAILABLE_NO_TIME, sorter.UNAVAILABLE_NO_MODEL,
+    sorter.UNAVAILABLE_BREAKER_OPEN, sorter.UNAVAILABLE_BREAKER_UNKNOWN,
+})
+#: Failures the CONTENT caused — the reply could not be read, or the
+#: provider refused that request for what is in it (moderation, another
+#: 4xx). Only these are charged as attempts, and only these leave the stage
+#: running for the next batch. Every other failure is about the provider,
+#: the account or the clock: charged to nobody, and the stage stops.
+_SORTER_CONTENT = frozenset({sorter.UNAVAILABLE_BAD_OUTPUT, sorter.UNAVAILABLE_REFUSED})
+#: The counts the Sorter's record and the panel carry, all integers.
+_SORTER_COUNTS: tuple[str, ...] = (
+    "candidates", "asked", "waiting", "calls", "sorted", "gated", "left", "deferred", "stored",
+    "dropped", "act", "long", "optional", "unsorted", "would_leave_act",
+)
 #: A Gmail grant revoked for longer than this is said out loud by the cron,
 #: once an hour: such a connection is on no list the cron polls, so nothing
 #: else would ever mention it (2026-12-08: one sat revoked for eight days).
@@ -939,6 +1010,11 @@ def status_payload(user_id: str, *, now: datetime | None = None) -> dict:
         # cover the caller — or null before set-up has looked; ``note`` is
         # the sentence for a tab that is not simply up to date.
         "focus": _focus_status(user_id, doc),
+        # Added 2026-12-08 (S2), read with a default on the console: what the
+        # Sorter did on this inbox's last build — ``state`` is off / shadow /
+        # applied by the switches, ``outcome`` a code, the rest counts. Never
+        # a subject, a name or a reading's words.
+        "sorter": _sorter_status(user_id, doc),
         "rows_24h": rows_in_window(doc.get("recent_fires") or [], now),
         "needs_review": int(doc.get("needs_review") or 0),
         "generated_at": _iso(now),
@@ -1056,6 +1132,14 @@ class _Work:
     #: stored under ``focus`` with the rest. ``None`` when no build did, which
     #: is every fire of a user the switch does not cover.
     focus: dict | None = None
+    #: What the Sorter stage did on this fire's build — stored under
+    #: ``sorter``. ``None`` when it did not run, which is every fire of a user
+    #: ``INBOX_SORTER`` does not cover.
+    sorter: dict | None = None
+    #: The derived-calls cool-off a refused account started on THIS fire
+    #: (``derived_calls`` on the connection document); ``None`` otherwise.
+    #: While set, no further Sorter or plan call is made on this fire.
+    derived: dict | None = None
 
     def out_of_time(self) -> bool:
         if time.monotonic() >= self.deadline:
@@ -1532,6 +1616,10 @@ def _persist(
         patch["plan"] = plan
     if work.focus:
         patch["focus"] = work.focus
+    if work.sorter:
+        patch["sorter"] = work.sorter
+    if work.derived:
+        patch["derived_calls"] = work.derived
     breaker = doc.get("sheet_breaker") or {}
     if breaker.get("failures") or breaker.get("open_until"):
         # Sheets answered this whole fire: the consecutive count starts over,
@@ -1822,21 +1910,52 @@ def _placeholder(message_id: str) -> RowFacts:
 _switch_warned: set[tuple[str, tuple[str, ...]]] = set()
 
 
+def _switch_covers(name: str, user_id: str) -> bool:
+    """Does the staged switch ``name`` cover this user? Read from the
+    environment on every call; what a value says and cannot be honoured is
+    logged once and covers nobody."""
+    switch = rollout(name)
+    if switch.invalid and (name, switch.invalid) not in _switch_warned:
+        _switch_warned.add((name, switch.invalid))
+        logger.warning(
+            "a12: %s carries %d value(s) that are not honoured — a word that is not off / "
+            "on / users:, or a user-id prefix shorter than %d characters. They cover nobody.",
+            name, len(switch.invalid), ROLLOUT_PREFIX_CHARS,
+        )
+    return switch.allows(user_id)
+
+
+def _sorter_mode(user_id: str) -> str:
+    """:data:`SORTER_OFF`, :data:`SORTER_SHADOW` or :data:`SORTER_APPLIED`
+    for this user on this fire. Off unless :data:`SORTER_SWITCH` covers them;
+    applied only when :data:`SORTER_APPLY_SWITCH` and :data:`FOCUS_SWITCH` do
+    as well — a reading is applied on a tab, and without the tabs there is
+    nothing to apply it to. A defect here is "off": with the first switch
+    unset nothing past its one read is evaluated."""
+    try:
+        if not _switch_covers(SORTER_SWITCH, user_id):
+            return SORTER_OFF
+        if _switch_covers(SORTER_APPLY_SWITCH, user_id) and _switch_covers(FOCUS_SWITCH, user_id):
+            return SORTER_APPLIED
+        return SORTER_SHADOW
+    except Exception:  # noqa: BLE001 — a gate on a derived extra: never what stops the mail
+        logger.exception("a12: %s could not be read; the Sorter is off for this fire", SORTER_SWITCH)
+        return SORTER_OFF
+
+
 def _focus_keys(user_id: str) -> tuple[str, ...]:
     """The focus tabs (``focus_tabs.Tab.key``) this user gets on this fire:
-    every one when :data:`FOCUS_SWITCH` covers the user, none otherwise. The
-    environment is read on every call. A defect here is "none": the switch is
-    a gate on a derived extra and must never be what stops the mail."""
+    none unless :data:`FOCUS_SWITCH` covers the user; then every tab that
+    needs no reading ("Act within 3 days"), and the ones that do
+    ("Long-term", ``Tab.sorted``) only where the readings are applied
+    (:func:`_sorter_mode`). The environment is read on every call. A defect
+    here is "none": the switch is a gate on a derived extra and must never be
+    what stops the mail."""
     try:
-        switch = rollout(FOCUS_SWITCH)
-        if switch.invalid and (FOCUS_SWITCH, switch.invalid) not in _switch_warned:
-            _switch_warned.add((FOCUS_SWITCH, switch.invalid))
-            logger.warning(
-                "a12: %s carries %d value(s) that are not honoured — a word that is not off / "
-                "on / users:, or a user-id prefix shorter than %d characters. They cover nobody.",
-                FOCUS_SWITCH, len(switch.invalid), ROLLOUT_PREFIX_CHARS,
-            )
-        return tuple(tab.key for tab in focus_tabs.TABS) if switch.allows(user_id) else ()
+        if not _switch_covers(FOCUS_SWITCH, user_id):
+            return ()
+        applied = _sorter_mode(user_id) == SORTER_APPLIED
+        return tuple(tab.key for tab in focus_tabs.TABS if applied or not tab.sorted)
     except Exception:  # noqa: BLE001 — see above
         logger.exception("a12: %s could not be read; the focus tabs are off for this fire", FOCUS_SWITCH)
         return ()
@@ -1984,13 +2103,35 @@ class _FocusPlan:
     failed: str = ""
 
 
+class _ReadingsUnread(RuntimeError):
+    """The readings are applied for this user and could not be read on this
+    build. The tabs are not rebuilt without them: that would throw every
+    "later" and "optional" row back onto Act for one fire and take them off
+    again on the next."""
+
+
 def _focus_build(
     user_id: str, doc: dict, work: _Work, tree: "worktree.Worktree", targets: dict[str, int], *,
-    partial: bool, spreadsheet_id: str, now: datetime,
+    partial: bool, spreadsheet_id: str, now: datetime, sorting: "_Sorting | None" = None,
 ) -> list[_FocusPlan]:
     """Each focus tab in ``targets``, from the build's open conversations
     (``tree.all_open`` — every one, not just the rows the Worktree tab has
     room for). Pure rules; no model and no read.
+
+    ``sorting`` is the Sorter stage's answer for this build, or ``None``
+    when ``INBOX_SORTER`` does not cover the user. Only when it says the
+    readings are APPLIED are the tabs given them (and the quiet plans the
+    build kept aside); otherwise each tab is built exactly as slice one
+    built it, by the very same call, and a tab that exists only by the
+    readings ("Long-term") is not built at all.
+
+    **A reading moves a conversation between tabs, never off the only one
+    there is.** "Later" takes a request off Act because Long-term shows it.
+    When this build writes no Long-term tab — set-up has not made it yet
+    (the first hour after the switch), its creation was refused, she deleted
+    it, or she has a tab of her own under that title — a "later" reading is
+    not applied, and the request stays on Act exactly as slice one shows it.
+    "Optional" is on neither tab by design and is applied either way.
 
     "Today" is the SPREADSHEET's own date (:func:`_focus_zone` — its real
     zone, GMT included, the one its ``TODAY()`` is evaluated in), for who is
@@ -2016,6 +2157,18 @@ def _focus_build(
     reading = partial or not (
         (doc.get("backfill") or {}).get("state") == BACKFILL_DONE or work.backfill_ended
     )
+    readings = sorting.readings if sorting is not None and sorting.applied else None
+    # The first applied build after a spell without (the switch went on, or
+    # back on): a tab that exists only by the readings is written whole even
+    # if it would say what it said before — it has stood unwritten since, and
+    # its stamp must not go on showing the hour it was last kept.
+    last = doc.get("sorter")
+    turned_on = sorting is not None and sorting.applied and \
+        (last.get("mode") if isinstance(last, dict) else None) != SORTER_APPLIED
+    if readings is not None and not any(
+        tab is not None and tab.sorted for tab in map(focus_tabs.by_key, targets)
+    ):
+        readings = {key: when for key, when in readings.items() if when != worktree.READ_LATER}
     for key, sheet_id in targets.items():
         previous = _focus_record(doc, key)
         on_tab = f"{spreadsheet_id}:{sheet_id}"
@@ -2023,7 +2176,14 @@ def _focus_build(
         standing = {"state": focus_tabs.OURS, "sheet_id": sheet_id}
         try:
             tab = focus_tabs.by_key(key)
-            view = tab.view(tree.all_open, local=local)
+            if sorting is not None and sorting.applied:
+                if readings is None:
+                    raise _ReadingsUnread()
+                view = tab.view(tree.all_open, local=local, readings=readings, dormant=sorting.dormant)
+            elif tab.sorted:
+                continue  # the switches changed under this fire: the tab is left exactly as it is
+            else:
+                view = tab.view(tree.all_open, local=local)
             plan = _FocusPlan(
                 key, sheet_id, previous, record={}, total=view.total, slipped=view.slipped,
                 shown=len(view.shown),
@@ -2045,6 +2205,7 @@ def _focus_build(
             hourly = (
                 written_at is None or previous.get("stale_noted")
                 or (now - written_at).total_seconds() >= WORKTREE_REFRESH_SECONDS
+                or (turned_on and tab.sorted)
             )
             if changed or hourly:
                 # The whole rectangle either way: an hourly write that sent the
@@ -2054,11 +2215,18 @@ def _focus_build(
                 plan.record, plan.wrote = written, ("rows" if changed else "stamp")
             else:
                 plan.record = built
-        except Exception:  # noqa: BLE001 — derived data: a defect here must not stop the mail
-            logger.exception(
-                "a12: the %s tab for user %s was not built: an internal error; this fire goes on "
-                "and the tab is tried again on the next build", key, user_label(user_id),
-            )
+        except Exception as exc:  # noqa: BLE001 — derived data: a defect here must not stop the mail
+            if isinstance(exc, _ReadingsUnread):
+                logger.warning(
+                    "a12: the %s tab for user %s was not rebuilt: the Sorter's readings could not "
+                    "be read on this build (logged above); it keeps what it shows and is tried "
+                    "again on the next build", key, user_label(user_id),
+                )
+            else:
+                logger.exception(
+                    "a12: the %s tab for user %s was not built: an internal error; this fire goes on "
+                    "and the tab is tried again on the next build", key, user_label(user_id),
+                )
             plan = _FocusPlan(
                 key, sheet_id, previous, failed=FOCUS_INTERNAL_ERROR,
                 record={**previous, **standing, "at": _iso(now), "error": FOCUS_INTERNAL_ERROR},
@@ -2089,6 +2257,7 @@ def _focus_unbuilt(work: _Work, doc: dict, targets: dict[str, int], reason: str)
 
 def _focus_settle(
     user_id: str, work: _Work, plans: list[_FocusPlan], *, now: datetime, failed: str = "",
+    gone: dict[str, dict] | None = None,
 ) -> None:
     """The focus tabs' records for this fire, once it is known what landed,
     and one log line a build per tab — codes and counts, never a subject.
@@ -2101,6 +2270,17 @@ def _focus_settle(
         return
     records: dict[str, dict] = {}
     for plan in plans:
+        if gone and plan.key in gone:
+            # Its tab is not there to write to (``_write_views`` re-read the
+            # markers): the record takes what the sheet says, so no later
+            # build addresses a sheet id that is gone.
+            records[plan.key] = {**plan.previous, **gone[plan.key], "at": _iso(now), "error": None}
+            logger.info(
+                "a12 focus: user=%s %s=%d slipped=%d shown=%d state=%s wrote=none",
+                user_label(user_id), plan.key, plan.total, plan.slipped, plan.shown,
+                gone[plan.key].get("state"),
+            )
+            continue
         landed = not (failed and plan.requests)
         if landed:
             records[plan.key] = plan.record
@@ -2150,6 +2330,473 @@ def _focus_status(user_id: str, doc: dict) -> dict:
             logger.exception(
                 "a12: the %s tab's status could not be read for user %s", tab.key, user_label(user_id))
         out[tab.key] = entry
+    return out
+
+
+# --------------------------------------------------------------------------- #
+# The Sorter stage (S2) — undated requests read as now / later / optional
+# --------------------------------------------------------------------------- #
+
+def _derived_cooling(doc: dict, now: datetime) -> datetime | None:
+    """When this user's derived-calls cool-off ends, while it is running;
+    ``None`` when there is none or it is over. Read with defaults: a
+    document from before it has no ``derived_calls``."""
+    record = doc.get("derived_calls")
+    until = _parse_iso(record.get("cooloff_until")) if isinstance(record, dict) else None
+    return until if until is not None and now < until else None
+
+
+def _account_refused(result) -> bool:
+    """Did a derived call end with the provider refusing the ACCOUNT? The
+    modules say so with ``cooloff`` (``sorter.Sorted`` / ``Unavailable``,
+    ``daily_plan.Unavailable``); the code is read as well, so a result
+    without the flag is never taken for something milder."""
+    if getattr(result, "cooloff", False):
+        return True
+    refused = sorter.UNAVAILABLE_ACCOUNT_REFUSED
+    return getattr(result, "code", None) == refused or getattr(result, "reask_failed", None) == refused
+
+
+def _start_derived_cooloff(user_id: str, work: _Work, now: datetime, *, by: str) -> None:
+    """The provider refused the account on a DERIVED call (``by``: ``sorter``
+    or ``plan``): no further derived call for this user on this fire
+    (``work.derived``) or for :data:`DERIVED_COOLOFF_SECONDS` after it. The
+    global model breaker is not touched and ``work.model_refused`` is not
+    set: other users' fires, and this user's mail, go on.
+
+    Written at once, on its own, as well as with the fire's record: a fire
+    that stops between here and its persist (a lost lease) must not leave the
+    next one free to ask again. A failure of that write is logged; the
+    fire's own persist carries the same record."""
+    until = now + timedelta(seconds=DERIVED_COOLOFF_SECONDS)
+    work.derived = {"cooloff_until": _iso(until), "since": _iso(now), "by": by}
+    logger.warning(
+        "a12 derived calls for user %s are cooling off for %d min (until %s): the provider refused "
+        "the account on a %s call. Mail triage and the model breaker are not affected.",
+        user_label(user_id), int(DERIVED_COOLOFF_SECONDS // 60), _iso(until), by,
+    )
+    try:
+        firestore_repo.save_inbox_connection(user_id, {"derived_calls": work.derived})
+    except Exception:  # noqa: BLE001 — bookkeeping; the fire's persist writes it again
+        logger.exception(
+            "a12: the derived-calls cool-off for user %s could not be recorded at once",
+            user_label(user_id))
+
+
+@dataclass
+class _Sorting:
+    """What the Sorter stage hands the focus tabs for one build."""
+
+    #: ``INBOX_SORTER_APPLY`` covers the user: the tabs use ``readings``.
+    applied: bool
+    #: ``{thread id: "now" | "later" | "optional"}`` for the UNDATED
+    #: conversations that hold a reading of the facts they have now
+    #: (``sorter.effective_when``). A dated conversation is never in it.
+    #: ``None`` when the stored readings could not be read on this build.
+    readings: dict[str, str] | None
+    #: The build's quiet plans (``Worktree.dormant``), for the tabs only.
+    dormant: list = field(default_factory=list)
+
+
+def _sorter_routes(user_id: str, doc: dict, now: datetime) -> dict | None:
+    """Every stored route of THIS user, in one round trip (32 reads by id),
+    for this connection's epoch — or ``None`` when they could not be read,
+    which is logged here and is never the fire's failure."""
+    try:
+        epoch = str((doc.get("gmail") or {}).get("connected_at") or "")
+        return firestore_repo.get_inbox_routes(user_id, epoch=epoch, now=now)
+    except Exception:  # noqa: BLE001 — derived data: a defect here must not stop the mail
+        logger.exception(
+            "a12: the Sorter's stored readings for user %s could not be read; this fire goes on",
+            user_label(user_id),
+        )
+        return None
+
+
+def _sortable(process: "worktree.Process", *, local: datetime) -> bool:
+    """Is this a conversation a reading can say anything about?
+
+    * something is still asked, and the next move is hers;
+    * it has NO usable due date (``worktree.focus_due``): a dated
+      conversation is decided by its date alone and is never sent to the
+      Sorter or looked up in its readings;
+    * ONE address is asking (``worktree.many_askers``): when several people
+      have a request open in the thread, no single reading may speak for it —
+      a participant's "optional survey" or "no rush on mine" would otherwise
+      re-time someone else's request. It is placed by the rules;
+    * its newest email is one triage READ (``Process.latest_unread``): a
+      reading of the older request says nothing about an email nobody — no
+      model included — has read. It shows as slice one shows it until
+      triage reads that row, which changes the fingerprint and re-sorts it."""
+    return bool(
+        worktree.open_action(process) and process.status in worktree.YOUR_MOVE_STATUSES
+        and worktree.focus_due(process, local=local) is None
+        and not worktree.many_askers(process) and not process.latest_unread
+    )
+
+
+def _sorter_conversation(process: "worktree.Process", *, local: datetime) -> "sorter.Conversation":
+    """One conversation as the Sorter is shown it, from facts the build
+    already holds and nothing else — so the same rows always give the same
+    fingerprint. The requester's own summary and name (the row that holds
+    the open action) are kept apart from the newest row's, and WHO the
+    requester is goes by address: the two rows' bare addresses, and whether
+    the requester sent the thread's first row. The addresses are never sent
+    to the model; they are in the fingerprint."""
+    return sorter.Conversation.make(
+        key=process.thread_id, title=process.title, next_action=worktree.open_action(process),
+        latest_summary=process.latest_summary,
+        your_move=process.status in worktree.YOUR_MOVE_STATUSES,
+        waiting_days=worktree.days_waited(process, local=local), other_side=process.latest_from,
+        kind=process.type_label, requester=process.focus_asked_by,
+        request_summary=process.focus_ask_summary,
+        requester_address=process.focus_asked_by_address, latest_address=process.latest_from_address,
+        requester_started=process.focus_asker_started,
+    )
+
+
+def _count(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _sorter_attempts(stored: dict | None, conversation: "sorter.Conversation") -> int | None:
+    """How many attempts are already charged to this conversation FOR THE
+    FACTS IT HAS NOW: the stored ``n`` of a "not sorted yet" note with this
+    fingerprint — 0 for one the quiet-share bound deferred. ``None`` when
+    there is no such note; a note about older facts counts for nothing."""
+    if not stored or stored.get("w") in sorter.WHENS or stored.get("h") != conversation.fingerprint:
+        return None
+    return _count(stored.get("n"))
+
+
+def _sorter_reasks(stored: dict | None, conversation: "sorter.Conversation") -> int | None:
+    """The same count for a conversation whose reading STANDS (its
+    fingerprint is the conversation's own): the stored
+    ``sorter.REASK_FIELD`` beside the reading — how many re-asks of it were
+    charged, 0 for one that was only deferred. ``None`` when no reading
+    stands, or none of its re-asks has ever been noted."""
+    if sorter.effective_when(stored, conversation) is None:
+        return None
+    return _count((stored or {}).get(sorter.REASK_FIELD))
+
+
+def _sorter_seen(process: "worktree.Process", stored: dict | None, now: datetime) -> str:
+    """``seen`` for a route entry: when the conversation's newest message
+    came — never later than this fire. With no readable time for it (a Date
+    cell she reformatted) it is the fire's own time: the conversation is
+    open now, and that keeps the entry for the store's window from the last
+    time it was read. And never OLDER than the ``seen`` already stored: the
+    store refuses a write it takes for an older view of the conversation,
+    and a refused note would be asked again, uncharged, on every fire."""
+    latest = process.latest_at
+    seen = min(latest, now) if latest is not None else now
+    prior = _parse_iso((stored or {}).get("seen"))
+    if prior is not None and prior > seen:
+        seen = prior
+    return seen.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
+def _sorter_numbers(
+    tree: "worktree.Worktree", readings: dict[str, str], candidates: list[str], *, local: datetime,
+) -> dict[str, int]:
+    """What the readings would do to the tabs — counts only: ``act`` and
+    ``long`` as the tabs would stand with them, ``optional`` and ``unsorted``
+    among the open undated requests, and ``would_leave_act``: how many
+    conversations slice one's Act tab holds that would not be on it."""
+    before = {
+        process.thread_id for process in tree.all_open
+        if worktree.focus_of(process, local=local) == worktree.FOCUS_ACT
+    }
+    act: set[str] = set()
+    long = 0
+    for dormant, processes in ((False, tree.all_open), (True, tree.dormant)):
+        for process in processes:
+            place = worktree.focus_place(
+                process, local=local, when=readings.get(process.thread_id), dormant=dormant)
+            if place == worktree.FOCUS_ACT:
+                act.add(process.thread_id)
+            elif place == worktree.FOCUS_LONG:
+                long += 1
+    return {
+        "act": len(act), "long": long,
+        "optional": sum(1 for key in candidates if readings.get(key) == sorter.WHEN_OPTIONAL),
+        "unsorted": sum(1 for key in candidates if key not in readings),
+        "would_leave_act": len(before - act),
+    }
+
+
+def _sorter_pass(
+    user_id: str, doc: dict, work: _Work, tree: "worktree.Worktree", *, mode: str,
+    routes: dict | None, partial: bool, now: datetime, deadline: float,
+) -> "_Sorting | None":
+    """The Sorter stage of one build, contained: whatever is raised in it is
+    logged with its trace and answered as "no readings this time" — the rows
+    are already on the sheet and are still recorded, the Worktree is still
+    written, and the focus tabs do what :func:`_focus_build` does without
+    readings. ``None`` when ``INBOX_SORTER`` does not cover the user: then
+    nothing here runs at all."""
+    if mode == SORTER_OFF:
+        return None
+    applied = mode == SORTER_APPLIED
+    try:
+        return _sort_build(
+            user_id, doc, work, tree, mode=mode, routes=routes, partial=partial, now=now,
+            deadline=deadline,
+        )
+    except Exception:  # noqa: BLE001 — derived data: a defect here must not stop the mail
+        logger.exception(
+            "a12: the Sorter stage for user %s failed with an internal error; this fire goes on, "
+            "the mail is recorded and the stage is tried again on the next build",
+            user_label(user_id),
+        )
+        work.sorter = {"at": _iso(now), "mode": mode, "outcome": SORTER_ERROR}
+        return _Sorting(applied=applied, readings=None)
+
+
+def _sort_build(
+    user_id: str, doc: dict, work: _Work, tree: "worktree.Worktree", *, mode: str,
+    routes: dict | None, partial: bool, now: datetime, deadline: float,
+) -> _Sorting:
+    """Read, ask, store, and say what the readings come to.
+
+    1. **Who.** The open conversations of THIS build that a reading can say
+       anything about (:func:`_sortable`), each as a deterministic
+       ``sorter.Conversation`` — and the quiet ones (closed for silence
+       alone) that hold a stored entry, so the reading that keeps a plan on
+       Long-term is found. Everything is this user's: the build is, and the
+       routes were read by this user's id.
+    2. **Ask** those ``sorter.needs_sort`` names — never a quiet one unless
+       the reading it stands on is ``later`` — in the batches
+       ``sorter.select_batches`` makes, the ones a previous fire left
+       unsorted or deferred each alone, every call bounded by ``until``.
+       Not while thread ids or her replies are still being found (whose move
+       it is cannot be trusted then), and not while this user's derived
+       calls are cooling off (:func:`_derived_cooling`).
+    3. **Charge — only what the CONTENT caused.** An attempt is charged for
+       an id the model left out, an answer that could not be read, and a
+       request the provider refused for what is in it; never for a timeout,
+       a 5xx or 429, a refused account, no time left, an open breaker or a
+       cool-off — an outage must not use up a conversation's attempts.
+       **A reading that stands is never displaced by a failure or a
+       deferral:** its charge is the re-ask counter beside it
+       (``sorter.REASK_FIELD``), written with the same reading; only a
+       conversation with no standing reading gets a "not sorted yet" note
+       (``n``). A deferral charges neither and marks the conversation to be
+       asked alone. Either count stops the asking at
+       ``sorter.MAX_SORT_ATTEMPTS`` for the same facts.
+    4. **Stop.** A failure that is not about one batch ends the stage for
+       this fire. A refused ACCOUNT also starts this user's derived-calls
+       cool-off (:func:`_start_derived_cooloff`): no Sorter and no plan call
+       until it is over. It never opens the global model breaker and never
+       stops the cron — mail triage alone decides the account's state.
+    5. **Store** every entry that passes ``firestore_repo.inbox_route_problem``
+       in one merge; a bad one is dropped and counted by its code, because
+       one bad entry would void the whole write.
+    6. **Report** codes and counts: ``work.sorter`` and one log line.
+       ``outcome`` is ``ok``; ``idle`` (nobody to ask); ``waiting`` /
+       ``cooling_off`` (nobody asked, and why); ``partial:<code>`` when
+       something was read before the stage stopped or a batch failed; and
+       ``unavailable:<code>`` only when nothing was."""
+    zone = _focus_zone(doc.get("sheet") or {})
+    local = now.astimezone(zone)
+    record: dict = {"at": _iso(now), "mode": mode, "outcome": SORTER_IDLE, **dict.fromkeys(_SORTER_COUNTS, 0)}
+    applied = mode == SORTER_APPLIED
+
+    def done(readings: dict[str, str] | None) -> _Sorting:
+        work.sorter = record
+        logger.info(
+            "a12 sorter: user=%s mode=%s outcome=%s " + " ".join(f"{name}=%d" for name in _SORTER_COUNTS),
+            user_label(user_id), mode, record["outcome"], *(record[name] for name in _SORTER_COUNTS),
+        )
+        return _Sorting(applied=applied, readings=readings, dormant=list(tree.dormant))
+
+    if routes is None:
+        record["outcome"] = f"unavailable:{SORTER_ROUTES_UNREAD}"
+        return done(None)
+
+    # 1. who
+    processes: dict[str, "worktree.Process"] = {}
+    conversations: dict[str, "sorter.Conversation"] = {}
+    askable: set[str] = set()
+    for process in tree.all_open:
+        if not _sortable(process, local=local):
+            continue
+        conversation = _sorter_conversation(process, local=local)
+        if getattr(conversation, "unreadable", False):
+            continue  # the Sorter's own word for "nothing can be said yet" (decision H)
+        processes[process.thread_id], conversations[process.thread_id] = process, conversation
+        askable.add(process.thread_id)
+    candidates = list(conversations)
+    for process in tree.dormant:
+        stored = routes.get(process.thread_id)
+        if stored is None or process.thread_id in conversations or not _sortable(process, local=local) \
+                or worktree.days_waited(process, local=local) > worktree.LATER_KEPT_SILENT_DAYS:
+            continue
+        conversation = _sorter_conversation(process, local=local)
+        when = sorter.effective_when(stored, conversation)
+        if when is None or getattr(conversation, "unreadable", False):
+            continue
+        processes[process.thread_id], conversations[process.thread_id] = process, conversation
+        if when == sorter.WHEN_LATER:
+            askable.add(process.thread_id)
+    record["candidates"] = len(candidates)
+
+    # 2. ask
+    asks = [
+        conversations[key] for key in conversations
+        if key in askable and sorter.needs_sort(routes.get(key), conversations[key], now=now)
+        # Belt and braces with ``needs_sort``: a standing reading is re-asked a bounded number of times.
+        and (_sorter_reasks(routes.get(key), conversations[key]) or 0) < sorter.MAX_SORT_ATTEMPTS
+    ]
+    entries: dict[str, dict] = {}
+    code = ""
+
+    def seen_of(key: str) -> str:
+        return _sorter_seen(processes[key], routes.get(key), now)
+
+    def keep(key: str, reading: "sorter.Reading") -> None:
+        entries[key] = {**reading.as_route(), "h": conversations[key].fingerprint, "seen": seen_of(key)}
+        record["sorted"] += 1
+        record["gated"] += reading.source == sorter.SOURCE_RULE
+
+    def charge(key: str, *, attempt: bool) -> None:
+        """No new reading for ``key``: note it, charging an attempt or not —
+        beside the reading when one stands, as a "not sorted yet" note when
+        none does."""
+        stored, conversation = routes.get(key) or {}, conversations[key]
+        if sorter.effective_when(stored, conversation) is not None:
+            entries[key] = {
+                **{name: stored[name] for name in ("w", "r", "wv", "ws", "at") if stored.get(name) is not None},
+                sorter.REASK_FIELD: (_sorter_reasks(stored, conversation) or 0) + (1 if attempt else 0),
+                "h": conversation.fingerprint, "seen": seen_of(key),
+            }
+        else:
+            entries[key] = {
+                "n": (_sorter_attempts(stored, conversation) or 0) + (1 if attempt else 0),
+                "ws": sorter.SOURCE_MODEL, "h": conversation.fingerprint, "seen": seen_of(key),
+            }
+
+    if asks and partial:
+        record["outcome"], record["waiting"], asks = SORTER_WAITING, len(asks), []
+    elif asks and (work.derived is not None or _derived_cooling(doc, now) is not None):
+        record["outcome"], record["waiting"], asks = SORTER_COOLING, len(asks), []
+    if asks:
+        alone = {
+            conversation.key for conversation in asks
+            if _sorter_attempts(routes.get(conversation.key), conversation) is not None
+            or _sorter_reasks(routes.get(conversation.key), conversation) is not None
+        }
+        batches = sorter.select_batches(asks, alone=alone)
+        record["asked"] = sum(len(batch) for batch in batches)
+        record["waiting"] = len(asks) - record["asked"]
+        until = min(deadline, time.monotonic() + SORTER_STAGE_SECONDS)
+        for batch in batches:
+            try:
+                result = sorter.sort(batch, until=until, now=now)
+            except Exception:  # noqa: BLE001 — what the earlier batches read is still stored
+                logger.exception(
+                    "a12: a Sorter call for user %s failed with an internal error; the stage stops "
+                    "for this fire and what was read so far is stored", user_label(user_id),
+                )
+                code = code or SORTER_ERROR
+                break
+            if isinstance(result, sorter.Sorted):
+                failure = result.reask_failed or ""
+                record["calls"] += result.calls
+                for key, reading in result.readings.items():
+                    keep(key, reading)
+                for key in result.unsorted:
+                    # Left out by the model. Not charged when its one re-ask
+                    # was never answered for a reason that is not the content's.
+                    charge(key, attempt=not failure or failure in _SORTER_CONTENT)
+                    record["left"] += 1
+                for key in result.deferred:
+                    charge(key, attempt=False)
+                    record["deferred"] += 1
+            else:
+                failure = result.code
+                for key, reading in result.forced.items():
+                    keep(key, reading)
+                if failure in _SORTER_CONTENT:
+                    # An unreadable answer is the call and its one re-ask.
+                    record["calls"] += 2 if failure == sorter.UNAVAILABLE_BAD_OUTPUT else 1
+                    for key in result.asked:
+                        charge(key, attempt=True)
+                        record["left"] += 1
+                elif failure not in _SORTER_NOT_ASKED:
+                    record["calls"] += 1
+            code = code or failure
+            if _account_refused(result):
+                # The provider refused the account on a derived call: this
+                # user's derived calls cool off. Nobody's mail is paused.
+                _start_derived_cooloff(user_id, work, now, by="sorter")
+                break
+            if failure and failure not in _SORTER_CONTENT:
+                break
+        if not code:
+            record["outcome"] = SORTER_OK
+        else:
+            record["outcome"] = f"{'partial' if record['sorted'] else 'unavailable'}:{code}"
+
+    # 5. store
+    valid: dict[str, dict] = {}
+    refused: Counter = Counter()
+    for key, entry in entries.items():
+        problem = firestore_repo.inbox_route_problem(key, entry)
+        if problem:
+            refused[problem] += 1
+        else:
+            valid[key] = entry
+    if refused:
+        record["dropped"] = sum(refused.values())
+        logger.warning(
+            "a12 sorter: user=%s dropped %d route entr(ies) the store would refuse: %s",
+            user_label(user_id), record["dropped"],
+            " ".join(f"{problem}={count}" for problem, count in sorted(refused.items())),
+        )
+    current = dict(routes)
+    if valid:
+        try:
+            epoch = str((doc.get("gmail") or {}).get("connected_at") or "")
+            record["stored"] = int(firestore_repo.save_inbox_routes(user_id, valid, epoch=epoch, now=now) or 0)
+            current.update(valid)
+        except Exception:  # noqa: BLE001 — derived data: a defect here must not stop the mail
+            logger.exception(
+                "a12: the Sorter's readings for user %s were not stored; the tabs use what was "
+                "stored before and the conversations are asked again on the next build",
+                user_label(user_id),
+            )
+            record["outcome"] = SORTER_ERROR
+
+    # 6. what the readings come to — never for a dated conversation
+    readings: dict[str, str] = {}
+    for key, conversation in conversations.items():
+        when = sorter.effective_when(current.get(key), conversation)
+        if when:
+            readings[key] = when
+    try:
+        record.update(_sorter_numbers(tree, readings, candidates, local=local))
+    except Exception:  # noqa: BLE001 — a report: a defect in it costs the numbers, not the readings
+        logger.exception(
+            "a12: the Sorter's numbers for user %s could not be counted", user_label(user_id))
+    return done(readings)
+
+
+def _sorter_status(user_id: str, doc: dict) -> dict:
+    """``sorter`` for the panel: the switches' state for the caller, and the
+    last build's outcome as a code and counts — every key present for every
+    caller. Nothing of a user the switch does not cover."""
+    out: dict = {"state": SORTER_OFF, "at": None, "outcome": None, **dict.fromkeys(_SORTER_COUNTS, 0)}
+    try:
+        out["state"] = _sorter_mode(user_id)
+        record = doc.get("sorter") if out["state"] != SORTER_OFF else None
+        if isinstance(record, dict):
+            out["at"] = record.get("at") or None
+            out["outcome"] = str(record.get("outcome") or "") or None
+            for name in _SORTER_COUNTS:
+                out[name] = int(record.get(name) or 0)
+    except Exception:  # noqa: BLE001 — the panel must render whatever a record holds
+        logger.exception("a12: the Sorter's status could not be read for user %s", user_label(user_id))
     return out
 
 
@@ -2286,8 +2933,15 @@ def _build_worktree(
     the ``claimed`` one. The Worktree's own decision — rewrite, keep a whole
     build over a partial one, or leave a tab that already says this — is
     exactly what it was; :func:`_write_views` then sends whatever changed,
-    the Worktree's body and the focus tabs together when both did."""
+    the Worktree's body and the focus tabs together when both did.
+
+    Between the build and that write, for a user ``INBOX_SORTER`` covers, the
+    Sorter stage (:func:`_sorter_pass`): its stored readings are read here,
+    once, beside the thread index; with the switch off not one line of it
+    runs and the build is called exactly as it always was."""
     tracked = _tracked(user_id, doc, lease)
+    mode = _sorter_mode(user_id)
+    routes = _sorter_routes(user_id, doc, now) if mode != SORTER_OFF else None
     markers = {
         str(entry.get("message_id") or ""): dict(entry)
         for entry in tracked if entry.get("message_id") and worktree.is_sent_marker(entry)
@@ -2345,7 +2999,22 @@ def _build_worktree(
         marker for marker in (worktree.from_marker(entry) for entry in markers.values())
         if marker is not None
     ]
-    tree = worktree.build(messages, today=now.astimezone(TEAM_TIMEZONE).date())
+    today = now.astimezone(TEAM_TIMEZONE).date()
+    tree = None
+    if mode != SORTER_OFF:
+        # Quiet plans are kept aside for the focus tabs only where the Sorter
+        # runs; the Worktree, the Dashboard and the plan never see them. A
+        # defect in picking them out costs the quiet plans this build, never
+        # the build: it is made again exactly as it is with the switch off.
+        try:
+            tree = worktree.build(messages, today=today, dormant=True)
+        except Exception:  # noqa: BLE001 — derived data: a defect here must not stop the mail
+            logger.exception(
+                "a12: the quiet conversations of user %s could not be picked out: an internal "
+                "error; this build goes on without them", user_label(user_id),
+            )
+    if tree is None:
+        tree = worktree.build(messages, today=today)
     # A Worktree of hers was never read for the plan, which stands on the mail
     # alone: it is handed exactly what it would have read for itself.
     work.plan_inputs = (list(tree.all_open), rows, dict(thread_ids)) if own else ([], rows, {})
@@ -2354,10 +3023,18 @@ def _build_worktree(
     partial = _worktree_backfilling(
         {"thread_backfill": thread_backfill, "sent_backfill": sent_backfill}
     )
+    # The Sorter: after the build, before anything of it is written. Its
+    # calls must end before the views' write and the persist are due, so it
+    # is given this pass's deadline less the write reserve — the same one the
+    # Gmail walks above were held to.
+    sorting = _sorter_pass(
+        user_id, doc, work, tree, mode=mode, routes=routes, partial=partial, now=now,
+        deadline=gmail_deadline,
+    )
     plans = _focus_safely(
         "building the focus tabs", user_id, None, _focus_build,
         user_id, doc, work, tree, targets or {}, partial=partial,
-        spreadsheet_id=spreadsheet_id, now=now,
+        spreadsheet_id=spreadsheet_id, now=now, **({"sorting": sorting} if sorting is not None else {}),
     )
     if plans is None:
         plans = []
@@ -2394,9 +3071,19 @@ def _build_worktree(
             result, values = state, None
         else:
             result = state
+    def rebuilt(kept: dict[str, int]) -> list[_FocusPlan] | None:
+        # The focus tabs again, for fewer tabs than this build was planned
+        # for (one of them turned out to be gone): what a tab says depends on
+        # which tabs there are — "later" stays on Act with no Long-term.
+        return _focus_safely(
+            "rebuilding the focus tabs without a missing one", user_id, None, _focus_build,
+            user_id, doc, work, tree, kept, partial=partial, spreadsheet_id=spreadsheet_id, now=now,
+            **({"sorting": sorting} if sorting is not None else {}),
+        )
+
     _write_views(
         user_id, doc, work, plans, values=values, previous_rows=int(previous.get("rows") or 0),
-        spreadsheet_id=spreadsheet_id, sheets=sheets, lease=lease, now=now,
+        spreadsheet_id=spreadsheet_id, sheets=sheets, lease=lease, now=now, rebuilt=rebuilt,
     )
     return thread_backfill, sent_backfill, result
 
@@ -2404,9 +3091,12 @@ def _build_worktree(
 def _write_views(
     user_id: str, doc: dict, work: _Work, plans: list["_FocusPlan"], *,
     values: list[list[str]] | None, previous_rows: int, spreadsheet_id: str, sheets,
-    lease: _Lease, now: datetime,
+    lease: _Lease, now: datetime, rebuilt=None,
 ) -> None:
-    """Send what a build changed: at most ONE Sheets write call.
+    """Send what a build changed: at most ONE Sheets write call — and, on the
+    one fire a batch is refused because a tab of it has been deleted, one look
+    at the sheet and one resend without that tab (``without_the_missing``;
+    ``rebuilt`` plans the remaining focus tabs again for it).
 
     * No focus tab has anything to say (every fire of a user the switch does
       not cover): the Worktree is written exactly as it always was, by
@@ -2427,6 +3117,82 @@ def _write_views(
         # that landed, nor stop the mail from being recorded.
         _focus_safely("recording the focus tabs' build", user_id, None,
                       _focus_settle, user_id, work, plans, now=now, failed=failed)
+
+    def without_the_missing(refused: SheetsRefused) -> bool:
+        """The batch was refused whole. Sheets refuses a batch that names a
+        sheet id that is gone — she deleted one of the tabs since the last
+        hourly check — and that must not cost the tabs that ARE there their
+        update. So: re-read the markers (one read), and when a tab of the
+        batch is indeed gone, send the rest once (one write, the Worktree's
+        body in it). ``True`` when that was done and everything is settled.
+
+        One extra Sheets call, and only on this fire: before, a refused
+        batch was followed by the Worktree's own write; now by the read and
+        the one resend. The missing tab's record takes what the markers say
+        (``deleted``, ``claimed``, or another sheet id), so the next build
+        does not address it again."""
+        try:
+            found = sheet_writer.views_standing(spreadsheet_id, svc=sheets)
+        except SheetsUnavailable as exc:
+            logger.warning(
+                "a12: the view tabs of user %s could not be looked at after a refused batch (%s)",
+                user_label(user_id), _panel_reason(exc))
+            return False
+        gone: dict[str, dict] = {}
+        for plan in plans:
+            if not plan.requests:
+                continue
+            state, sheet_id = found.focus.get(plan.key, (focus_tabs.FAILED, None))
+            if state == focus_tabs.OURS and sheet_id == plan.sheet_id:
+                continue
+            if state == focus_tabs.OURS:  # the marker names another tab now: written on the next build
+                gone[plan.key] = {"state": focus_tabs.OURS, "sheet_id": sheet_id, "hash": None, "tab": None}
+            else:
+                gone[plan.key] = {
+                    "state": state if state in (focus_tabs.DELETED, focus_tabs.CLAIMED) else focus_tabs.FAILED,
+                    "sheet_id": None,
+                }
+        worktree_there = together and worktree_id in found.present
+        if not gone and worktree_there == together:
+            return False  # every tab of the batch is there: it was refused for another reason
+        # What the tabs that ARE there say can depend on the one that is not
+        # ("later" is on Act when there is no Long-term): plan them again.
+        kept = {plan.key: plan.sheet_id for plan in plans if plan.key not in gone}
+        fresh = rebuilt(kept) if rebuilt is not None and gone and kept else None
+        live = fresh if fresh is not None else [plan for plan in plans if plan.key not in gone]
+        requests: list[dict] = []
+        sheet_ids: set[int] = set()
+        if worktree_there:
+            requests += worktree_requests(worktree_id, values, previous_rows=previous_rows)
+            sheet_ids.add(worktree_id)
+        for plan in live:
+            if plan.requests:
+                requests += plan.requests
+                sheet_ids.add(plan.sheet_id)
+        try:
+            sheet_writer.write_views(spreadsheet_id, requests, sheet_ids=sheet_ids, svc=sheets, hold=lease)
+        except LeaseLost:
+            settle(SKIPPED_LEASE_LOST)
+            raise
+        except SheetsUnavailable as exc:
+            logger.warning(
+                "a12: the view tabs of user %s were refused again without the missing tab (%s)",
+                user_label(user_id), _panel_reason(exc))
+            return False
+        logger.warning(
+            "a12: %d view tab(s) of user %s were gone from the sheet; the others were written "
+            "without them in the same fire", len(gone) + (together and not worktree_there),
+            user_label(user_id),
+        )
+        _focus_safely("recording the focus tabs' build", user_id, None, _focus_settle, user_id, work,
+                      [*live, *(plan for plan in plans if plan.key in gone)], now=now, gone=gone)
+        if worktree_there:
+            work.worktree_rows = len(values)
+        elif together:
+            raise refused  # the Worktree's own tab is gone: handled as its failure always was
+        else:
+            worktree_alone()
+        return True
 
     def worktree_alone() -> None:
         if values is None:
@@ -2460,6 +3226,17 @@ def _write_views(
         raise
     except SheetsRefused as exc:
         reason = _panel_reason(exc)
+        try:
+            resent = without_the_missing(exc)
+        except (LeaseLost, SheetsUnavailable):
+            raise
+        except Exception:  # noqa: BLE001 — derived data: a defect here must not stop the mail
+            logger.exception(
+                "a12: the view tabs for user %s could not be resent without the missing one: "
+                "an internal error", user_label(user_id))
+            resent = False
+        if resent:
+            return
         logger.warning(
             "a12: the view tabs for user %s were refused as one batch (%s); the Worktree is "
             "written on its own and the focus tabs are tried again on the next build",
@@ -2970,6 +3747,13 @@ def _make_plan(
     """One attempt at today's plan, or none at all when this fire cannot give
     it what it needs (no Worktree read, or too little time left) — a wait is
     not an attempt."""
+    if work.derived is not None or _derived_cooling(doc, now) is not None:
+        # The provider refused the account on a derived call of this user's
+        # (the Sorter's on this fire, or either's within the last cool-off):
+        # no derived call is made until it is over — a wait, not an attempt.
+        logger.info(
+            "a12 daily plan for user %s waits: derived calls are cooling off", user_label(user_id))
+        return plan
     until = deadline - PLAN_WRITE_RESERVE_SECONDS
     if _plan_try_seconds(until) < PLAN_MIN_TRY_SECONDS:
         # Before anything is read for the plan: a busy inbox must not pay a
@@ -3072,7 +3856,11 @@ def _record_plan(
     else:
         if isinstance(result, daily_plan.Unavailable):
             code, retry, reason = result.code, bool(result.retry), result.reason
-            work.model_refused = work.model_refused or bool(result.breaker_opened)
+            if _account_refused(result):
+                # Decision A: a refused account on the plan's call cools this
+                # user's derived calls off. It never opens the model breaker
+                # and never stops the cron for the users after this one.
+                _start_derived_cooloff(user_id, work, local.astimezone(timezone.utc), by="plan")
         else:  # an Ok whose every suggestion had a kind with no chip: nothing to show
             code, retry, reason = "no_rows", False, "None of the plan's suggestions could be shown."
         plan = {

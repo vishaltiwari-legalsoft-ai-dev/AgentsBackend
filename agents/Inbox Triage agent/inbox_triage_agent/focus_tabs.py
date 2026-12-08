@@ -1,7 +1,8 @@
-"""The focus tabs — "Act within 3 days" today, "Long-term" next — as cells
-and requests. Pure: it builds ``batchUpdate`` requests and cell text;
+"""The focus tabs — "Act within 3 days" and "Long-term" — as cells and
+requests. Pure: it builds ``batchUpdate`` requests and cell text;
 ``sheet_writer`` does the I/O and ``pipeline`` decides when. No model is
-involved anywhere: who is on a tab is ``worktree.focus_of``.
+called anywhere here: who is on a tab is ``worktree.focus_place``, which is
+handed the Sorter's stored readings as plain words when they are applied.
 
 **What a tab answers:** "what do I deal with first, right now?" One row is one
 open conversation that asks something of her. Nothing is edited here: her
@@ -33,9 +34,11 @@ URL code built. The stamp in the last column of row 1 is not part of the
 content hash: the tab is written when what it says changed, and at least
 hourly whatever it says — the whole rectangle again, not the stamp alone.
 
-**N tabs.** Everything here takes a :class:`Tab`. S1 ships one (:data:`ACT`);
-S2 adds "Long-term" as a second entry of :data:`TABS` with its own rule,
-"When" words and sentences, and nothing else changes.
+**N tabs.** Everything here takes a :class:`Tab`. :data:`ACT` is slice S1's;
+:data:`LONG` ("Long-term", S2) is the second entry of :data:`TABS`, with its
+own rule, "When" words and sentences, its own marker and sheet id, and the
+same layout, look, stamp, protection and write path. It is a tab only where
+the Sorter's readings are applied (:attr:`Tab.sorted`).
 """
 
 from __future__ import annotations
@@ -50,6 +53,10 @@ from . import worktree
 from .dashboard import DASHBOARD_TAB, _dimension, _format, _link_cell, _text_cell
 from .sheet_layout import (
     DAY_NAMES, FOCUS_ACT_DROP_OFF, FOCUS_ACT_HOW, FOCUS_ACT_HOW_EMPTY, FOCUS_ACT_HOW_EMPTY_READING,
+    FOCUS_LONG_HOW, FOCUS_LONG_HOW_EMPTY, FOCUS_LONG_MOVES, FOCUS_LONG_NO_DATE_NOTE,
+    FOCUS_LONG_STORY_MANY, FOCUS_LONG_STORY_NONE, FOCUS_LONG_STORY_ONE, FOCUS_LONG_TAB,
+    FOCUS_MONTHS_FROM_DAYS, FOCUS_READING_PREFIX, FOCUS_WEEKS_FROM_DAYS, FOCUS_WHEN_IN_MONTHS,
+    FOCUS_WHEN_IN_WEEKS, FOCUS_WHEN_NO_DATE,
     FOCUS_ACT_HOW_READING, FOCUS_ACT_STORY_MANY, FOCUS_ACT_STORY_NONE, FOCUS_ACT_STORY_NONE_READING,
     FOCUS_ACT_STORY_ONE, FOCUS_ACT_TAB, FOCUS_CLAIMED_NOTE, FOCUS_COLUMN_WIDTHS, FOCUS_COLUMN_WRAPS,
     FOCUS_DELETED_NOTE, FOCUS_FAILED_NOTE, FOCUS_FAILED_SINCE, FOCUS_FIRST_ROW, FOCUS_GRID_ROWS,
@@ -142,6 +149,13 @@ class Tab:
     #: ``(row 1, row 2)`` for a build; the bool is "still reading".
     head: Callable[[Focus, bool], tuple[str, str]]
     footer: Callable[[Focus], list[str]]
+    #: The key of the tab this one is created immediately right of, when that
+    #: tab is the agent's; ``None`` (and otherwise) right of the Dashboard.
+    after: str | None = None
+    #: The tab exists only where the Sorter's readings are applied
+    #: (``pipeline``'s ``INBOX_SORTER_APPLY``): nowhere else is it created,
+    #: written or reported as anything but off.
+    sorted: bool = False
 
     def __post_init__(self) -> None:
         if is_reserved(self.title):
@@ -193,8 +207,8 @@ def stale_text(last_written: datetime) -> str:
 def act_when(process: Process, local: datetime) -> str:
     """ "When" on "Act within 3 days". A dated row says how its date stands
     against the sheet's today; an undated one says how long it has waited.
-    The date is the one the rule went by (``worktree.focus_due``)."""
-    due = worktree.focus_due(process, local=local)
+    The date is the one the tab shows the row by (``worktree.tab_due``)."""
+    due = worktree.tab_due(process, local=local)
     if due is not None:
         ahead = (due - local.date()).days
         if ahead < -1:
@@ -236,12 +250,59 @@ def _act_footer(view: Focus) -> list[str]:
     return lines
 
 
+def long_when(process: Process, local: datetime) -> str:
+    """ "When" on "Long-term": how far off the date the rule went by is — in
+    days, then whole weeks, then whole months of thirty days — or that there
+    is none. Nothing here is overdue, today or tomorrow: such a row is on the
+    Act tab."""
+    due = worktree.tab_due(process, local=local)
+    if due is None:
+        return FOCUS_WHEN_NO_DATE
+    ahead = (due - local.date()).days
+    if ahead >= FOCUS_MONTHS_FROM_DAYS:
+        return FOCUS_WHEN_IN_MONTHS.format(months=ahead // 30)
+    if ahead >= FOCUS_WEEKS_FROM_DAYS:
+        return FOCUS_WHEN_IN_WEEKS.format(weeks=ahead // 7)
+    return FOCUS_WHEN_IN.format(days=ahead)
+
+
+def _long_head(view: Focus, reading: bool) -> tuple[str, str]:
+    moves = FOCUS_LONG_MOVES.format(act=FOCUS_ACT_TAB, days=ACT_WITHIN_DAYS)
+    if view.total <= 0:
+        how = FOCUS_LONG_HOW_EMPTY.format(days=ACT_WITHIN_DAYS)
+        return FOCUS_LONG_STORY_NONE, (FOCUS_READING_PREFIX + how if reading else how)
+    story = (
+        FOCUS_LONG_STORY_ONE.format(days=ACT_WITHIN_DAYS) if view.total == 1
+        else FOCUS_LONG_STORY_MANY.format(count=_count(view.total), days=ACT_WITHIN_DAYS)
+    )
+    if view.total > len(view.shown):
+        story += FOCUS_SHOWING_FIRST.format(cap=_count(FOCUS_MAX_ROWS))
+    if reading:
+        return story, FOCUS_READING_PREFIX + moves
+    return story, FOCUS_LONG_HOW.format(act=FOCUS_ACT_TAB, days=ACT_WITHIN_DAYS)
+
+
+def _long_footer(view: Focus) -> list[str]:
+    lines = []
+    if view.total > len(view.shown):
+        lines.append(FOCUS_MORE.format(more=_count(view.total - len(view.shown))))
+    if view.undated:
+        lines.append(FOCUS_LONG_NO_DATE_NOTE)
+    return lines
+
+
 ACT = Tab(
     key="act", title=FOCUS_ACT_TAB, preferred_sheet_id=712200, color=BRAND_BLUE,
     view=worktree.act_view, when=act_when, head=_act_head, footer=_act_footer,
 )
+#: "Long-term" (S2). No colour: blue marks the one tab to open first.
+LONG = Tab(
+    key="long", title=FOCUS_LONG_TAB, preferred_sheet_id=712300, color=None,
+    view=worktree.long_view, when=long_when, head=_long_head, footer=_long_footer,
+    after=ACT.key, sorted=True,
+)
 #: Every focus tab, in the order they sit beside the Dashboard.
-TABS: tuple[Tab, ...] = (ACT,)
+TABS: tuple[Tab, ...] = (ACT, LONG)
 
 
 def by_key(key: str) -> Tab | None:
@@ -349,13 +410,14 @@ def content(tab: Tab, view: Focus, *, local: datetime, reading: bool) -> list[li
             "Conversation": process.title,
             "From": process.counterpart,
             "Kind": process.type_label,
-            "Due date": due_text(worktree.focus_due(process, local=local), today),
+            "Due date": due_text(worktree.tab_due(process, local=local), today),
             "Link": process.latest_link,
         }
         grid.append([str(cells[name] or "") for name in FOCUS_HEADERS])
-    if view.shown:
+    footer = tab.footer(view) if view.shown else []
+    if footer:
         grid.append(_line(""))
-        grid += [_line(text) for text in tab.footer(view)]
+        grid += [_line(text) for text in footer]
     return grid
 
 

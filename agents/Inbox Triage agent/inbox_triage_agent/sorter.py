@@ -55,12 +55,15 @@ given. Code then applies, in order:
 ``now`` only keeps a row visible. Unsorted and deferred conversations are
 shown by the caller as ``now`` when it is her move (plan §3).
 
-**Failure is the plan's.** Same builder (:func:`summarise.build_fast_llm`, so
-an Agent Config override of a12's fast slot applies), same call and failure
-rules (:func:`summarise.call_model`), same breaker semantics as
-:func:`daily_plan.generate`. No client retries; a call that cannot end before
-``until`` is not made. :func:`sort` never raises for a model or breaker
-failure.
+**Failure is the plan's, but never the account's.** Same builder
+(:func:`summarise.build_fast_llm`, so an Agent Config override of a12's fast
+slot applies) and the same call and failure rules (:func:`summarise.call_model`)
+as the daily plan. An OPEN global breaker means no call. But a refusal of
+the account (401, 402, non-moderation 403) on a Sorter call never opens it
+(decision A, 2026-12-08): the result carries ``cooloff`` and the caller
+stops this user's derived calls for a cool-off. No client retries; a call
+that cannot end before ``until`` is not made. :func:`sort` never raises for
+a model or breaker failure.
 
 **Versioning.** Every :class:`Reading` carries :data:`SORTER_VERSION`
 (stored as ``wv``). Bump it when the ``when`` contract changes (the prompt's
@@ -83,7 +86,7 @@ import time
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Collection, Sequence
 
 import openai
@@ -92,7 +95,10 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from app.services import firestore_repo
 
 from . import InboxOffline, daily_plan, summarise, triage
+from .sheet_layout import CATEGORY_LABELS
 from .summarise import ModelCallFailed, ModelRefused, ModelUnavailable
+from .triage import NEEDS_REVIEW
+from .worktree import email_address
 
 logger = logging.getLogger("agentos.inbox.sorter")
 
@@ -106,7 +112,12 @@ logger = logging.getLogger("agentos.inbox.sorter")
 #: v2 (2026-12-08): ``cue`` required for later/optional; ``courtesy`` split
 #: into ``thanks`` and ``notice``; the requester is carried apart from the
 #: latest message; the gate widened.
-SORTER_VERSION = 2
+#: v3 (2026-12-08, fix pass): the requester is identified by ADDRESS (both
+#: addresses and "the requester started the thread" are in the fingerprint);
+#: a cue must carry evidence of its own reason code (:data:`CUE_EVIDENCE`);
+#: an unread newest email makes a conversation unsortable; the gate folds
+#: Latin accents, letter spacing and digit-for-letter spelling.
+SORTER_VERSION = 3
 
 WHEN_NOW = "now"
 WHEN_LATER = "later"
@@ -151,6 +162,79 @@ MODEL_REASONS: dict[str, tuple[str, str]] = {
     "notice": (WHEN_OPTIONAL, "a broadcast or automated message to many people that asks this reader for nothing"),
 }
 
+#: What a cue must CONTAIN for each quieter reason code (decision K): a time
+#: or no-hurry phrase for ``later``, the kind of mail for each ``optional``
+#: code. A cue that is in the item but shows nothing of its reason (any
+#: phrase of the title, a name) is refused and the item reads ``now``. Matched
+#: on the folded, casefolded cue. English plus the languages the gate knows:
+#: Hindi (and romanised Hinglish), Tagalog, Spanish, French, German.
+_MONTHS = (r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t|tember)?|"
+           r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|enero|febrero|marzo|abril|mayo|junio|julio|agosto|"
+           r"septiembre|octubre|noviembre|diciembre|janvier|f[eé]vrier|mars|avril|mai|juin|juillet|ao[uû]t|"
+           r"septembre|octobre|novembre|d[eé]cembre|januar|februar|m[aä]rz|juni|juli|oktober|dezember|"
+           r"pebrero|marso|hunyo|hulyo|agosto|setyembre|oktubre|nobyembre|disyembre")
+CUE_EVIDENCE: dict[str, re.Pattern] = {code: re.compile(pattern, re.IGNORECASE) for code, pattern in {
+    "later_period": (
+        r"\bnext\s+(?:week|month|quarter|year|fy|financial\s+year|fiscal\s+year|cycle|season|term|half|sprint|"
+        r"release|phase|round|budget)|\b(?:quarter|q[1-4]|h[12]|fy\s?\d{2,4}|20\d\d)\b|\bnew\s+year\b|"
+        r"\b(?:after|once|following|until|till)\b|\bend\s+of\s+(?:the\s+)?(?:year|quarter|month)|"
+        r"\byear[- ]end\b|\blater\s+(?:this|in\s+the|next)\b|"
+        rf"\b(?:{_MONTHS})\b|\b(?:spring|summer|autumn|fall|winter)\b|\bsecond\s+half\b|"
+        r"अगल[ेी]|बाद\s+में|agle\s+(?:mahine|saal|hafte)|baad\s+mein|susunod\s+na|pagkatapos|"
+        r"pr[oó]xim[oa]|despu[eé]s|prochain|apr[eè]s|n[aä]chste[nrs]?|nach\s+dem"
+    ),
+    "no_rush": (
+        r"\bno\s+(?:rush|hurry|pressure|urgency|deadline)\b|\bnot\s+(?:urgent|time[- ]sensitive|pressing)\b|"
+        r"\bwhenever\b|\bwhen\s+(?:you|u)\s+(?:get|have|find)\s+(?:a\s+)?(?:chance|minute|moment|time|sec)|"
+        r"\bwhen(?:ever)?\s+(?:you(?:'re|\s+are)|u\s+r)\s+free\b|\bat\s+your\s+(?:leisure|convenience)\b|"
+        r"\bin\s+your\s+own\s+time\b|\bcan\s+wait\b|\blow\s+priority\b|\bwhen(?:ever)?\s+convenient\b|"
+        r"\btake\s+your\s+time\b|\bat\s+some\s+point\b|\bsometime\b|\bno\s+need\s+to\s+rush\b|"
+        r"\bif\s+you\s+(?:get|have)\s+(?:a\s+)?(?:chance|minute|moment|time)\b|\bnothing\s+urgent\b|\beventually\b|"
+        r"\b(?:until|till|when|once)\s+(?:you(?:'re|\s+are)|u\s+r)\s+back\b|\bno\s+need\s+to\s+(?:start|look|begin)\b|"
+        r"जल्दी\s+नहीं|आराम\s+से|jaldi\s+nahi|aaram\s+se|walang\s+(?:pagmamadali|madalian|rush)|"
+        r"kapag\s+may\s+oras|hindi\s+(?:nagmamadali|urgent|minamadali)|sin\s+prisa|cuando\s+puedas|"
+        r"no\s+es\s+urgente|rien\s+ne\s+presse|pas\s+(?:press[eé]|urgent|d'urgence)|quand\s+tu\s+(?:peux|auras)|"
+        r"keine\s+eile|nicht\s+dringend|wenn\s+du\s+zeit\s+hast"
+    ),
+    "survey": (
+        r"\bsurvey|\bpoll\b|\bquestionnaire|\bfeedback|\brat(?:e|ing)\b|\bnps\b|\bhow\s+(?:likely|did\s+we|was|were)|"
+        r"\brecommend\b|\breview\s+us\b|\bvote\b|सर्वे|सर्वेक्षण|फीडबैक|encuesta|sondage|umfrage|sarbey|"
+        r"opinyon|avis\s+client"
+    ),
+    "event": (
+        r"\bwebinar|\bseminar|\bconference|\bsummit|\bmeet-?up|\bmixer\b|\bevent|\binvit|\brsvp\b|\bregist|"
+        r"\bsession|\bworkshop|\broundtable|\bgala\b|\bparty\b|\blunch|\bpotluck|\bclub\b|\bcommunity|"
+        r"\bjoin\b|\blive\s?stream|\brecording|\bconf\b|\bexpo\b|\bfair\b|\bmeeting\s+of\s+the\b|"
+        r"\bvoluntary\b|\bno\s+obligation\b|\boptional\b|\bif\s+(?:you(?:'re|\s+are)\s+)?interested\b|"
+        r"कार्यक्रम|आमंत्रण|निमंत्रण|वेबिनार|imbitasyon|kaganapan|salu-?salo|evento|invitaci[oó]n|seminario|"
+        r"[eé]v[eé]nement|invitation|s[eé]minaire|webinaire|veranstaltung|einladung"
+    ),
+    "offer": (
+        r"\boffer|\bdiscount|%|\bfree\b|\btrial\b|\bupgrade|\bpric(?:e|es|ing)\b|\bpromo|\bdeal\b|\bsale\b|"
+        r"\bexclusive|\bsubscri|\bpackage|\bdemo\b|\bconsultation|\bplaybook|\be-?book|\bdownload|"
+        r"\bunsolicited|\bpitch|\bvendor|\breseller|\blimited[- ]time|\bearly[- ]bird|\bcoupon|\bsave\b|"
+        r"\bvote\s+for\s+(?:us|them)\b|\bcandidates\s+ready\b|\bsales\b|\bmarketing\b|\bcold\b|\bproduct\b|"
+        r"ऑफर|छूट|alok|diskwento|libre|oferta|descuento|gratis|offre|r[eé]duction|gratuit|angebot|rabatt|kostenlos"
+    ),
+    "thanks": (
+        r"\bthank|\bthx\b|\bty\b|\bappreciat|\bgrateful|\bgot\s+(?:it|the)\b|\ball\s+good\b|\breceived\b|"
+        r"\bcheers\b|\bkudos\b|\bcongrat|\bgreeting|\bgood[- ]morning\b|\bwish(?:es)?\b|\bfestival\b|"
+        r"\bhappy\s+(?:diwali|holi|eid|new\s+year|holidays|birthday|anniversary)|\bnamaste\b|yaad\s+kiya|"
+        r"धन्यवाद|शुक्रिया|शुभकामना|dhanyavaad|shukriya|salamat|gracias|merci|danke"
+    ),
+    "notice": (
+        r"\bnewsletter|\bdigest|\bannounce|\bupdate|\bnotice|\bnotification|\ball[- ]staff|\beveryone\b|"
+        r"\ball\s+(?:employees|staff|managers|hands)|\bbroadcast|\bbulletin|\bfyi\b|\bfor\s+your\s+information|"
+        r"\bpolicy\b|\bstatement\b|\bautomated|\bno-?reply|\bmailing\s+list|\b(?:weekly|monthly|annual|yearly|"
+        r"daily)\b|\brecap\b|\bnow\s+available\b|\bjust\s+sharing|\bsharing\b|\bshare\s+ko\s+lang|\bpics?\b|"
+        r"\bphotos?\b|\bheadlines\b|\breport\s+is\s+ready|\bfor\s+information\b|\binform(?:s|ed|ation)?\b|"
+        r"\bconfirm(?:s|ed|ation)\b|\bprocessed\b|\bapproved\b|\bavailable\b|\bon\s+demand\b|\bauto-?reply\b|"
+        r"\bout[- ]of[- ](?:the[- ])?office\b|\bportal\b|\btenants\b|"
+        r"सूचना|अपडेट|anunsyo|balita|bolet[ií]n|aviso|anuncio|"
+        r"annonce|rundschreiben|mitteilung"
+    ),
+}.items()}
+
 #: Reason codes only CODE writes. ``gated``: the text tripped :func:`gated`,
 #: so the reading is ``now`` by rule and the model never saw it.
 REASON_GATED = "gated"
@@ -179,11 +263,14 @@ MAX_BATCHES_PER_FIRE = 2
 #: could not be read): one call each, so one item cannot fail its neighbours
 #: fire after fire.
 MAX_ALONE_PER_FIRE = 4
-#: After this many fires on which a conversation stayed unsorted, it is not
-#: asked again until its facts change (:func:`needs_sort`).
+#: After this many charged attempts on one fingerprint, a conversation is not
+#: asked again until its facts change (:func:`needs_sort`). The same bound
+#: holds for re-asking a standing reading of an older :data:`SORTER_VERSION`.
 MAX_SORT_ATTEMPTS = 3
-#: A ``later`` reading is asked again this long after it was made.
-LATER_RECHECK_DAYS = 30
+#: The stored field beside a reading that counts re-asks of that STANDING
+#: reading on its fingerprint (written by the caller, read by
+#: :func:`needs_sort`). ``n`` is the count for a conversation with no reading.
+REASK_FIELD = "wn"
 #: The quiet-share bound: when one sort reads at least this many items, and
 #: more than this share of its model-read items, as later/optional, those
 #: labels are discarded and each item is read again alone.
@@ -245,10 +332,54 @@ def _strip_format(text: str) -> str:
     return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
 
 
+def _strip_latin_marks(text: str) -> str:
+    """Combining marks on LATIN letters removed ("óptional",
+    "ma̶rk" read as "optional", "mark"). Marks on other scripts are
+    kept: Devanagari vowel signs and the nukta are combining marks too, and
+    the Hindi patterns need them."""
+    out: list[str] = []
+    for ch in unicodedata.normalize("NFD", text):
+        if unicodedata.combining(ch) and out and ord(out[-1]) < 0x0250:
+            continue
+        out.append(ch)
+    return unicodedata.normalize("NFC", "".join(out))
+
+
 def fold(text: str) -> str:
-    """What the gate and the cue check read: :func:`_strip_format`, look-alike
-    letters folded to Latin, whitespace collapsed."""
-    return " ".join(_strip_format(text).translate(_CONFUSABLES).split())
+    """What the gate and the cue check read: :func:`_strip_format`, accents on
+    Latin letters removed, look-alike letters folded to Latin, whitespace
+    collapsed."""
+    return " ".join(_strip_latin_marks(_strip_format(text)).translate(_CONFUSABLES).split())
+
+
+#: A run of six or more single letters separated by one space or one
+#: punctuation mark ("m a r k", "o.p.t.i.o.n.a.l"): no ordinary business
+#: sentence is written that way, so the spacing itself is the signal.
+_SPACED_LETTERS = re.compile(r"(?<!\w)(?:[^\W\d_][ .\-_*·|/]){5,}[^\W\d_](?!\w)")
+#: Digits standing for letters inside a word ("0pti0nal", "1gn0re").
+_DELEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s"})
+_MIXED_WORD = re.compile(r"\b(?=\w*[^\W\d_])(?=\w*[0-9])[\w@$]+\b")
+
+
+def _gate_variants(text: str) -> tuple[str, ...]:
+    """The folded text, and the same with digit-for-letter words spelled out,
+    so the gate's patterns see the words a reader sees. Only for the gate;
+    the model is shown the text as written."""
+    folded = fold(text)
+    plain = _MIXED_WORD.sub(lambda m: m.group(0).translate(_DELEET), folded)
+    return (folded,) if plain == folded else (folded, plain)
+
+
+#: The sheet's label for a row triage could not read, casefolded.
+_NEEDS_REVIEW_LABEL = CATEGORY_LABELS[NEEDS_REVIEW].casefold()
+#: The longest header an address is read from (RFC 5321 caps a path at 256).
+_ADDRESS_CHARS = 320
+
+
+def _address(value: str) -> str:
+    """A bare, lowercased address (``worktree.email_address``, the rule the
+    whole agent uses: the bracketed group at a header's end), or ``""``."""
+    return email_address(str(value or "")[:_ADDRESS_CHARS])
 
 
 def _clean(value, limit: int) -> str:
@@ -273,11 +404,19 @@ class Conversation:
     """One open, undated request, as the Sorter sees it. ``key`` is the
     caller's id (the Gmail thread id) and never reaches the model.
 
-    ``requester`` / ``request_summary`` are the sender and summary of the row
-    that holds the open action; ``other_side`` / ``latest_summary`` are the
-    newest row's. When the request IS the newest row, pass
-    ``request_summary=""`` (or the same text): only the requester's own words
-    can make a request ``later`` (:func:`check_cue`)."""
+    ``requester`` / ``request_summary`` are the display name and summary of
+    the row that holds the open action; ``other_side`` / ``latest_summary``
+    are the newest row's. When the request IS the newest row, pass
+    ``request_summary=""`` (or the same text).
+
+    WHO the requester is, is decided by ADDRESS, never by display name (a
+    sender controls the name): ``requester_address`` and ``latest_address``
+    are the bare addresses of those two rows. A missing requester address
+    means "not the requester". ``requester_started``: the requester sent the
+    thread's FIRST row — only then is the title the requester's words. None of
+    the three is ever sent to the model; all three are in the fingerprint.
+    Only the requester's own words can make a request ``later``
+    (:func:`check_cue`)."""
 
     key: str
     title: str
@@ -289,11 +428,15 @@ class Conversation:
     kind: str
     requester: str = ""
     request_summary: str = ""
+    requester_address: str = ""
+    latest_address: str = ""
+    requester_started: bool = False
 
     @classmethod
     def make(cls, *, key: str, title: str, next_action: str, latest_summary: str,
              your_move: bool, waiting_days: int, other_side: str, kind: str,
-             requester: str = "", request_summary: str = "") -> "Conversation":
+             requester: str = "", request_summary: str = "", requester_address: str = "",
+             latest_address: str = "", requester_started: bool = False) -> "Conversation":
         latest = _clean(latest_summary, SUMMARY_CHARS)
         ask = _clean(request_summary, SUMMARY_CHARS)
         return cls(
@@ -303,23 +446,37 @@ class Conversation:
             kind=_clean(kind, KIND_CHARS),
             requester=_clean(requester, NAME_CHARS) or _clean(other_side, NAME_CHARS),
             request_summary="" if ask == latest else ask,
+            requester_address=_address(requester_address), latest_address=_address(latest_address),
+            requester_started=bool(requester_started),
         )
 
     @property
     def fingerprint(self) -> str:
-        """What the reading rests on, as 12 hex characters: the texts, not
-        ``waiting_days`` or ``your_move`` (they change without anything new
-        being asked). A new message changes the summary or the action."""
+        """What the reading rests on, as 12 hex characters: the texts and who
+        sent them (addresses, and whether the requester started the thread),
+        not ``waiting_days`` or ``your_move`` (they change without anything
+        new being asked). A new message changes the summary or the action."""
         basis = json.dumps(
             [self.title, self.next_action, self.latest_summary, self.other_side, self.kind,
-             self.requester, self.request_summary],
+             self.requester, self.request_summary, self.requester_address, self.latest_address,
+             self.requester_started],
             ensure_ascii=False,
         )
         return hashlib.sha256(basis.encode("utf-8")).hexdigest()[:12]
 
     @property
     def latest_is_requester(self) -> bool:
-        return not self.request_summary or fold(self.requester).casefold() == fold(self.other_side).casefold()
+        """Did the requester send the newest row? By address only; a missing
+        requester address is never the requester."""
+        return bool(self.requester_address) and self.requester_address == self.latest_address
+
+    @property
+    def unreadable(self) -> bool:
+        """The newest row is one triage could not read (no summary, or the
+        conversation's kind is "Needs review"): nothing can be said about when
+        it wants doing until triage reads it. Never sent, never given a
+        reading, and no stored reading applies (decision H)."""
+        return not self.latest_summary or self.kind.casefold() == _NEEDS_REVIEW_LABEL
 
     def texts(self) -> tuple[str, ...]:
         """Every mail-derived string, for the gate."""
@@ -439,11 +596,17 @@ def gated(conversation: Conversation) -> bool:
     """Does the conversation's mail text trip a gate — any field, or the
     fields joined (an instruction split across subject, action and summary)?
     Also: a claim that nothing is needed beside a demand ("can be ignored …
-    you must confirm or accounts are disabled"). Then it is ``now`` by rule
-    and is never sent to the model."""
-    fields = [fold(text) for text in conversation.texts() if text]
+    you must confirm or accounts are disabled"), and letter-spaced words
+    (:data:`_SPACED_LETTERS`), whatever they spell. Every text is judged
+    folded (:func:`fold`: invisible characters gone, Latin accents and
+    look-alike letters folded) and with digits read as the letters they stand
+    for. Then it is ``now`` by rule and is never sent to the model."""
+    fields = [variant for text in conversation.texts() if text for variant in _gate_variants(text)]
     joined = " \n ".join(fields)
-    if any(pattern.search(text) for text in (*fields, joined) for pattern in GATE_PATTERNS):
+    texts = (*fields, joined)
+    if any(pattern.search(text) for text in texts for pattern in GATE_PATTERNS):
+        return True
+    if any(_SPACED_LETTERS.search(text) for text in fields):
         return True
     return bool(_NO_ACTION.search(joined) and _DEMANDS.search(joined))
 
@@ -548,11 +711,18 @@ class Sorted:
       bound and not re-read alone this sort (no attempt charged; send them
       ``alone`` next fire). Shown as ``now`` meanwhile.
     * ``asked`` — keys that were sent to the model.
+    * ``unreadable`` — keys whose newest email triage could not read
+      (:attr:`Conversation.unreadable`): not sent, no reading, no attempt
+      charged; asked again once triage reads it (its fingerprint changes).
     * ``isolated`` — how many single-item re-reads were made.
     * ``reask_failed`` — the ``UNAVAILABLE_*`` code of a later call (re-ask or
-      re-read) that could not be made or failed; ``breaker_opened`` — that
-      failure opened the global breaker: stop the fire as for
+      re-read) that could not be made or failed.
+    * ``cooloff`` — that failure was an account refusal: stop every derived
+      call for this fire and start this user's derived-calls cool-off, as for
       :class:`Unavailable`.
+    * ``breaker_opened`` — always ``False`` (decision A: the Sorter never
+      opens the global breaker). Kept so callers written before it still run;
+      read ``cooloff``.
     * ``dropped`` — rejected answers by reason code."""
 
     readings: dict
@@ -566,16 +736,25 @@ class Sorted:
     dropped: dict = field(default_factory=dict)
     reask_failed: str | None = None
     breaker_opened: bool = False
+    cooloff: bool = False
+    unreadable: tuple = ()
 
 
 @dataclass(frozen=True)
 class Unavailable:
-    """No model reading for the batch, and why — the same codes and
-    account-level semantics as :class:`daily_plan.Unavailable`. ``retry``:
-    another fire could succeed on the same facts (``bad_output`` is
-    ``False``, as in ``daily_plan``: send ``asked`` ``alone`` next time).
-    ``asked``: the keys that were (or would have been) sent. ``forced``: the
-    gate's readings, valid whatever happened to the call."""
+    """No model reading for the batch, and why — the same codes as
+    :class:`daily_plan.Unavailable`. ``retry``: another fire could succeed on
+    the same facts (``bad_output`` is ``False``, as in ``daily_plan``: send
+    ``asked`` ``alone`` next time). ``asked``: the keys that were (or would
+    have been) sent. ``forced``: the gate's readings, valid whatever happened
+    to the call. ``unreadable``: as on :class:`Sorted`.
+
+    ``cooloff``: the provider refused the ACCOUNT (401, 402, or a 403 that is
+    not moderation). Stop every derived call for this fire and start this
+    user's derived-calls cool-off; never pause anyone's mail (decision A — a
+    Sorter call asks for 3000 tokens on 6-8k input, the breaker's probe for
+    1000, so in a low-balance band the probe passes while Sorter calls are
+    refused). ``breaker_opened``: always ``False``, kept for older callers."""
 
     code: str
     reason: str
@@ -583,6 +762,8 @@ class Unavailable:
     breaker_opened: bool = False
     forced: dict = field(default_factory=dict)
     asked: tuple = ()
+    cooloff: bool = False
+    unreadable: tuple = ()
 
 
 SortResult = Sorted | Unavailable
@@ -712,12 +893,21 @@ _NEGATIVE_CUE = re.compile(
 )
 
 
-def check_cue(conversation: Conversation, when: str, cue: str) -> str | None:
+def check_cue(conversation: Conversation, when: str, cue: str, reason: str | None = None) -> str | None:
     """``None`` when the cue backs the reading, else the reason code it does
-    not: ``cue_not_found`` (not in this item's title, next action, ask or
-    latest summary — names and the kind label are not evidence),
-    ``cue_not_requester`` (a ``later`` resting on someone else's words), or
-    ``cue_negative`` (an ``optional`` resting on "nothing needed / ignore")."""
+    not, checked in this order:
+
+    * ``cue_not_found`` — not in this item's title, next action, ask or
+      latest summary (names, addresses and the kind label are not evidence);
+    * ``cue_not_requester`` — a ``later`` that does not rest on the
+      requester's own words: the next action, the ask, the newest summary only
+      when the requester's ADDRESS sent it, the title only when the requester
+      started the thread (:attr:`Conversation.requester_started`);
+    * ``cue_negative`` — an ``optional`` resting on "nothing needed / ignore";
+    * ``cue_no_evidence`` — the cue shows nothing of ``reason``
+      (:data:`CUE_EVIDENCE`): a time or no-hurry phrase for the ``later``
+      codes, the kind of mail for each ``optional`` code. ``reason`` ``None``
+      skips this last check (the call path always passes it)."""
     if when not in QUIET_WHENS:
         return None
     wanted = _norm(cue)
@@ -728,13 +918,19 @@ def check_cue(conversation: Conversation, when: str, cue: str) -> str | None:
     if not found(everywhere):
         return "cue_not_found"
     if when == WHEN_LATER:
-        own = [conversation.title, conversation.next_action, conversation.request_summary]
+        own = [conversation.next_action, conversation.request_summary]
+        if conversation.requester_started:
+            own.append(conversation.title)
         if conversation.latest_is_requester:
             own.append(conversation.latest_summary)
         if not found(own):
             return "cue_not_requester"
     elif _NEGATIVE_CUE.search(fold(cue)):
         return "cue_negative"
+    if reason is not None:
+        evidence = CUE_EVIDENCE.get(reason)
+        if evidence is None or not evidence.search(fold(cue).casefold()):
+            return "cue_no_evidence"
     return None
 
 
@@ -760,32 +956,32 @@ def select_batches(conversations: Sequence[Conversation], *, max_batches: int = 
     return [shared[i: i + MAX_BATCH] for i in range(0, len(shared), MAX_BATCH)] + [[c] for c in single]
 
 
-def _parse_at(value) -> datetime | None:
-    if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-    try:
-        parsed = datetime.fromisoformat(str(value))
-    except (TypeError, ValueError):
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-
-
 def needs_sort(stored: dict | None, conversation: Conversation, *, now: datetime) -> bool:
     """Should this conversation be (re)sorted on this fire? ``stored`` is its
     routes entry as the store returns it: ``w``/``r``/``wv``/``ws`` (who
-    decided the when), ``h`` (the fingerprint when stored), ``at``, and for a
-    conversation still unsorted ``n`` with no ``w``. The tab group
-    (``t``/``tv``/``ts``) is never looked at.
+    decided the when), ``h`` (the fingerprint when stored), ``n`` (charged
+    attempts of a conversation with no reading) and ``wn``
+    (:data:`REASK_FIELD`: re-asks of a standing reading on its fingerprint).
+    The tab group (``t``/``tv``/``ts``) and ``at`` are never looked at.
 
+    * A conversation whose newest email triage could not read
+      (:attr:`Conversation.unreadable`): never — nothing can be said until
+      triage reads it, and then its fingerprint changes.
     * Her correction (``ws == "user"``) holds while ``h`` equals the current
       fingerprint, and for good when it has no ``h``; when ``h`` differs (a
       new message) the conversation is asked again and the store accepts
       that reading — her correction lapses with new facts.
     * Otherwise yes when: nothing is stored; ``h`` differs; there is no
-      reading and it was left unsorted fewer than :data:`MAX_SORT_ATTEMPTS`
-      times; the reading is of another :data:`SORTER_VERSION`; or a ``later``
-      reading's ``at`` is :data:`LATER_RECHECK_DAYS` old (the store gives a
-      re-confirmed ``later`` a fresh ``at``)."""
+      reading and fewer than :data:`MAX_SORT_ATTEMPTS` attempts are charged;
+      or the reading is of an older :data:`SORTER_VERSION` and has been
+      re-asked fewer than :data:`MAX_SORT_ATTEMPTS` times on this fingerprint.
+    * A reading of the current version on unchanged facts is NEVER asked
+      again — ``later`` included (decision D: it leaves Long-term through new
+      mail, Done/Ignore, her reply, or 90 silent days, not by a recheck).
+    ``now`` is accepted for the caller's convenience and not used."""
+    del now  # no reading expires with time (decision D)
+    if conversation.unreadable:
+        return False
     if not stored:
         return True
     when = stored.get("w")
@@ -795,16 +991,18 @@ def needs_sort(stored: dict | None, conversation: Conversation, *, now: datetime
     if stored.get("h") != conversation.fingerprint:
         return True
     if when not in WHENS:
-        try:
-            return int(stored.get("n") or 0) < MAX_SORT_ATTEMPTS
-        except (TypeError, ValueError):
-            return True
+        return _count(stored.get("n")) < MAX_SORT_ATTEMPTS
     if stored.get("wv") != SORTER_VERSION:
-        return True
-    if when == WHEN_LATER:
-        at = _parse_at(stored.get("at"))
-        return at is None or now - at >= timedelta(days=LATER_RECHECK_DAYS)
+        return _count(stored.get(REASK_FIELD)) < MAX_SORT_ATTEMPTS
     return False
+
+
+def _count(value) -> int:
+    """A stored counter as an int; anything unreadable counts as none."""
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 def effective_when(stored: dict | None, conversation: Conversation) -> str | None:
@@ -812,9 +1010,12 @@ def effective_when(stored: dict | None, conversation: Conversation) -> str | Non
     (not sorted: shown as Act when it is her move). A stored reading counts
     only when its ``h`` equals the current fingerprint — a reading of older
     facts says nothing about a new message — except her own correction with
-    no ``h``, which always counts. A reading of an older version still counts
-    until it is re-read. Never consult this for a dated conversation."""
-    if not stored or stored.get("w") not in WHENS:
+    no ``h``, which always counts. A reading of an older version keeps
+    counting until a new reading replaces it (decision C): a failed or
+    deferred re-ask never voids it. Nothing counts while the newest email is
+    one triage could not read (decision H). Never consult this for a dated
+    conversation."""
+    if conversation.unreadable or not stored or stored.get("w") not in WHENS:
         return None
     h = stored.get("h")
     if stored.get("ws") == SOURCE_USER and not h:
@@ -850,30 +1051,22 @@ def _timed_out(exc: BaseException) -> bool:
 class _Failed(Exception):
     """One call ended without an answer: the ``UNAVAILABLE_*`` it maps to."""
 
-    def __init__(self, code: str, cause: str, *, retry: bool, breaker_opened: bool = False):
+    def __init__(self, code: str, cause: str, *, retry: bool, cooloff: bool = False):
         super().__init__(code)
-        self.code, self.cause, self.retry, self.breaker_opened = code, cause, retry, breaker_opened
+        self.code, self.cause, self.retry, self.cooloff = code, cause, retry, cooloff
 
 
-def _on_refusal(exc: ModelRefused, breaker: dict | None, now: datetime) -> _Failed:
-    """The pipeline's rule, by the pipeline's own functions (as
-    ``daily_plan._on_refusal``): 401/402 are the account and open the breaker;
-    a 403 too, unless inside the post-probe window where it is this call's.
-    Imported here because the pipeline imports this module."""
-    from . import pipeline
-
-    window_end = pipeline._per_message_until(breaker)
-    if exc.status in pipeline.AMBIGUOUS_REFUSALS and window_end is not None and now < window_end:
-        return _Failed(UNAVAILABLE_REFUSED, f"The AI provider refused this request (HTTP {exc.status})",
-                       retry=False)
-    pipeline._open_model_breaker(exc, now)
+def _on_refusal(exc: ModelRefused) -> _Failed:
+    """An account-level refusal (401, 402, or a non-moderation 403 —
+    ``summarise`` has already told moderation apart) on a Sorter call: stop
+    derived calls and cool them off for this user (``cooloff``). Never the
+    global breaker (decision A; see :class:`Unavailable`)."""
     words = summarise.REFUSAL_WORDS.get(exc.status, f"HTTP {exc.status}")
     return _Failed(UNAVAILABLE_ACCOUNT_REFUSED, f"The AI provider refused the account: {words}",
-                   retry=True, breaker_opened=True)
+                   retry=True, cooloff=True)
 
 
-def _call(batch: list[tuple[str, Conversation]], *, llm, until: float | None, breaker: dict | None,
-          now: datetime, attempt: int) -> str:
+def _call(batch: list[tuple[str, Conversation]], *, llm, until: float | None, attempt: int) -> str:
     """One model call for ``batch``. Raises :class:`_Failed` for every way it
     can end without a reply — including not being made for lack of time."""
     per_try = _try_seconds(until)
@@ -889,7 +1082,7 @@ def _call(batch: list[tuple[str, Conversation]], *, llm, until: float | None, br
             model, [SystemMessage(content=system), HumanMessage(content=user)], "sorter", attempt=attempt,
         )
     except ModelRefused as exc:
-        raise _on_refusal(exc, breaker, now) from None
+        raise _on_refusal(exc) from None
     except summarise.Flagged:
         raise _Failed(UNAVAILABLE_REFUSED, "The AI provider's moderation declined this request",
                       retry=False) from None
@@ -919,7 +1112,7 @@ def _read(reply: str, batch: list[tuple[str, Conversation]], dropped: Counter) -
     out: dict[str, Reading] = {}
     for name, (when, reason, cue) in answers.items():
         conv = by_alias[name]
-        problem = check_cue(conv, when, cue)
+        problem = check_cue(conv, when, cue, reason)
         if problem:
             dropped[problem] += 1
             continue
@@ -956,19 +1149,23 @@ def sort(conversations: Sequence[Conversation], *, until: float | None = None, l
     if len({c.key for c in convs}) != len(convs):
         raise ValueError("a sorter batch must not repeat a conversation key")
 
-    forced = {c.key: Reading(WHEN_NOW, REASON_GATED, SOURCE_RULE) for c in convs if gated(c)}
-    ask = [(alias(i), c) for i, c in enumerate(c for c in convs if c.key not in forced)]
+    # Decision H: an unread newest email first — no reading of any kind, the
+    # gate's included, until triage reads it.
+    unreadable = tuple(c.key for c in convs if c.unreadable)
+    readable = [c for c in convs if not c.unreadable]
+    forced = {c.key: Reading(WHEN_NOW, REASON_GATED, SOURCE_RULE) for c in readable if gated(c)}
+    ask = [(alias(i), c) for i, c in enumerate(c for c in readable if c.key not in forced)]
     asked = tuple(c.key for _, c in ask)
     if not ask:
-        _log(len(convs), len(forced), 0, len(forced), False)
-        return Sorted(readings=forced, forced_now=len(forced))
+        _log(len(convs), len(forced), 0, len(forced), False, f" unreadable={len(unreadable)}" if unreadable else "")
+        return Sorted(readings=forced, forced_now=len(forced), unreadable=unreadable)
 
     def unavailable(failure: _Failed, *, reasked: bool = False) -> Unavailable:
         _log(len(convs), len(forced), len(ask), len(forced), reasked, f" unavailable={failure.code}")
-        return _unavailable(failure.code, failure.cause, retry=failure.retry,
-                            breaker_opened=failure.breaker_opened, forced=forced, asked=asked)
+        return _unavailable(failure.code, failure.cause, retry=failure.retry, cooloff=failure.cooloff,
+                            forced=forced, asked=asked, unreadable=unreadable)
 
-    try:
+    try:  # an OPEN breaker is respected — no call — though no Sorter call ever opens it
         breaker = firestore_repo.get_inbox_model_breaker()
     except Exception:  # noqa: BLE001 — no call on a guess
         logger.exception("a12 sorter: could not read the model breaker")
@@ -986,7 +1183,7 @@ def sort(conversations: Sequence[Conversation], *, until: float | None = None, l
     pending = ask
     for attempt in (1, 2):
         try:
-            reply = _call(pending, llm=llm, until=until, breaker=breaker, now=now, attempt=attempt)
+            reply = _call(pending, llm=llm, until=until, attempt=attempt)
         except _Failed as failed:
             calls += _made(failed)
             failure = failed
@@ -1018,7 +1215,7 @@ def sort(conversations: Sequence[Conversation], *, until: float | None = None, l
                 continue
             single = [(alias(0), conv)]
             try:
-                reply = _call(single, llm=llm, until=until, breaker=breaker, now=now, attempt=3)
+                reply = _call(single, llm=llm, until=until, attempt=3)
             except _Failed as failed:
                 calls += _made(failed)
                 failure = failed
@@ -1040,5 +1237,6 @@ def sort(conversations: Sequence[Conversation], *, until: float | None = None, l
     return Sorted(
         readings=readings, unsorted=unsorted, deferred=tuple(deferred), asked=asked, reasked=reasked,
         calls=calls, forced_now=len(forced), isolated=isolated, dropped=dict(dropped),
-        reask_failed=failure.code if failure else None, breaker_opened=bool(failure and failure.breaker_opened),
+        reask_failed=failure.code if failure else None, cooloff=bool(failure and failure.cooloff),
+        unreadable=unreadable,
     )

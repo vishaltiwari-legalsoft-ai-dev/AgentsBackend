@@ -45,12 +45,14 @@ both of the last two cases "nothing needs you" would be a false all-clear.
 
 **The model breaker is the triage's.** The call goes through the same
 builder and the same failure rules as the triage (:func:`summarise.build_fast_llm`,
-:func:`summarise.call_model`). An open global breaker means no call. A
-401/402 — and a 403 outside the window the pipeline reads as one call's —
-opens the breaker for every inbox through the pipeline's own
-:func:`pipeline._open_model_breaker`, as a triage refusal does. Anything else
-(timeout, 429, 5xx, moderation, another 4xx, an unreadable reply) is this
-call's alone and touches nothing else.
+:func:`summarise.call_model`). An open global breaker means no call. But
+the plan never OPENS it (decision A, 2026-12-08): a 401, 402 or
+non-moderation 403 is :class:`Unavailable` with ``cooloff`` — the caller
+stops this user's derived calls and cools them off — because the plan's
+request is larger than the breaker's probe, and a derived refusal must not
+pause every user's mail. Triage's own calls decide the account's state.
+Anything else (timeout, 429, 5xx, moderation, another 4xx, an unreadable
+reply) is this call's alone and touches nothing else.
 """
 
 from __future__ import annotations
@@ -542,14 +544,25 @@ class Empty:
 class Unavailable:
     """No plan, and why. ``reason`` is one short sentence safe to show her;
     ``code`` is one of the ``UNAVAILABLE_*`` codes; ``retry`` says whether
-    another try later today could succeed on the same facts;
-    ``breaker_opened`` that this call opened the global model breaker."""
+    another try later today could succeed on the same facts.
+
+    ``cooloff``: the provider refused the ACCOUNT on this call (401, 402, or
+    a 403 that is not moderation). The caller stops every derived call (plan,
+    Sorter, Profiler) for this fire and starts this user's derived-calls
+    cool-off. Decision A, 2026-12-08: a derived call never opens the global
+    model breaker — its request is larger than the breaker's probe, so in a
+    low-balance band the probe passes and every derived 402 would pause every
+    user's mail again. Triage's own calls decide the account's state.
+
+    ``breaker_opened`` is kept for callers written before decision A and is
+    always ``False``: nothing here opens the global breaker any more."""
 
     code: str
     reason: str
     retry: bool
     breaker_opened: bool = False
     dropped: dict = field(default_factory=dict)
+    cooloff: bool = False
 
 
 PlanResult = Ok | Empty | Unavailable
@@ -858,25 +871,16 @@ def _timed_out(exc: BaseException) -> bool:
     return isinstance(cause, (openai.APITimeoutError, TimeoutError))
 
 
-def _on_refusal(exc: ModelRefused, breaker: dict | None, now: datetime) -> Unavailable:
-    """The pipeline's rule, applied by the pipeline's own functions: 401/402
-    are the account and open the breaker; a 403 is the account too, unless it
-    falls inside the window after a passing probe in which the pipeline reads
-    a 403 as one call's. Imported here, not at the top, because the pipeline
-    imports this module."""
-    from . import pipeline
-
-    window_end = pipeline._per_message_until(breaker)
+def _on_refusal(exc: ModelRefused) -> Unavailable:
+    """An account-level refusal (401, 402, or a non-moderation 403 —
+    ``summarise`` has already told moderation apart) on a DERIVED call: this
+    user's derived calls stop and cool off (``cooloff``); the global model
+    breaker is never opened from here (decision A, see :class:`Unavailable`).
+    ``retry``: once the cool-off is over."""
     words = summarise.REFUSAL_WORDS.get(exc.status, f"HTTP {exc.status}")
-    if exc.status in pipeline.AMBIGUOUS_REFUSALS and window_end is not None and now < window_end:
-        return _unavailable(
-            UNAVAILABLE_REFUSED, f"The AI provider refused this request (HTTP {exc.status})",
-            retry=False,
-        )
-    pipeline._open_model_breaker(exc, now)
     return _unavailable(
         UNAVAILABLE_ACCOUNT_REFUSED, f"The AI provider refused the account: {words}",
-        retry=True, breaker_opened=True,
+        retry=True, cooloff=True,
     )
 
 
@@ -965,7 +969,7 @@ def generate(candidates: Candidates, *, llm=None, now: datetime | None = None) -
         try:
             reply = summarise.call_model(model, conversation, "daily_plan", attempt=attempt)
         except ModelRefused as exc:
-            return _on_refusal(exc, breaker, now)
+            return _on_refusal(exc)
         except summarise.Flagged:
             return _unavailable(
                 UNAVAILABLE_REFUSED, "The AI provider's moderation declined this request", retry=False,

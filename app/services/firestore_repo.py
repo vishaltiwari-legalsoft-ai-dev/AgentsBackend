@@ -2649,12 +2649,22 @@ def save_inbox_thread_index(
 #
 # One shard document:
 #   {user_id, shard, v, epoch, updated_at, expire_at,
-#    routes: {thread_id: {w, r, wv, ws, t, tv, ts, at, seen, h, n}}}
+#    routes: {thread_id: {w, r, wv, ws, t, tv, ts, at, seen, h, n, wn}}}
 # The when group — what the Sorter, a rule or she decided:
 #   w     "now" | "later" | "optional"; null while not sorted yet
 #   r     the reason code that came with ``w`` (the Sorter's enum), or null
 #   wv    the version of whatever decided ``w`` (int or short text), or null
 #   n     how many fires the model left it out — only while there is no ``w``
+#   wn    how many RE-ASKS of the reading that stands (``w``) have been
+#         charged — only beside a ``w``, and never on her own correction. A
+#         re-ask that fails or is deferred never displaces the reading: the
+#         caller sends the same reading again with ``wn`` raised (or, for a
+#         deferral, with ``wn`` as it was, 0 at first — the mark that says
+#         "ask this one alone"). A new reading is a when-group write without
+#         ``wn`` and so clears it, as does anything written for new facts
+#         (another ``h``). ``sorter.needs_sort`` stops re-asking a standing
+#         reading at ``MAX_SORT_ATTEMPTS`` of them. The name is the
+#         Sorter's (``sorter.REASK_FIELD``), pinned by a test.
 #   ws    who decided the group: "model" | "rule" | "user" (a correction)
 #   at    when the group was decided (UTC, seconds)
 #   h     12-hex fingerprint of the conversation's texts at that moment
@@ -2672,9 +2682,12 @@ def save_inbox_thread_index(
 # nothing. A named group needs a decider: its own ``ws``/``ts``, or ``s`` as
 # shorthand for every group the write names (what
 # ``sorter.Reading.as_route()`` gives). A group the write does not name is
-# carried over whole; a when-group write replaces ``w r wv n ws at h``
+# carried over whole; a when-group write replaces ``w r wv n wn ws at h``
 # together, so ``n`` and ``w`` never coexist and a write without ``h``
-# leaves none. ``seen`` is required on every write.
+# leaves none. ``seen`` is required on every write. A when decision of HERS
+# (``ws``/``s`` = ``user`` with a ``w``) must carry ``h``: a correction with
+# no fingerprint would pin the conversation for good, whatever mail came
+# after it, and is refused (``user_without_h``).
 #
 # Access patterns — the only ones:
 #   * read:    get_all of the user's 32 shard ids (32 reads, no query)
@@ -2706,7 +2719,11 @@ def save_inbox_thread_index(
 # A shard counts only with ``v`` == :data:`INBOX_ROUTES_VERSION`, the
 # caller's ``epoch`` (the connection's ``gmail.connected_at``) and the
 # caller's ``user_id``. A shard of an older epoch is started afresh by the
-# next write; one of a newer ``v`` is neither read nor written.
+# next write; one of a newer ``v`` is neither read nor written. A shard whose
+# ``routes`` is not a map (no write here produces one) is read as EMPTY,
+# with a warning carrying the code ``routes_not_a_map`` — one damaged shard
+# must not make every read of the user's routes fail — and the next write to
+# it puts a map back.
 #
 # Every shard written carries ``expire_at``, a Timestamp: the write time plus
 # :data:`INBOX_ROUTES_TTL_DAYS`, for a Firestore TTL policy that removes the
@@ -2733,10 +2750,10 @@ ROUTE_WHEN = (ROUTE_WHEN_NOW, ROUTE_WHEN_LATER, ROUTE_WHEN_OPTIONAL)
 ROUTE_BY_MODEL, ROUTE_BY_RULE, ROUTE_BY_USER = "model", "rule", "user"
 ROUTE_BY = (ROUTE_BY_MODEL, ROUTE_BY_RULE, ROUTE_BY_USER)
 #: What a read returns for every entry (absent ones as ``None``).
-_ROUTE_FIELDS = ("w", "r", "wv", "ws", "t", "tv", "ts", "at", "seen", "h", "n")
+_ROUTE_FIELDS = ("w", "r", "wv", "ws", "t", "tv", "ts", "at", "seen", "h", "n", "wn")
 #: What a write may carry: the stored fields, plus ``s`` (decider shorthand).
 _ROUTE_WRITE_FIELDS = frozenset(_ROUTE_FIELDS) | {"s"}
-_ROUTE_WHEN_GROUP = ("w", "r", "wv", "n", "ws", "at", "h")
+_ROUTE_WHEN_GROUP = ("w", "r", "wv", "n", "wn", "ws", "at", "h")
 _ROUTE_TAB_GROUP = ("t", "tv", "ts")
 _ROUTE_THREAD_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _ROUTE_REASON = re.compile(r"[a-z0-9_]{1,32}")
@@ -2821,9 +2838,16 @@ def _route_clean(
             if not _route_version_ok(given.get("wv")):
                 return None, "bad_version"
             clean.update(w=given["w"], r=reason, wv=given.get("wv"))
+            if "wn" in given:
+                reasks = given["wn"]
+                if decider == ROUTE_BY_USER:
+                    return None, "wn_by_user"
+                if not (isinstance(reasks, int) and not isinstance(reasks, bool) and 0 <= reasks <= _ROUTE_N_MAX):
+                    return None, "bad_wn"
+                clean["wn"] = reasks
         else:
             count = given["n"]
-            if "r" in given or "wv" in given:
+            if "r" in given or "wv" in given or "wn" in given:
                 return None, "when_field_without_w"
             if decider == ROUTE_BY_USER:
                 return None, "n_by_user"
@@ -2831,7 +2855,7 @@ def _route_clean(
                 return None, "bad_n"
             clean["n"] = count
         clean["ws"] = decider
-    elif any(field in given for field in ("r", "wv", "ws")):
+    elif any(field in given for field in ("r", "wv", "ws", "wn")):
         return None, "when_field_without_w"
     if names_tab:
         decider, problem = _route_decider(given, "ts")
@@ -2849,6 +2873,8 @@ def _route_clean(
         if not (isinstance(given["h"], str) and _ROUTE_FINGERPRINT.fullmatch(given["h"])):
             return None, "bad_fingerprint"
         clean["h"] = given["h"]
+    if clean.get("ws") == ROUTE_BY_USER and "w" in clean and "h" not in clean:
+        return None, "user_without_h"
     seen = _route_moment(given.get("seen"))
     if seen is None:
         return None, "bad_seen"
@@ -3017,6 +3043,10 @@ def inbox_routes_shard_written(
         return None, 0
     ours = _route_shard_is_ours(doc, user_id, epoch)
     current = (doc or {}).get("routes") or {} if ours else {}
+    if not isinstance(current, dict):
+        logger.warning(
+            "a12 routes: code=routes_not_a_map shard=%02d user=%s; written afresh", shard, user_id[:12])
+        current = {}
     routes, stored = inbox_routes_merged(current, incoming, now=now)
     if (ours and routes == current) or (not doc and not routes):
         return None, stored
@@ -3031,22 +3061,31 @@ def inbox_routes_from_shards(
     shards: dict[int, Optional[dict[str, Any]]], user_id: str, *, epoch: str, now: datetime,
 ) -> dict[str, dict[str, Any]]:
     """``{thread_id: entry}`` from the shards as read, every entry with all
-    eleven fields (absent ones as ``None``). Only shards that are ours
+    twelve fields (absent ones as ``None``). Only shards that are ours
     (version, owner, epoch) count; conversations silent past the keep
     window are left out. Pure."""
     floor = now - timedelta(days=INBOX_ROUTES_KEEP_DAYS)
     out: dict[str, dict[str, Any]] = {}
     newer = 0
+    damaged: list[int] = []
     for shard in range(INBOX_ROUTES_SHARDS):
         doc = shards.get(shard)
         if _route_shard_is_newer(doc):
             newer += 1
         if not _route_shard_is_ours(doc, user_id, epoch):
             continue
-        for thread_id, entry in ((doc or {}).get("routes") or {}).items():
+        routes = (doc or {}).get("routes") or {}
+        if not isinstance(routes, dict):
+            damaged.append(shard)
+            continue
+        for thread_id, entry in routes.items():
             if _route_silent(entry, floor) or inbox_route_shard(thread_id) != shard:
                 continue
             out[thread_id] = {field: entry.get(field) for field in _ROUTE_FIELDS}
+    if damaged:
+        logger.warning(
+            "a12 routes: code=routes_not_a_map shards=%s user=%s; read as empty",
+            ",".join(f"{shard:02d}" for shard in damaged), user_id[:12])
     if newer:
         logger.warning("a12 routes: %d shard(s) of user %s are from a newer version; not read",
                        newer, user_id[:12])

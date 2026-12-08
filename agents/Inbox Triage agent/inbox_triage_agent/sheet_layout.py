@@ -268,6 +268,37 @@ FOCUS_DELETED_NOTE = 'You deleted the "{title}" tab, so the agent stopped updati
 FOCUS_FAILED_NOTE = 'The agent could not update your "{title}" tab.'
 FOCUS_FAILED_SINCE = " It shows what was true on {when}."
 
+#: The second focus tab (S2): what is asked of her and is not for the next
+#: three days — a due date further out, or no date and read as "later".
+FOCUS_LONG_TAB = "Long-term"
+#: "When" on it. A due date 4 to 13 days out uses :data:`FOCUS_WHEN_IN`; from
+#: {week_days} days it is whole weeks, from {month_days} whole months of 30.
+#: All begin with :data:`FOCUS_IN_PREFIX`, so the one green rule colours them.
+FOCUS_WEEKS_FROM_DAYS, FOCUS_MONTHS_FROM_DAYS = 14, 60
+FOCUS_WHEN_IN_WEEKS = FOCUS_IN_PREFIX + "{weeks} weeks"
+FOCUS_WHEN_IN_MONTHS = FOCUS_IN_PREFIX + "{months} months"
+#: No date, and the Sorter read the request as "later". Never coloured.
+FOCUS_WHEN_NO_DATE = "No date"
+#: Row 1. {count} carries thousands separators; {days} is ``ACT_WITHIN_DAYS``.
+FOCUS_LONG_STORY_ONE = "1 conversation to plan for. It is not due in the next {days} days."
+FOCUS_LONG_STORY_MANY = "{count} conversations to plan for. None is due in the next {days} days."
+FOCUS_LONG_STORY_NONE = "Nothing further out right now."
+#: Row 2. {act} is :data:`FOCUS_ACT_TAB`. As on the Act tab the words follow
+#: the rule exactly: a dated row leaves when she marks it, and only a row with
+#: no date also leaves when she replies.
+FOCUS_LONG_MOVES = 'A row moves to "{act}" on its own when its date is {days} days away.'
+FOCUS_LONG_HOW = (
+    FOCUS_LONG_MOVES + " To clear one, set its Status to Done or Ignore on the Inbox tab. "
+    "Rows with no date also clear when you reply."
+)
+FOCUS_LONG_HOW_EMPTY = "Requests with a date more than {days} days away appear here on their own."
+FOCUS_READING_PREFIX = "Still reading your last 90 days, so more will appear. "
+#: The footer line under a tab that shows a "No date" row.
+FOCUS_LONG_NO_DATE_NOTE = (
+    '"No date" means the email named no deadline and read as "when you can". '
+    "The agent can be wrong, so check anything that matters."
+)
+
 
 def _whole(col: int) -> str:
     letter = column_letter(col)
