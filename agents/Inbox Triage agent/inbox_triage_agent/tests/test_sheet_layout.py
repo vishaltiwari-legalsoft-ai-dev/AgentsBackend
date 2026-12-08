@@ -2468,7 +2468,7 @@ def test_when_and_next_action_say_how_each_kind_of_row_stands():
     assert wk.action_text(dated_no_action, due(dated_no_action, local=WK_NOW)) == sl.FOCUS_NO_ACTION
     assert wk.action_text(mine, None) == "Send the shortlist."
     overdue_reply = _conv("or", status=wt.STATUS_OVERDUE_REPLY)
-    assert [wk.status_text(p) for p in (mine, overdue_reply, chase, theirs)] == [
+    assert [wk.status_text(p, due(p, local=WK_NOW)) for p in (mine, overdue_reply, chase, theirs)] == [
         "Your move", "Overdue reply", "Chasing", "Waiting on them"]
     assert sl.WORK_STATUS_YOUR_MOVE == "Your move"
 
@@ -2493,8 +2493,46 @@ def test_rows_are_her_move_by_date_then_longest_wait_then_chasing_then_waiting_o
         "late-5", "late-1", "today", "soon", "mine-old", "mine-new",
         "chase-old", "chase-new", "theirs-old", "theirs-dated", "theirs-new",
         "fyi-new", "fyi-old"]
-    assert built.counts() == {"open": 13, "your_move": 8, "new_24h": 3, "overdue": 3}, \
-        "your move by status (Waiting on us / Overdue reply), new by the newest email she did not send"
+    assert built.counts() == {"open": 13, "your_move": 6, "new_24h": 3, "overdue": 3}, \
+        "need you: her move AND it asks (the two FYI rows do not); new: the newest email she did not send"
+
+
+def test_a_row_that_would_be_her_move_but_asks_nothing_says_nothing_asked_sits_last_and_does_not_need_her():
+    """S7 5.3 item 2, on work tabs: no open action, no usable due date, not
+    "Needs review" -> "Overdue reply" or "Your move" becomes "Nothing asked",
+    with "FYI" and the quiet sentence, in the asks-nothing tier at the
+    bottom, and not one of the "need you". Before this, all six her-move
+    rows below were counted ("8 open ... 6 need you"); "Chasing" and
+    "Waiting on them" keep their words."""
+    q_or = _conv("q-or", "Thank you", status=wt.STATUS_OVERDUE_REPLY, action="", hours_ago=5)
+    q_us = _conv("q-us", "Revised layout", action="", hours_ago=2)
+    mine = _conv("mine", "Shortlist", hours_ago=50)
+    late_reply = _conv("or", "Invoice", status=wt.STATUS_OVERDUE_REPLY, hours_ago=80)     # asks: an action
+    dated = _conv("dated", "Court date", action="", due=1)                                  # asks: a due date
+    review = _dc.replace(_conv("review", "Unreadable", status=wt.STATUS_OVERDUE_REPLY, action="", hours_ago=70),
+                         type_label=sl.CATEGORY_LABELS[sl_triage.NEEDS_REVIEW])                # asks: open it
+    theirs = _conv("theirs", "Offer letter", status=wt.STATUS_WAITING_ON_THEM, action="", hours_ago=30)
+    chase = _conv("chase", "Form", status=wt.STATUS_CHASING, action="", hours_ago=40)
+    built = wk.view([q_or, q_us, mine, late_reply, dated, review, theirs, chase], local=WK_NOW)
+    grid = wk.content(built, local=WK_NOW, reading=False, by_words=True, tab="Hiring")
+    body = grid[3:3 + len(built.shown)]
+    rows = {row[2]: row for row in body}
+    assert [row[2] for row in body] == [
+        "Court date", "Invoice", "Unreadable", "Shortlist", "Form", "Offer letter", "Revised layout", "Thank you"]
+    when, action, status = (sl.WORK_HEADERS.index(name) for name in ("When", "Next action", "Status"))
+    asking = ("Court date", "Invoice", "Unreadable", "Shortlist", "Form", "Offer letter")
+    assert [rows[t][status] for t in asking] == [
+        "Your move", "Overdue reply", "Overdue reply", "Your move", "Chasing", "Waiting on them"]
+    for title in ("Revised layout", "Thank you"):
+        assert rows[title][status] == sl.STATUS_NOTHING_ASKED == "Nothing asked"
+        assert (rows[title][when], rows[title][action]) == (sl.WORK_WHEN_FYI, sl.WORK_ACTION_FYI)
+    assert rows["Unreadable"][when].startswith("Waiting ") and rows["Unreadable"][action] == sl.FOCUS_NO_ACTION, \
+        "a row the agent could not read asks her to open it"
+    assert built.your_move == 4 and grid[0][0] == "8 open conversations in Hiring. 4 need you."
+    assert built.counts()["your_move"] == 4, "the panel's count and the record say the same"
+    quiet = wk.view([q_or, q_us], local=WK_NOW)
+    assert wk.content(quiet, local=WK_NOW, reading=False, by_words=True, tab="Hiring")[0][0] == \
+        "2 open conversations in Hiring. None needs you right now."
 
 
 def test_new_in_24_hours_is_the_newest_email_she_did_not_send():

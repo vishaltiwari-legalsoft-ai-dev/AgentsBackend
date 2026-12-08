@@ -56,7 +56,7 @@ from .profile import (
     keyword_matches, sender_domain,
 )
 from .sheet_layout import (
-    FOCUS_ACT_TAB, FOCUS_FIRST_ROW, FOCUS_HEADER_ROW, FOCUS_LONG_TAB, FOCUS_MORE, FOCUS_NO_ACTION,
+    CATEGORY_LABELS, STATUS_NOTHING_ASKED, FOCUS_ACT_TAB, FOCUS_FIRST_ROW, FOCUS_HEADER_ROW, FOCUS_LONG_TAB, FOCUS_MORE, FOCUS_NO_ACTION,
     FOCUS_PENDING_HOW, FOCUS_PENDING_STORY, FOCUS_PROTECTION_NOTE,
     FOCUS_READING_PREFIX, FOCUS_SHOWING_FIRST, WORK_ACTION_FYI, WORK_CHASE_HINT,
     WORK_COLUMN_WRAPS, WORK_GRID_ROWS, WORK_HEADERS, WORK_HOW, WORK_HOW_EMPTY, WORK_MARKER_PREFIX,
@@ -65,6 +65,7 @@ from .sheet_layout import (
     WORK_STORY_NONE_READING, WORK_STORY_ONE_NEEDS, WORK_STORY_ONE_NOT, WORK_WHEN_FYI, WORK_WHEN_SENT_MANY,
     WORK_WHEN_SENT_ONE, WORK_WHEN_SENT_TODAY,
 )
+from .triage import NEEDS_REVIEW
 from .worktree import (
     STATUS_CHASING, STATUS_OVERDUE_REPLY, STATUS_WAITING_ON_THEM, STATUS_WAITING_ON_US,
     YOUR_MOVE_STATUSES, Process,
@@ -435,9 +436,28 @@ def route(processes, rules: list[Rule], *, own_domain: str) -> dict[str, str | N
 # What a tab shows
 # --------------------------------------------------------------------------- #
 
+def needs_review(process: Process) -> bool:
+    """Is it of the kind the agent could not read ("Needs review")? Such a
+    row asks her to open it, whatever else it says."""
+    return process.type_label == CATEGORY_LABELS[NEEDS_REVIEW]
+
+
+def asks(process: Process, due) -> bool:
+    """Does the row ask her something — an open action, a usable due date
+    (``due``, :func:`worktree.focus_due`), or "Needs review"? (S7 5.3 item 2.)"""
+    return bool(worktree.open_action(process)) or due is not None or needs_review(process)
+
+
 def hers(process: Process) -> bool:
-    """Is it her move AND does it ask her something? The "Waiting N days" rows."""
-    return process.status in YOUR_MOVE_STATUSES and bool(worktree.open_action(process))
+    """Is it her move AND does it ask her something undated? The "Waiting N
+    days" rows."""
+    return process.status in YOUR_MOVE_STATUSES and asks(process, None)
+
+
+def nothing_asked(process: Process, due) -> bool:
+    """Would it be her move, yet it asks her nothing? Shown as "Nothing
+    asked": muted, at the bottom, and not one that needs her."""
+    return process.status in YOUR_MOVE_STATUSES and not asks(process, due)
 
 
 def theirs(process: Process) -> bool:
@@ -471,19 +491,23 @@ def when_text(process: Process, local: datetime) -> str:
 def action_text(process: Process, due) -> str:
     """ "Next action": on a row that waits on them, what that means for her
     (S7 5.5) — never an older row's ask, never Act's "Open the email";
-    otherwise the open action, Act's line for a dated row without one, or
-    "Nothing is asked of you."."""
+    otherwise the open action, Act's line for a row that asks without one
+    (dated, or "Needs review"), or "Nothing is asked of you."."""
     if theirs(process):
         return WORK_CHASE_HINT if process.status == STATUS_CHASING else WORK_NOTHING_FOR_YOU
     action = worktree.open_action(process)
     if action:
         return action
-    return FOCUS_NO_ACTION if due is not None else WORK_ACTION_FYI
+    return FOCUS_NO_ACTION if due is not None or needs_review(process) else WORK_ACTION_FYI
 
 
-def status_text(process: Process) -> str:
-    """ "Status": "Your move" for the Worktree's "Waiting on us"; the other
-    three as the Worktree says them."""
+def status_text(process: Process, due) -> str:
+    """ "Status": "Nothing asked" on a row that would be her move but asks
+    her nothing (:func:`nothing_asked`); else "Your move" for the
+    Worktree's "Waiting on us"; "Overdue reply", "Chasing" and "Waiting on
+    them" as the Worktree says them."""
+    if nothing_asked(process, due):
+        return STATUS_NOTHING_ASKED
     return WORK_STATUS_YOUR_MOVE if process.status == STATUS_WAITING_ON_US else process.status
 
 
@@ -509,12 +533,12 @@ def _longest_wait_first(process: Process) -> tuple:
 def order_key(process: Process, due) -> tuple:
     """Her move first: dated rows by date (overdue leads), then undated ones
     longest wait first. Then their move: "Chasing" before "Waiting on
-    them", each longest wait first, whatever date they carry. Then the rest,
-    newest first. The same tie-breakers as every other tab, so the same
-    facts are the same rows."""
+    them", each longest wait first, whatever date they carry. Then the rest
+    — "Nothing asked" among them — newest first. The same tie-breakers as
+    every other tab, so the same facts are the same rows."""
     if theirs(process):
         return (2 if process.status == STATUS_CHASING else 3, 0, *_longest_wait_first(process))
-    if process.status in YOUR_MOVE_STATUSES and (due is not None or hers(process)):
+    if process.status in YOUR_MOVE_STATUSES and asks(process, due):
         if due is not None:
             return (0, due.toordinal(), 0, 0.0, process.title.lower(), process.thread_id)
         return (1, 0, *_longest_wait_first(process))
@@ -546,7 +570,9 @@ def view(processes: list[Process], *, local: datetime) -> WorkView:
     return WorkView(
         shown=[process for process, _due in ordered[:WORK_MAX_ROWS]], total=len(ordered),
         overdue=sum(1 for _process, due in dated if due is not None and due < today),
-        your_move=sum(1 for process, _due in dated if process.status in YOUR_MOVE_STATUSES),
+        # "Need you": her move AND it asks her something. A "Nothing asked"
+        # row is not counted (the story, the panel's count, the record).
+        your_move=sum(1 for process, due in dated if process.status in YOUR_MOVE_STATUSES and asks(process, due)),
         new_24h=sum(1 for process, _due in dated if worktree.new_lately(process, local=local)),
     )
 
@@ -595,7 +621,7 @@ def content(
             "Next action": action_text(process, due),
             "Conversation": process.title,
             "From": process.counterpart,
-            "Status": status_text(process),
+            "Status": status_text(process, due),
             "Due date": due_text(due, today),
             "Link": process.latest_link,
         }
@@ -782,12 +808,13 @@ def creation_requests(
 
 #: Midnight's Status typography on a work tab, the Worktree's words with the
 #: shared system's meaning: your move accent bold; a wait gone on too long
-#: amber bold; theirs muted. Text only, no fill.
+#: amber bold; theirs, and a row that asks nothing, muted. Text only, no fill.
 _STATUS_LOOKS: tuple[tuple[str, str, bool], ...] = (
     (WORK_STATUS_YOUR_MOVE, sheet_style.WAITING_ON_US_TEXT, True),
     (STATUS_OVERDUE_REPLY, sheet_style.CHASE_TEXT, True),
     (STATUS_CHASING, sheet_style.CHASE_TEXT, True),
     (STATUS_WAITING_ON_THEM, sheet_style.WAITING_ON_THEM_TEXT, False),
+    (STATUS_NOTHING_ASKED, sheet_style.MUTED_TEXT, False),
 )
 _STATUS_COL = WORK_HEADERS.index("Status")
 

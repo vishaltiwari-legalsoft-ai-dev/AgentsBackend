@@ -357,6 +357,10 @@ WORK_ACTION_FYI = "Nothing is asked of you."
 #: the same thing in the words of a shared inbox. "Overdue reply",
 #: "Chasing" and "Waiting on them" stay as the Worktree says them.
 WORK_STATUS_YOUR_MOVE = "Your move"
+#: "Status" for a row that would be her move but asks her nothing — no open
+#: action, no usable due date, not "Needs review" (S7 5.3 item 2). Shown on
+#: work tabs only for now; the Worktree keeps its words until its own slice.
+STATUS_NOTHING_ASKED = "Nothing asked"
 #: Row 1 (S7 5.5). {tab} is the tab's name, {open} and {need} carry
 #: thousands separators; {need} is the tab's ``your_move``.
 WORK_STORY_MANY = "{open} open conversations in {tab}. {need} need you."

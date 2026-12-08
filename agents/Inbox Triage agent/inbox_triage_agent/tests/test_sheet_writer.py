@@ -4605,12 +4605,13 @@ def _status_looks(sheets: FakeSheets, sheet_id: int) -> dict[str, dict]:
 
 def _status_words_are_midnights(sheets: FakeSheets, sheet_id: int) -> None:
     looks = _status_looks(sheets, sheet_id)
-    assert set(looks) == {"Your move", "Overdue reply", "Chasing", "Waiting on them"}, \
+    assert set(looks) == {"Your move", "Overdue reply", "Chasing", "Waiting on them", "Nothing asked"}, \
         "the words the tab writes — never the Worktree's 'Waiting on us'"
     assert looks["Your move"] == {"foregroundColor": sheet_style.rgb(sheet_style.WAITING_ON_US_TEXT), "bold": True}
     assert looks["Chasing"] == looks["Overdue reply"] == {
         "foregroundColor": sheet_style.rgb(sheet_style.CHASE_TEXT), "bold": True}, "amber, never red"
     assert looks["Waiting on them"] == {"foregroundColor": sheet_style.rgb(sheet_style.MUTED_TEXT), "bold": False}
+    assert looks["Nothing asked"] == looks["Waiting on them"], "a row that asks nothing is quiet, never amber"
 
 
 def test_on_a_midnight_sheet_a_work_tab_is_made_in_midnight_whichever_step_makes_it():
