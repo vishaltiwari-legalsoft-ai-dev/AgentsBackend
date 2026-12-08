@@ -328,9 +328,10 @@ WORK_HEADERS: tuple[str, ...] = (
 WORK_COLUMN_WIDTHS: tuple[int, ...] = FOCUS_COLUMN_WIDTHS
 #: ``wrapStrategy`` of each column from the first conversation row down:
 #: every column wraps but the link ("Open email") — and "When", whose words
-#: are at most "Overdue 14 days" (it never needs a second line, and a cell
-#: with a filled neighbour is clipped, not spilled) and which carries the
-#: footer lines, which must read across the empty row they sit on.
+#: are at most "Sent 120 days ago" (125 px at 10 pt in the 128 px column: it
+#: never needs a second line, and a cell with a filled neighbour is clipped,
+#: not spilled) and which carries the footer lines, which must read across
+#: the empty row they sit on.
 WORK_COLUMN_WRAPS: tuple[str, ...] = (
     "OVERFLOW_CELL", "WRAP", "WRAP", "WRAP", "WRAP", "WRAP", "CLIP",
 )
@@ -338,28 +339,39 @@ WORK_COLUMN_WRAPS: tuple[str, ...] = (
 #: conversations (``work_tabs.WORK_MAX_ROWS``), a blank row and two footer
 #: lines fit in it with room over.
 WORK_GRID_ROWS = 212
-#: "When" for an undated row that is not hers to move, and for one that asks
-#: her nothing. Dated rows use the Act tab's words; undated ones that wait on
-#: her, its "Waiting N days".
-WORK_WHEN_THEIRS = "Waiting on them"
+#: "When" on a row that waits on THEM (Waiting on them, Chasing): the whole
+#: days since her last message, which is the thread's last (S7 3.7). Never
+#: "Waiting N days" on such a row — she is not the one waiting. Rows that
+#: are her move use the Act tab's words; a row that asks nobody, "FYI".
+WORK_WHEN_SENT_TODAY = "Sent today"
+WORK_WHEN_SENT_ONE = "Sent 1 day ago"
+WORK_WHEN_SENT_MANY = "Sent {days} days ago"
 WORK_WHEN_FYI = "FYI"
-#: "Next action" for those two kinds of row. Code's words, never model text.
-WORK_ACTION_THEIRS = "Nothing for you until they reply."
+#: "Next action" on rows that ask nothing of her (S7 5.5). Code's words,
+#: never model text, and never Act's bold "Open the email to see what is
+#: needed.": each is written as one text run that is NOT bold.
+WORK_NOTHING_FOR_YOU = "Nothing for you until they reply."
+WORK_CHASE_HINT = "No reply yet. Chase them if you still need an answer."
 WORK_ACTION_FYI = "Nothing is asked of you."
-#: Row 1. {count} carries thousands separators.
-WORK_STORY_ONE = "1 open conversation of this kind."
-WORK_STORY_MANY = "{count} open conversations of this kind."
-WORK_YOUR_MOVE_ONE = " 1 waits on you."
-WORK_YOUR_MOVE_MANY = " {count} wait on you."
-WORK_STORY_NONE = "No open conversations of this kind right now."
+#: "Status" for a row that is her move: the Worktree's "Waiting on us" says
+#: the same thing in the words of a shared inbox. "Overdue reply",
+#: "Chasing" and "Waiting on them" stay as the Worktree says them.
+WORK_STATUS_YOUR_MOVE = "Your move"
+#: Row 1 (S7 5.5). {tab} is the tab's name, {open} and {need} carry
+#: thousands separators; {need} is the tab's ``your_move``.
+WORK_STORY_MANY = "{open} open conversations in {tab}. {need} need you."
+WORK_STORY_MANY_ONE = "{open} open conversations in {tab}. 1 needs you."
+WORK_STORY_MANY_NONE = "{open} open conversations in {tab}. None needs you right now."
+WORK_STORY_ONE_NEEDS = "1 open conversation in {tab}. It needs you."
+WORK_STORY_ONE_NOT = "1 open conversation in {tab}. It does not need you right now."
+WORK_STORY_EMPTY = "No open conversations in {tab} right now."
 WORK_STORY_NONE_READING = "None found yet."
-#: Row 2: how a row leaves. True for every row the tab holds: a conversation
-#: closes when every row of it is Done or Ignore, or when it goes quiet.
+#: Row 2: what the tab holds and how a row leaves.
 WORK_HOW = (
-    "To clear a row, set its Status to Done or Ignore on the Inbox tab. Quiet conversations "
-    "drop off on their own. The agent rewrites this tab, so keep your notes on Inbox."
+    "Every open conversation the agent filed under {tab}, with the ones that need you first. "
+    "To clear a row, reply, or set its Status to Done or Ignore on the Inbox tab."
 )
-WORK_HOW_EMPTY = "Conversations of this kind appear here within a few minutes of the email arriving."
+WORK_HOW_EMPTY = "Conversations the agent files under {tab} appear here within a few minutes."
 #: The footer's last line: how rows are picked, by the kind of tab.
 WORK_PICKED_SUGGESTED = (
     "Rows are picked by the subjects and senders the agent found for this kind of work. "
@@ -374,6 +386,12 @@ WORK_PICKED_OWN = (
 #: last good write.
 WORK_PAUSED = "Paused: not updated since {when}. Turn it back on in Inbox Triage in Agent Hub."
 WORK_PAUSED_NEVER = "Paused. Turn it back on in Inbox Triage in Agent Hub."
+#: The record's reason when she renamed a work tab in Sheets to a name the
+#: panel would refuse (S5's name rules): the panel keeps her name for it, the
+#: tab keeps hers. {why} is S5's sentence for the rule it breaks.
+WORK_SHEET_NAME_KEPT = (
+    "You renamed this tab “{title}” in your sheet. {why} Agent Hub keeps the name “{name}”."
+)
 
 
 def _whole(col: int) -> str:

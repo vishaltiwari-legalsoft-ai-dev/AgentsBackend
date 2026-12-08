@@ -10605,12 +10605,13 @@ def test_a_tab_she_confirmed_is_made_by_the_next_fire_with_one_read_and_filled_o
     assert _sent(batch)[-2:] == [("clearBasicFilter", WORK_ID), ("updateCells", WORK_ID)], \
         "filled in the same one batch as the Worktree and the fixed tab"
     assert sheet.focus_row(WORK_ID, 1) == [
-        "1 open conversation of this kind. 1 waits on you.", "", "", "", "", "",
+        "1 open conversation in Paralegals. It needs you.", "", "", "", "", "",
         "Updated Fri 18 Sep at 2:30 pm (GMT+5:30)"]
+    assert sheet.focus_row(WORK_ID, 2)[0].startswith("Every open conversation the agent filed under Paralegals,")
     assert sheet.focus_row(WORK_ID, 3) == list(sheet_layout.WORK_HEADERS)
     assert sheet.focus_row(WORK_ID, 4) == [
         "Today", "Send Rathore Legal a shortlist of two paralegals by 18 Sep.", "Paralegal search",
-        "Riya Shah", "Waiting on us", "Fri 18 Sep", "Open email"]
+        "Riya Shah", "Your move", "Fri 18 Sep", "Open email"]
     assert sheet.focus_row(WORK_ID, 6)[0] == sheet_layout.WORK_PICKED_OWN
 
     item = _items(working)[WORK_A]
@@ -10715,6 +10716,96 @@ def test_a_rename_in_the_panel_renames_her_tab_and_a_rename_in_sheets_becomes_he
     grid.calls.clear()
     pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=20))
     assert grid.tabs.get("Hiring (Pune)") == WORK_ID and grid.names() == [], "never renamed back"
+
+
+def test_a_panel_rename_that_cannot_be_made_is_tried_once_not_on_every_fire(working, mailbox, sheet):
+    """Security review S4 #1: a panel name another tab already holds (or a
+    rename Sheets refused) costs one read — not one read, one transaction
+    and one save on every fire, without end. A new name is tried at once;
+    the same one again after ``WORK_STEP_RETRY_SECONDS``."""
+    _tabs(working, _work_item(WORK_A, "Paralegals"))
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    mailbox.history_added = []
+    grid = sheet.grid_sheet
+    grid.tabs["Notes"] = 88   # a tab of hers, made after she saved the name
+
+    working.connections[UID]["tabs"]["items"][0]["name"] = "Notes"   # S5's save
+    grid.calls.clear()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert grid.names() == ["get"] and grid.tabs["Notes"] == 88 and grid.tabs["Paralegals"] == WORK_ID
+    record = _record(working, WORK_A)
+    assert (record["error"], record["title"], record["rename_tried"]) == (
+        pipeline.WORK_RENAME_TAKEN, "Paralegals", "Notes")
+
+    # A build lands in between (new mail): the panel's reason stands, and no fire retries the name.
+    _mail(mailbox, "b", "Re: Paralegal search", thread="t-a")
+    mailbox.history_added = ["b"]
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=10))
+    assert _record(working, WORK_A)["error"] == pipeline.WORK_RENAME_TAKEN, "a build keeps set-up's word"
+    mailbox.history_added = []
+    grid.calls.clear()
+    changes = sum(event.startswith("change:") for event in working.events)
+    for minutes in (15, 20, 25):
+        sheet.events.clear()
+        pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=minutes))
+        assert "work_step" not in sheet.events
+    assert grid.names() == [], "no read while her panel name is the one refused"
+    assert sum(event.startswith("change:") for event in working.events) == changes, "and no transaction"
+
+    item = work_views.items_of(working.connections[UID])[0]
+    record = _record(working, WORK_A)
+    held = dict(spreadsheet_id=SID)
+    assert not pipeline._work_needs_step(item, record, now=NOW + timedelta(minutes=64), **held)
+    assert pipeline._work_needs_step(item, record, now=NOW + timedelta(minutes=66), **held), \
+        "the same name is tried again after the hour"
+
+    working.connections[UID]["tabs"]["items"][0]["name"] = "Paralegal hiring"   # she picks another
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=30))
+    assert grid.names() == ["get", "batchUpdate:rename"] and grid.tabs.get("Paralegal hiring") == WORK_ID
+    record = _record(working, WORK_A)
+    assert (record["error"], record["rename_tried"], record["title"]) == (None, None, "Paralegal hiring")
+
+
+def test_a_name_she_gives_her_tab_in_sheets_that_the_panel_would_refuse_never_reaches_her_list(
+    working, mailbox, sheet,
+):
+    """Security review S4 #2: a Sheets rename is copied onto her panel name
+    only if S5's own rules would take it — not too long, no forbidden
+    character, not one of the agent's tabs, not another of her tabs.
+    Otherwise her panel name stays, the tab keeps her title (never renamed
+    back), and the record says why in plain words."""
+    _tabs(working, _work_item(WORK_A, "Paralegals"), _work_item(WORK_B, "Billing", state="off"))
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    mailbox.history_added = []
+    grid = sheet.grid_sheet
+    current = "Paralegals"
+    for step, (title, why) in enumerate((
+        ("Q3: paralegal hiring", "A tab name can't use \\ / ? * [ ] or a colon."),
+        ("Paralegal hiring for every client", "Keep the name to 30 characters. This one has 33."),
+        ("billing", "Two tabs can't share a name. “billing” is already in this list."),
+    )):
+        grid.rename_tab(current, title)
+        current = title
+        at = NOW + timedelta(hours=2 * step + 2)
+        working.connections[UID]["sheet"]["checked_at"] = (at - timedelta(hours=2)).isoformat()
+        pipeline.fire(UID, email=EMAIL, now=at)
+        assert _items(working)[WORK_A]["name"] == "Paralegals", f"{title!r} is not copied onto her list"
+        record = _record(working, WORK_A)
+        assert record["title"] == "Paralegals" and record["name_kept"] == title
+        assert record["error"] == (
+            f"You renamed this tab “{title}” in your sheet. {why} Agent Hub keeps the name “Paralegals”.")
+        grid.calls.clear()
+        pipeline.fire(UID, email=EMAIL, now=at + timedelta(minutes=5))
+        assert grid.names() == [] and grid.tabs[title] == WORK_ID, "never renamed back, nothing read"
+
+    grid.rename_tab(current, "Hiring (Pune)")   # a name the panel takes
+    working.connections[UID]["sheet"]["checked_at"] = (NOW + timedelta(hours=6)).isoformat()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(hours=8))
+    assert _items(working)[WORK_A]["name"] == "Hiring (Pune)"
+    record = _record(working, WORK_A)
+    assert (record["title"], record["name_kept"], record["error"]) == ("Hiring (Pune)", None, None)
 
 
 def test_a_tab_she_deletes_is_said_deleted_never_made_again_and_comes_back_only_when_she_asks(

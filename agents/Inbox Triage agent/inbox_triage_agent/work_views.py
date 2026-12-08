@@ -51,17 +51,21 @@ from datetime import datetime
 
 from . import focus_tabs, worktree
 from .focus_tabs import WIDTH, _line, dated_when, due_text, same_title, waited_when
-from .profile import GENERIC_KEYWORDS, SIGNAL_DOMAIN, SIGNAL_KEYWORD, keyword_matches, sender_domain
-from .sheet_layout import (
-    FOCUS_ACT_TAB, FOCUS_HEADER_ROW, FOCUS_LONG_TAB, FOCUS_MORE, FOCUS_NO_ACTION, FOCUS_OVERDUE_MANY,
-    FOCUS_OVERDUE_ONE, FOCUS_PENDING_HOW, FOCUS_PENDING_STORY, FOCUS_PROTECTION_NOTE,
-    FOCUS_READING_PREFIX, FOCUS_SHOWING_FIRST, WORK_ACTION_FYI, WORK_ACTION_THEIRS,
-    WORK_COLUMN_WRAPS, WORK_GRID_ROWS, WORK_HEADERS, WORK_HOW, WORK_HOW_EMPTY, WORK_MARKER_PREFIX,
-    WORK_PAUSED, WORK_PAUSED_NEVER, WORK_PICKED_OWN, WORK_PICKED_SUGGESTED, WORK_STORY_MANY,
-    WORK_STORY_NONE, WORK_STORY_NONE_READING, WORK_STORY_ONE, WORK_WHEN_FYI, WORK_WHEN_THEIRS,
-    WORK_YOUR_MOVE_MANY, WORK_YOUR_MOVE_ONE,
+from .profile import (
+    GENERIC_KEYWORDS, NAME_FORBIDDEN, NAME_LEADS, NAME_MAX_CHARS, NAME_MIN_CHARS, SIGNAL_DOMAIN, SIGNAL_KEYWORD,
+    keyword_matches, sender_domain,
 )
-from .worktree import STATUS_CHASING, STATUS_WAITING_ON_THEM, YOUR_MOVE_STATUSES, Process
+from .sheet_layout import (
+    FOCUS_ACT_TAB, FOCUS_FIRST_ROW, FOCUS_HEADER_ROW, FOCUS_LONG_TAB, FOCUS_MORE, FOCUS_NO_ACTION,
+    FOCUS_PENDING_HOW, FOCUS_PENDING_STORY, FOCUS_PROTECTION_NOTE,
+    FOCUS_READING_PREFIX, FOCUS_SHOWING_FIRST, WORK_ACTION_FYI, WORK_CHASE_HINT,
+    WORK_COLUMN_WRAPS, WORK_GRID_ROWS, WORK_HEADERS, WORK_HOW, WORK_HOW_EMPTY, WORK_MARKER_PREFIX,
+    WORK_NOTHING_FOR_YOU, WORK_PAUSED, WORK_PAUSED_NEVER, WORK_PICKED_OWN, WORK_PICKED_SUGGESTED,
+    WORK_STATUS_YOUR_MOVE, WORK_STORY_EMPTY, WORK_STORY_MANY, WORK_STORY_MANY_NONE, WORK_STORY_MANY_ONE,
+    WORK_STORY_NONE_READING, WORK_STORY_ONE_NEEDS, WORK_STORY_ONE_NOT, WORK_WHEN_FYI, WORK_WHEN_SENT_MANY,
+    WORK_WHEN_SENT_ONE, WORK_WHEN_SENT_TODAY,
+)
+from .worktree import STATUS_CHASING, STATUS_WAITING_ON_THEM, STATUS_WAITING_ON_US, YOUR_MOVE_STATUSES, Process
 
 # --------------------------------------------------------------------------- #
 # States — the shapes file's enum, shared by ``tabs.items[].state`` and
@@ -113,6 +117,42 @@ PREFERRED_SHEET_ID = 712500
 #: Titles a work tab may never take: the agent's six own tabs. One of them
 #: asked for is ``claimed`` — the panel refuses them too.
 FIXED_TITLES: tuple[str, ...] = (*focus_tabs.RESERVED_TITLES, FOCUS_ACT_TAB, FOCUS_LONG_TAB)
+
+# --------------------------------------------------------------------------- #
+# S5's name rules — what a title she gives a tab in Sheets must pass before
+# it becomes her name in the panel. Codes, sentences and :func:`name_rule`
+# are S5's ``work_tabs`` ones (feat/a12-v2-tabs-api 4bc7eb8) word for word,
+# so a rename made in Sheets can never put a name on her list that the
+# panel's own PUT would refuse. When the branches meet, ``name_rule`` is
+# ``work_tabs._name_rule`` and these lines go.
+# --------------------------------------------------------------------------- #
+
+TOO_SHORT, TOO_LONG, BAD_CHARACTER, LEADING_SYMBOL = "too_short", "too_long", "bad_character", "leading_symbol"
+DUPLICATE, RESERVED_NAME = "duplicate", "reserved"
+MSG_EMPTY = "Give this tab a name."
+MSG_SHORT = f"Use at least {NAME_MIN_CHARS} characters."
+MSG_LONG = f"Keep the name to {NAME_MAX_CHARS} characters. This one has {{n}}."
+MSG_CHARS = "A tab name can't use \\ / ? * [ ] or a colon."
+MSG_LEADING = "Start the name with a letter or a number."
+MSG_DUPLICATE = "Two tabs can't share a name. “{name}” is already in this list."
+MSG_RESERVED = "“{name}” is one of the agent's own tabs. Choose another name."
+
+
+def name_rule(name: str) -> tuple[str, str] | None:
+    """``(code, message)`` for the first per-row rule ``name`` breaks, in the
+    spec's order; ``None`` when it breaks none of them. The rules that look
+    at other names (duplicate, reserved) are :func:`sheet_name_problem`'s."""
+    if not name:
+        return TOO_SHORT, MSG_EMPTY
+    if len(name) < NAME_MIN_CHARS:
+        return TOO_SHORT, MSG_SHORT
+    if len(name) > NAME_MAX_CHARS:
+        return TOO_LONG, MSG_LONG.format(n=len(name))
+    if any(ch in NAME_FORBIDDEN for ch in name):
+        return BAD_CHARACTER, MSG_CHARS
+    if name[0] in NAME_LEADS:
+        return LEADING_SYMBOL, MSG_LEADING
+    return None
 
 # --------------------------------------------------------------------------- #
 # Routing constants
@@ -434,38 +474,76 @@ def hers(process: Process) -> bool:
 
 
 def theirs(process: Process) -> bool:
+    """Does it wait on THEM — her message was the last (Waiting on them,
+    Chasing)? Such a row asks nothing of her, whatever an older row asked."""
     return process.status in (STATUS_WAITING_ON_THEM, STATUS_CHASING)
 
 
+def sent_when(process: Process, local: datetime) -> str:
+    """ "Sent today" / "Sent 1 day ago" / "Sent N days ago": whole days, on
+    the sheet's calendar, since the thread's last message — hers, on a row
+    that waits on them."""
+    days = worktree.days_waited(process, local=local)
+    if days <= 0:
+        return WORK_WHEN_SENT_TODAY
+    return WORK_WHEN_SENT_ONE if days == 1 else WORK_WHEN_SENT_MANY.format(days=days)
+
+
 def when_text(process: Process, local: datetime) -> str:
-    """ "When": a usable due date in the Act tab's words; undated and hers,
-    how long it has waited; theirs to answer, "Waiting on them"; else "FYI"."""
+    """ "When": waiting on them, how long since she wrote; otherwise a
+    usable due date in the Act tab's words; undated and hers, how long it
+    has waited; else "FYI"."""
+    if theirs(process):
+        return sent_when(process, local)
     due = worktree.focus_due(process, local=local)
     if due is not None:
         return dated_when(due, local.date())
-    if hers(process):
-        return waited_when(process, local)
-    return WORK_WHEN_THEIRS if theirs(process) else WORK_WHEN_FYI
+    return waited_when(process, local) if hers(process) else WORK_WHEN_FYI
 
 
 def action_text(process: Process, due) -> str:
+    """ "Next action": on a row that waits on them, what that means for her
+    (S7 5.5) — never an older row's ask, never Act's "Open the email";
+    otherwise the open action, Act's line for a dated row without one, or
+    "Nothing is asked of you."."""
+    if theirs(process):
+        return WORK_CHASE_HINT if process.status == STATUS_CHASING else WORK_NOTHING_FOR_YOU
     action = worktree.open_action(process)
     if action:
         return action
-    if due is not None:
-        return FOCUS_NO_ACTION
-    return WORK_ACTION_THEIRS if theirs(process) else WORK_ACTION_FYI
+    return FOCUS_NO_ACTION if due is not None else WORK_ACTION_FYI
+
+
+def status_text(process: Process) -> str:
+    """ "Status": "Your move" for the Worktree's "Waiting on us"; the other
+    three as the Worktree says them."""
+    return WORK_STATUS_YOUR_MOVE if process.status == STATUS_WAITING_ON_US else process.status
+
+
+#: "Next action" sentences that ask nothing of her: written as one run that
+#: is not bold, under the column's bold (S7 5.5). The colour is S6's.
+QUIET_ACTIONS: frozenset[str] = frozenset({WORK_NOTHING_FOR_YOU, WORK_CHASE_HINT, WORK_ACTION_FYI})
+
+
+def _longest_wait_first(process: Process) -> tuple:
+    if process.latest_at is None:
+        return (1, 0.0, process.title.lower(), process.thread_id)
+    return (0, process.latest_at.timestamp(), process.title.lower(), process.thread_id)
 
 
 def order_key(process: Process, due) -> tuple:
-    """Overdue first and then due soonest (one ascending date order), then
-    her move newest first, then waiting on them, then the rest — each
+    """Her move first: dated rows by date (overdue leads), then undated ones
+    longest wait first. Then their move: "Chasing" before "Waiting on
+    them", each longest wait first, whatever date they carry. Then the rest,
     newest first. The same tie-breakers as every other tab, so the same
     facts are the same rows."""
-    if due is not None:
-        return (0, due.toordinal(), 0, 0.0, process.title.lower(), process.thread_id)
-    bucket = 1 if hers(process) else (2 if theirs(process) else 3)
-    return (bucket, 0, *process.recency_key())
+    if theirs(process):
+        return (2 if process.status == STATUS_CHASING else 3, 0, *_longest_wait_first(process))
+    if process.status in YOUR_MOVE_STATUSES and (due is not None or hers(process)):
+        if due is not None:
+            return (0, due.toordinal(), 0, 0.0, process.title.lower(), process.thread_id)
+        return (1, 0, *_longest_wait_first(process))
+    return (4, due.toordinal() if due is not None else 0, *process.recency_key())
 
 
 @dataclass(frozen=True)
@@ -502,31 +580,37 @@ def _count(number: int) -> str:
     return f"{int(number):,}"
 
 
-def head(built: WorkView, reading: bool) -> tuple[str, str]:
+def head(built: WorkView, reading: bool, tab: str) -> tuple[str, str]:
+    """Rows 1 and 2 (S7 5.5): how many are open in ``tab`` and how many need
+    her (``your_move``), then what the tab holds and how a row leaves."""
     if built.total <= 0:
-        story = WORK_STORY_NONE_READING if reading else WORK_STORY_NONE
-        return story, (FOCUS_READING_PREFIX + WORK_HOW_EMPTY if reading else WORK_HOW_EMPTY)
-    story = WORK_STORY_ONE if built.total == 1 else WORK_STORY_MANY.format(count=_count(built.total))
-    if built.your_move == 1:
-        story += WORK_YOUR_MOVE_ONE
-    elif built.your_move > 1:
-        story += WORK_YOUR_MOVE_MANY.format(count=_count(built.your_move))
-    if built.overdue == 1:
-        story += FOCUS_OVERDUE_ONE
-    elif built.overdue > 1:
-        story += FOCUS_OVERDUE_MANY.format(overdue=_count(built.overdue))
+        if reading:
+            return WORK_STORY_NONE_READING, FOCUS_READING_PREFIX + WORK_HOW_EMPTY.format(tab=tab)
+        return WORK_STORY_EMPTY.format(tab=tab), WORK_HOW_EMPTY.format(tab=tab)
+    if built.total == 1:
+        story = (WORK_STORY_ONE_NEEDS if built.your_move else WORK_STORY_ONE_NOT).format(tab=tab)
+    elif built.your_move <= 0:
+        story = WORK_STORY_MANY_NONE.format(open=_count(built.total), tab=tab)
+    elif built.your_move == 1:
+        story = WORK_STORY_MANY_ONE.format(open=_count(built.total), tab=tab)
+    else:
+        story = WORK_STORY_MANY.format(open=_count(built.total), tab=tab, need=_count(built.your_move))
     if built.total > len(built.shown):
         story += FOCUS_SHOWING_FIRST.format(cap=_count(WORK_MAX_ROWS))
-    return story, (FOCUS_READING_PREFIX + WORK_HOW if reading else WORK_HOW)
+    how = WORK_HOW.format(tab=tab)
+    return story, (FOCUS_READING_PREFIX + how if reading else how)
 
 
-def content(built: WorkView, *, local: datetime, reading: bool, by_words: bool) -> list[list[str]]:
+def content(
+    built: WorkView, *, local: datetime, reading: bool, by_words: bool, tab: str,
+) -> list[list[str]]:
     """A build as rows of text, row 1 first, :data:`WIDTH` wide: the story,
     how a row leaves, the header, a row a conversation, and — when there are
     any — a blank row, the over-cap line and how rows are picked. The Link
     column holds the URL; :func:`content_requests` links it. ``by_words``:
-    the tab picks by its name's words, not by measured signals."""
-    story, how = head(built, reading)
+    the tab picks by its name's words, not by measured signals. ``tab`` is
+    her name for it."""
+    story, how = head(built, reading, tab)
     grid = [_line(story), _line(how), list(WORK_HEADERS)]
     today = local.date()
     for process in built.shown:
@@ -536,7 +620,7 @@ def content(built: WorkView, *, local: datetime, reading: bool, by_words: bool) 
             "Next action": action_text(process, due),
             "Conversation": process.title,
             "From": process.counterpart,
-            "Status": process.status,
+            "Status": status_text(process),
             "Due date": due_text(due, today),
             "Link": process.latest_link,
         }
@@ -558,9 +642,17 @@ def pending() -> list[list[str]]:
 def content_requests(sheet_id: int, grid: list[list[str]], *, stamp: str, clear_filter: bool = True) -> list[dict]:
     """The whole rectangle, rows 1 to :data:`LAST_ROW` — the focus tabs'
     writer, a taller rectangle: her filter cleared first, text only, the
-    link a text run."""
-    return focus_tabs.content_requests(
+    link a text run — and each :data:`QUIET_ACTIONS` sentence one run that
+    is not bold, so only what she has to do is bold in "Next action"."""
+    requests = focus_tabs.content_requests(
         sheet_id, grid, stamp=stamp, clear_filter=clear_filter, last_row=LAST_ROW)
+    column = WORK_HEADERS.index("Next action")
+    for request in requests:
+        for row in (request.get("updateCells") or {}).get("rows", [])[FOCUS_FIRST_ROW - 1:]:
+            cell = row["values"][column]
+            if (cell.get("userEnteredValue") or {}).get("stringValue") in QUIET_ACTIONS:
+                cell["textFormatRuns"] = [{"startIndex": 0, "format": {"bold": False}}]
+    return requests
 
 
 def paused_text(last_written: datetime | None) -> str:
@@ -574,6 +666,19 @@ def paused_text(last_written: datetime | None) -> str:
 # --------------------------------------------------------------------------- #
 # Identity, creation, rename
 # --------------------------------------------------------------------------- #
+
+def sheet_name_problem(title: str, item: Item, items: list[Item]) -> tuple[str, str] | None:
+    """Would the panel refuse ``title`` — the name she gave ``item``'s tab in
+    Sheets — as her name for it? S5's per-row rules (:func:`name_rule`),
+    then the agent's own tab names, then another of her tabs (on or off) by
+    that name. ``None``: it may become her name in the panel."""
+    problem = name_rule(title)
+    if problem is None and any(same_title(title, fixed) for fixed in FIXED_TITLES):
+        problem = RESERVED_NAME, MSG_RESERVED.format(name=title)
+    if problem is None and any(other.id != item.id and same_title(title, other.name) for other in items):
+        problem = DUPLICATE, MSG_DUPLICATE.format(name=title)
+    return problem
+
 
 def taken_title(title: str, tabs: dict[str, int], *, besides: int | None = None) -> bool:
     """Would ``title`` clash with a tab on the sheet (other than ``besides``),

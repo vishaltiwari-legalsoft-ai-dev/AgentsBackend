@@ -158,11 +158,14 @@ from .gmail_client import GmailUnavailable, HistoryExpired, MessageGone
 from .gmail_oauth import (
     ExchangeFailed, RevokedGrant, SealedTokenUnreadable, TokenKeyMissing, TokenRefreshFailed,
 )
-from .sheet_layout import RowFacts, agent_values, parse_sheet_ref, sheet_url, worktree_requests
+from .sheet_layout import (
+    WORK_SHEET_NAME_KEPT, RowFacts, agent_values, parse_sheet_ref, sheet_url, worktree_requests,
+)
 from .sheet_writer import (
     CHECK_MR_SOURCE, CHECK_OK, ORDER_BLOCKED, ORDER_FILTERED, ORDER_RETRY_SECONDS,
     ORDER_SETTLED, RETRIED_COVER_SECONDS, WORKTREE_CLAIMED, WORKTREE_OURS, LayoutMismatch,
-    SheetCheck, SheetsRefused, SheetsUnavailable, SheetsUnreachable, WorkWanted,
+    WORK_RENAME_FAILED, WORK_RENAME_TAKEN, SheetCheck, SheetsRefused, SheetsUnavailable, SheetsUnreachable,
+    WorkWanted,
 )
 from . import InboxOffline
 from .summarise import ModelCallFailed, ModelRefused, ModelUnavailable
@@ -2659,13 +2662,39 @@ def _work_renamed(item: "work_views.Item", record: dict) -> bool:
         and record.get("state") in (work_views.OURS, work_views.FILLING, work_views.CLAIMED)
 
 
+def _work_rename_held(item: "work_views.Item", record: dict, *, now: datetime) -> bool:
+    """Is the panel's rename one that was just tried under this very name
+    and not made (another tab has the name, or Sheets refused it)? Then a
+    fire does not try it again — one read, one transaction and one save
+    every fire, without end, on the shared Sheets quota — until her panel
+    name changes or :data:`WORK_STEP_RETRY_SECONDS` pass; the hourly check
+    tries every tab anyway. Kept on the record's own ``rename_tried`` /
+    ``rename_at``, which a build carries over untouched."""
+    tried = record.get("rename_tried")
+    at = _parse_iso(record.get("rename_at"))
+    return isinstance(tried, str) and bool(tried) and focus_tabs.same_title(item.title, tried) \
+        and at is not None and abs((now - at).total_seconds()) < WORK_STEP_RETRY_SECONDS
+
+
+def _work_kept_error(previous: dict):
+    """The record's ``error`` a build carries over: set-up's word about the
+    tab's NAME (a rename not made, a Sheets name the panel would refuse)
+    stands until set-up says otherwise; anything else a landed build
+    clears."""
+    if previous.get("rename_tried") or previous.get("name_kept"):
+        return previous.get("error")
+    return None
+
+
 def _work_needs_step(item: "work_views.Item", record: dict, *, spreadsheet_id: str, now: datetime) -> bool:
     """Does this tab need set-up on this fire, before the hourly check? She
     asked for it (``being_made`` — new, turned on again, or brought back),
-    renamed it in the panel, or it is wanted and is not on this sheet (she
-    set another one). A making that was refused, or a title she holds, waits
-    :data:`WORK_STEP_RETRY_SECONDS` — the hourly check retries it anyway."""
-    if _work_renamed(item, record):
+    renamed it in the panel (unless that name was just refused:
+    :func:`_work_rename_held`), or it is wanted and is not on this sheet
+    (she set another one). A making that was refused, or a title she holds,
+    waits :data:`WORK_STEP_RETRY_SECONDS` — the hourly check retries it
+    anyway."""
+    if _work_renamed(item, record) and not _work_rename_held(item, record, now=now):
         return True
     at = _parse_iso(record.get("at"))
     held = record.get("state") in (work_views.CLAIMED, work_views.FAILED) and at is not None \
@@ -2736,8 +2765,12 @@ def _work_apply(
     the agent owns keeps its state; a rename she made in Sheets becomes her
     name for it in the panel — and the record's ``title`` only once the
     panel's entry says so, or the next look would read her old name as a
-    rename asked in the panel and put it back. An ``off`` tab is written
-    nowhere: not on her list, not in her sheet."""
+    rename asked in the panel and put it back. A Sheets name the panel
+    would refuse (S5's rules: :func:`work_views.sheet_name_problem`) is
+    never copied: the panel keeps her name, the tab keeps hers, the record
+    says why (``name_kept``). A panel rename that was not made is noted
+    (``rename_tried``) so the next fires do not retry it. An ``off`` tab is
+    written nowhere: not on her list, not in her sheet."""
     by_id = {item.id: item for item in items}
     patch: dict[str, dict] = {}
     changes: dict[str, work_views.ItemChange] = {}
@@ -2759,19 +2792,31 @@ def _work_apply(
                 record.update(written_at=None, rows=0, open=0, your_move=0, new_24h=0, overdue=0, hash=None)
             fresh = moved or item.state not in (work_views.FILLING, work_views.OURS) \
                 or previous.get("state") not in (work_views.FILLING, work_views.OURS)
+            not_made = result.error in (WORK_RENAME_TAKEN, WORK_RENAME_FAILED)
+            record.update(rename_tried=item.title if not_made else None,
+                          rename_at=_iso(now) if not_made else None, name_kept=None)
+            adopt = result.adopted and not off
+            if adopt:
+                problem = work_views.sheet_name_problem(result.title, item, items)
+                if problem is not None:
+                    adopt = False
+                    record.update(title=str(previous.get("title") or item.title), name_kept=result.title,
+                                  error=WORK_SHEET_NAME_KEPT.format(title=result.title, why=problem[1],
+                                                                    name=item.title))
             if not off:
                 if fresh:
                     record.update(state=work_views.FILLING, hash=None)
-                if result.adopted:
+                if adopt:
                     adopted[item.id] = (str(previous.get("title") or item.title), result.title)
                 changes[item.id] = work_views.ItemChange(
                     state=work_views.FILLING if fresh else None, expect=item.state, sheet_id=result.sheet_id,
-                    name=result.title if result.adopted else None, expect_name=item.name,
+                    name=result.title if adopt else None, expect_name=item.name,
                 )
         elif result.state in (work_views.DELETED, work_views.CLAIMED, work_views.FAILED):
             record.update(
                 state=result.state, sheet_id=None, tab=None, hash=None,
                 error=WORK_CREATE_FAILED if result.state == work_views.FAILED else None,
+                rename_tried=None, rename_at=None, name_kept=None,
             )
             if result.state != work_views.DELETED:
                 record["title"] = item.title  # tried under this name: a new one is a reason to try again
@@ -2906,7 +2951,7 @@ def _work_store_routes(
 
 
 def _work_plan(
-    user_id: str, tab_id: str, sheet_id: int, previous: dict, processes: list, *, by_words: bool,
+    user_id: str, tab_id: str, sheet_id: int, previous: dict, processes: list, *, by_words: bool, title: str,
     local: datetime, zone, reading: bool, partial: bool, spreadsheet_id: str, now: datetime,
 ) -> "_FocusPlan":
     """One work tab's build: written whole when what it says changed, and
@@ -2920,13 +2965,13 @@ def _work_plan(
         plan = _FocusPlan(tab_id, sheet_id, previous, record={}, total=built_view.total,
                           shown=len(built_view.shown))
         if partial and same_tab and previous.get("hash") and not previous.get("partial"):
-            plan.record = {**previous, "at": _iso(now), "error": None}
+            plan.record = {**previous, "at": _iso(now), "error": _work_kept_error(previous)}
             return plan
-        grid = work_views.content(built_view, local=local, reading=reading, by_words=by_words)
+        grid = work_views.content(built_view, local=local, reading=reading, by_words=by_words, tab=title)
         digest = focus_tabs.content_hash(grid)
         built = {
             **previous, "sheet_id": sheet_id, "tab": on_tab, "hash": digest, "rows": len(built_view.shown),
-            **built_view.counts(), "partial": partial, "at": _iso(now), "error": None,
+            **built_view.counts(), "partial": partial, "at": _iso(now), "error": _work_kept_error(previous),
         }
         written_at = _parse_iso(previous.get("written_at")) if same_tab else None
         changed = not same_tab or digest != previous.get("hash")
@@ -3006,7 +3051,8 @@ def _work_build(
     for tab_id in live:
         plans.append(_work_plan(
             user_id, tab_id, targets[tab_id], work_views.record_of(doc, tab_id), members[tab_id],
-            by_words=by_words.get(tab_id, True), local=local, zone=zone, reading=reading,
+            by_words=by_words.get(tab_id, True), title=items[tab_id].title, local=local, zone=zone,
+            reading=reading,
             partial=partial, spreadsheet_id=spreadsheet_id, now=now,
         ))
     return plans

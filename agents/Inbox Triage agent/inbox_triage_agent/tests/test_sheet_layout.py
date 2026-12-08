@@ -2414,35 +2414,81 @@ def test_the_panel_entries_move_by_id_only_where_the_panel_has_not_moved_them_si
     assert wk.items_patch(None, changes, now=WK_NOW) is None and wk.items_patch(stored, {}, now=WK_NOW) is None
 
 
+def test_a_name_she_gives_a_tab_in_sheets_must_pass_the_panels_own_rules_to_become_her_name():
+    """S5's rules, word for word (``work_tabs._name_rule`` on 4bc7eb8), then
+    the agent's own tabs, then another of her tabs — on or off."""
+    item, other = _item("t_a", "Hiring"), _item("t_b", "Client billing", state="off")
+    items = [item, other]
+    assert wk.sheet_name_problem("Hiring (Pune)", item, items) is None
+    assert wk.sheet_name_problem("hiring", item, items) is None, "its own name is no duplicate"
+    assert wk.sheet_name_problem("H", item, items) == ("too_short", "Use at least 2 characters.")
+    assert wk.sheet_name_problem("x" * 31, item, items) == (
+        "too_long", "Keep the name to 30 characters. This one has 31.")
+    assert wk.sheet_name_problem("Q3: hiring", item, items) == (
+        "bad_character", "A tab name can't use \\ / ? * [ ] or a colon.")
+    assert wk.sheet_name_problem("=Hiring", item, items) == (
+        "leading_symbol", "Start the name with a letter or a number.")
+    assert wk.sheet_name_problem("worktree", item, items) == (
+        "reserved", "“worktree” is one of the agent's own tabs. Choose another name.")
+    assert wk.sheet_name_problem("Act within 3 days", item, items)[0] == "reserved"
+    assert wk.sheet_name_problem("client billing", item, items) == (
+        "duplicate", "Two tabs can't share a name. “client billing” is already in this list.")
+
+
 def test_when_and_next_action_say_how_each_kind_of_row_stands():
+    """S7 5.5: a row that waits on THEM says how long since she wrote, and
+    what that means for her — never "Waiting N days", never Act's bold
+    "Open the email", never an older row's ask. Her rows keep Act's words."""
     late = _conv("late", due=-3)
     soon = _conv("soon", due=1)
     mine = _conv("mine", hours_ago=50)
-    theirs = _conv("theirs", status=wt.STATUS_WAITING_ON_THEM, action="")
-    chase = _conv("chase", status=wt.STATUS_CHASING, action="")
+    theirs = _conv("theirs", status=wt.STATUS_WAITING_ON_THEM, action="", hours_ago=150)
+    chase = _conv("chase", status=wt.STATUS_CHASING, action="", hours_ago=30)
+    sent_now = _conv("now", status=wt.STATUS_WAITING_ON_THEM, action="", hours_ago=1)
+    dated_chase = _conv("dc", status=wt.STATUS_CHASING, action="Send the old form.", due=0, hours_ago=1)
     fyi = _conv("fyi", action="")
     dated_no_action = _conv("dna", due=0, action="")
-    assert [wk.when_text(p, WK_NOW) for p in (late, soon, mine, theirs, chase, fyi, dated_no_action)] == [
-        "Overdue 3 days", "Tomorrow", "Waiting 2 days", "Waiting on them", "Waiting on them", "FYI", "Today"]
+    rows = (late, soon, mine, theirs, chase, sent_now, dated_chase, fyi, dated_no_action)
+    assert [wk.when_text(p, WK_NOW) for p in rows] == [
+        "Overdue 3 days", "Tomorrow", "Waiting 2 days", "Sent 6 days ago", "Sent 1 day ago", "Sent today",
+        "Sent today", "FYI", "Today"]
+    assert (sl.WORK_WHEN_SENT_TODAY, sl.WORK_WHEN_SENT_ONE, sl.WORK_WHEN_SENT_MANY) == (
+        "Sent today", "Sent 1 day ago", "Sent {days} days ago")
     due = wt.focus_due
-    assert wk.action_text(theirs, None) == sl.WORK_ACTION_THEIRS
+    assert wk.action_text(theirs, None) == sl.WORK_NOTHING_FOR_YOU == "Nothing for you until they reply."
+    assert wk.action_text(chase, None) == sl.WORK_CHASE_HINT == "No reply yet. Chase them if you still need an answer."
+    assert wk.action_text(dated_chase, due(dated_chase, local=WK_NOW)) == sl.WORK_CHASE_HINT, \
+        "a dated row that waits on them: neither Act's 'Open the email' nor an older ask"
     assert wk.action_text(fyi, None) == sl.WORK_ACTION_FYI
     assert wk.action_text(dated_no_action, due(dated_no_action, local=WK_NOW)) == sl.FOCUS_NO_ACTION
     assert wk.action_text(mine, None) == "Send the shortlist."
+    overdue_reply = _conv("or", status=wt.STATUS_OVERDUE_REPLY)
+    assert [wk.status_text(p) for p in (mine, overdue_reply, chase, theirs)] == [
+        "Your move", "Overdue reply", "Chasing", "Waiting on them"]
+    assert sl.WORK_STATUS_YOUR_MOVE == "Your move"
 
 
-def test_rows_are_overdue_then_due_soonest_then_her_move_then_theirs_then_the_rest_each_newest_first():
+def test_rows_are_her_move_by_date_then_longest_wait_then_chasing_then_waiting_on_them_then_the_rest():
+    """S7 5.5: her move first — dated by date (overdue leads), then undated
+    longest wait first; their move after, "Chasing" before "Waiting on
+    them", each longest wait first whatever date it carries; the rest last,
+    newest first."""
+    wot = wt.STATUS_WAITING_ON_THEM
     rows = [
-        _conv("fyi-old", action="", hours_ago=90), _conv("theirs-new", status=wt.STATUS_WAITING_ON_THEM, action="", hours_ago=2),
+        _conv("fyi-old", action="", hours_ago=90), _conv("theirs-new", status=wot, action="", hours_ago=2),
         _conv("mine-old", hours_ago=80), _conv("soon", due=2), _conv("late-1", due=-1),
         _conv("mine-new", hours_ago=3), _conv("late-5", due=-5), _conv("fyi-new", action="", hours_ago=1),
-        _conv("theirs-old", status=wt.STATUS_CHASING, action="", hours_ago=100), _conv("today", due=0),
+        _conv("chase-old", status=wt.STATUS_CHASING, action="", hours_ago=100), _conv("today", due=0),
+        _conv("theirs-dated", status=wot, action="", due=-1, hours_ago=50),
+        _conv("theirs-old", status=wot, action="", hours_ago=120),
+        _conv("chase-new", status=wt.STATUS_CHASING, action="", hours_ago=26),
     ]
     built = wk.view(rows, local=WK_NOW)
     assert [p.thread_id for p in built.shown] == [
-        "late-5", "late-1", "today", "soon", "mine-new", "mine-old", "theirs-new", "theirs-old",
+        "late-5", "late-1", "today", "soon", "mine-old", "mine-new",
+        "chase-old", "chase-new", "theirs-old", "theirs-dated", "theirs-new",
         "fyi-new", "fyi-old"]
-    assert built.counts() == {"open": 10, "your_move": 8, "new_24h": 3, "overdue": 2}, \
+    assert built.counts() == {"open": 13, "your_move": 8, "new_24h": 3, "overdue": 3}, \
         "your move by status (Waiting on us / Overdue reply), new by the newest email she did not send"
 
 
@@ -2454,30 +2500,66 @@ def test_new_in_24_hours_is_the_newest_email_she_did_not_send():
 
 
 def test_a_tab_says_how_many_are_open_how_many_wait_on_her_and_what_is_overdue_and_caps_at_two_hundred():
-    rows = [_conv(f"t{i:03d}", f"Invoice {i}", hours_ago=i + 1) for i in range(203)] + [_conv("late", due=-2)]
+    rows = [_conv(f"t{i:03d}", f"Invoice {i}", hours_ago=i + 1) for i in range(1203)] + [_conv("late", due=-2)]
     built = wk.view(rows, local=WK_NOW)
-    grid = wk.content(built, local=WK_NOW, reading=False, by_words=False)
-    assert grid[0][0] == "204 open conversations of this kind. 204 wait on you. 1 is overdue. Showing the first 200."
-    assert grid[1][0] == sl.WORK_HOW and grid[2] == list(sl.WORK_HEADERS)
+    grid = wk.content(built, local=WK_NOW, reading=False, by_words=False, tab="Hiring")
+    assert grid[0][0] == "1,204 open conversations in Hiring. 1,204 need you. Showing the first 200."
+    assert grid[1][0] == (
+        "Every open conversation the agent filed under Hiring, with the ones that need you first. "
+        "To clear a row, reply, or set its Status to Done or Ignore on the Inbox tab.")
+    assert grid[2] == list(sl.WORK_HEADERS)
     assert len(grid) == 3 + 200 + 1 + 2 == wk.LAST_ROW
     assert grid[3][:6] == ["Overdue 2 days", "Send the shortlist.", "Paralegal search", "Riya Shah",
-                           "Waiting on us", "Sun 6 Dec"]
+                           "Your move", "Sun 6 Dec"]
     assert grid[3][6] == sl.message_link("m-late")
-    assert grid[-2][0] == "4 more are not shown. They move up as you clear the rows above."
+    assert grid[-2][0] == "1,004 more are not shown. They move up as you clear the rows above."
     assert grid[-1][0] == sl.WORK_PICKED_SUGGESTED
-    assert wk.content(built, local=WK_NOW, reading=False, by_words=True)[-1][0] == sl.WORK_PICKED_OWN
-    one = wk.content(wk.view([_conv("x", status=wt.STATUS_WAITING_ON_THEM, action="")], local=WK_NOW),
-                     local=WK_NOW, reading=False, by_words=True)
-    assert one[0][0] == "1 open conversation of this kind." and len(one) == 3 + 1 + 1 + 1, "no over-cap line"
-    empty = wk.content(wk.view([], local=WK_NOW), local=WK_NOW, reading=False, by_words=True)
-    assert [row[0] for row in empty] == [sl.WORK_STORY_NONE, sl.WORK_HOW_EMPTY, "When"]
-    reading = wk.content(wk.view([], local=WK_NOW), local=WK_NOW, reading=True, by_words=True)
+    assert wk.content(built, local=WK_NOW, reading=False, by_words=True, tab="Hiring")[-1][0] == sl.WORK_PICKED_OWN
+
+    def story(*convs):
+        return wk.content(wk.view(list(convs), local=WK_NOW), local=WK_NOW, reading=False, by_words=True,
+                          tab="Hiring")
+    theirs = [_conv(f"w{i}", status=wt.STATUS_WAITING_ON_THEM, action="") for i in range(3)]
+    one = story(theirs[0])
+    assert one[0][0] == "1 open conversation in Hiring. It does not need you right now."
+    assert len(one) == 3 + 1 + 1 + 1, "no over-cap line"
+    assert story(_conv("m"))[0][0] == "1 open conversation in Hiring. It needs you."
+    assert story(*theirs)[0][0] == "3 open conversations in Hiring. None needs you right now."
+    assert story(_conv("m"), *theirs)[0][0] == "4 open conversations in Hiring. 1 needs you."
+    assert story(_conv("m"), _conv("n"), *theirs)[0][0] == "5 open conversations in Hiring. 2 need you."
+    empty = story()
+    assert [row[0] for row in empty] == [
+        "No open conversations in Hiring right now.",
+        "Conversations the agent files under Hiring appear here within a few minutes.", "When"]
+    reading = wk.content(wk.view([], local=WK_NOW), local=WK_NOW, reading=True, by_words=True, tab="Hiring")
     assert reading[0][0] == sl.WORK_STORY_NONE_READING and reading[1][0].startswith(sl.FOCUS_READING_PREFIX)
+
+
+def test_a_row_that_waits_on_them_is_plain_type_and_only_what_she_must_do_is_bold():
+    """S7 5.5: the column is bold for her next action; the two sentences of
+    a row that waits on them (and "Nothing is asked of you.") are each one
+    run that is NOT bold. Colour stays S6's: no colour in the run."""
+    rows = [_conv("w", status=wt.STATUS_WAITING_ON_THEM, action="", due=0, hours_ago=2),
+            _conv("c", status=wt.STATUS_CHASING, action="", hours_ago=60), _conv("m"),
+            _conv("f", action="", hours_ago=1, status=wt.STATUS_WAITING_ON_US)]
+    grid = wk.content(wk.view(rows, local=WK_NOW), local=WK_NOW, reading=False, by_words=True, tab="Hiring")
+    requests = wk.content_requests(912, grid, stamp="Updated Tue 8 Dec at 12:00 pm (GMT+5:30)")
+    sw._views_only(requests, {912})
+    sw._raw_only(requests, what="a view")
+    cells = [row["values"][1] for row in _rect(requests)["rows"][3:7]]
+    assert [cell["userEnteredValue"]["stringValue"] for cell in cells] == [
+        "Send the shortlist.", sl.WORK_CHASE_HINT, sl.WORK_NOTHING_FOR_YOU, sl.WORK_ACTION_FYI]
+    assert "textFormatRuns" not in cells[0], "her next action keeps the column's bold"
+    for cell in cells[1:]:
+        assert cell["textFormatRuns"] == [{"startIndex": 0, "format": {"bold": False}}]
+    assert sl.FOCUS_NO_ACTION not in str(requests), "never Act's bold 'Open the email' on these rows"
+    assert [r["values"][0]["userEnteredValue"]["stringValue"] for r in _rect(requests)["rows"][3:7]] == [
+        "Waiting 1 day", "Sent 2 days ago", "Sent today", "FYI"]
 
 
 def test_a_work_tab_is_written_whole_as_text_with_her_filter_cleared_and_the_link_a_run():
     hostile = _conv("h", '=IMPORTXML("http://evil")', action="+cmd|' /C calc'!A0")
-    grid = wk.content(wk.view([hostile], local=WK_NOW), local=WK_NOW, reading=False, by_words=True)
+    grid = wk.content(wk.view([hostile], local=WK_NOW), local=WK_NOW, reading=False, by_words=True, tab="Hiring")
     requests = wk.content_requests(912, grid, stamp="Updated Tue 8 Dec at 12:00 pm (GMT+5:30)")
     assert requests[0] == {"clearBasicFilter": {"sheetId": 912}}
     sw._views_only(requests, {912})
