@@ -632,12 +632,12 @@ def rule_requests(sheet_id: int, *, midnight: bool = False, start: int = 0) -> l
             for index, (rng, kind, text, fmt) in enumerate(rules)]
 
 
-def _midnight_cells(sheet_id: int) -> list[dict]:
+def _midnight_cells(sheet_id: int, *, rows: int = FOCUS_GRID_ROWS) -> list[dict]:
     """Midnight's cell formats on a focus tab (no widths or heights): quiet
     head rows, the header band, ink body text with padding, the bold "what to
     do" column, a muted "When" column, wrap on every text column and the
-    link in link colour. No gridlines."""
-    sid, last = sheet_id, FOCUS_GRID_ROWS
+    link in link colour. No gridlines. ``rows``: a work tab's taller grid."""
+    sid, last = sheet_id, rows
     g = style.grid_range
     head = (0, 6, 0, 8)
     requests = [
@@ -669,13 +669,14 @@ def look_requests(
 ) -> list[dict]:
     """Widths, the three head rows' heights, and every cell's format. Applied
     once, in the creation batch; what she changes afterwards stays hers.
-    ``rows`` and ``wraps`` are a work tab's own when it is one of those."""
+    ``rows`` and ``wraps`` are a work tab's own when it is one of those (in
+    Midnight every family tab wraps the same: only the link clips)."""
     if midnight:
         requests = [style.width_request(sheet_id, index, width)
                     for index, width in enumerate(FOCUS_MIDNIGHT_WIDTHS)]
         requests += [style.height_request(sheet_id, row, row + 1, pixels)
                      for row, pixels in enumerate(FOCUS_MIDNIGHT_HEAD_PIXELS)]
-        return requests + _midnight_cells(sheet_id)
+        return requests + _midnight_cells(sheet_id, rows=rows)
     sid, last = sheet_id, rows
     requests = [
         _dimension(sid, "COLUMNS", index, index + 1, {"pixelSize": width})
@@ -782,7 +783,7 @@ def grid_repair_requests(
 RESTYLE_RANGE = f"A1:{chr(ord('A') + WIDTH - 1)}{FOCUS_HEADER_ROW}"
 
 
-def restyle_requests(sheet: dict, sheet_id: int) -> list[dict]:
+def restyle_requests(sheet: dict, sheet_id: int, *, rows: int = FOCUS_GRID_ROWS) -> list[dict]:
     """Midnight over a focus tab of the agent's that was made in the classic
     look, from ``sheet`` — its entry in ``sheet_style.theme_live`` (every
     rule of the tab, and :data:`RESTYLE_RANGE`'s stored look). The tab is the agent's view, rewritten
@@ -791,7 +792,8 @@ def restyle_requests(sheet: dict, sheet_id: int) -> list[dict]:
     while it still holds the classic value, the header band only on cells
     still classic blue, and of the conditional rules only the agent's own
     (:func:`agent_rule_signatures`) are replaced — hers keep precedence. The
-    tab's colour is left alone: Midnight's is the same blue."""
+    tab's colour is left alone: Midnight's is the same blue. ``rows``: a
+    work tab's taller grid (``work_views.restyle_requests``)."""
     formats, widths, heights = style.stored_grid(sheet)
     rules = (sheet or {}).get("conditionalFormats") or []
     signatures = agent_rule_signatures(sheet_id)
@@ -806,7 +808,7 @@ def restyle_requests(sheet: dict, sheet_id: int) -> list[dict]:
     for index, (before, after) in enumerate(zip(FOCUS_COLUMN_WIDTHS, FOCUS_MIDNIGHT_WIDTHS)):
         if widths.get(index) == before:
             requests.append(style.width_request(sheet_id, index, after))
-    cells = _midnight_cells(sheet_id)
+    cells = _midnight_cells(sheet_id, rows=rows)
     header = style.header_look(sheet_id, row=FOCUS_HEADER_ROW - 1, width=WIDTH)
     requests += [request for request in cells if request != header]
     requests += style.swapped_header(sheet_id, formats, row=FOCUS_HEADER_ROW - 1, width=WIDTH)

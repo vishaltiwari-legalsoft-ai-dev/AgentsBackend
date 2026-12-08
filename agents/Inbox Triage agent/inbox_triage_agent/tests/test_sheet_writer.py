@@ -4480,7 +4480,8 @@ def test_work_tabs_are_made_in_her_order_right_of_the_fixed_tabs_each_whole_in_o
     assert sheets.grids[712500] == [sheet_layout.WORK_GRID_ROWS, 7] and 712500 not in sheets.tab_colors
     assert sheets.row("Hiring", 2, 7) == list(sheet_layout.WORK_HEADERS)
     assert sheets.cell("Hiring", 0, 0) == "Getting your list ready."
-    assert len(sheets.protected[712500]) == 1 and len(sheets.rules[712500]) == 5
+    # a new sheet: Midnight, so the Act rules and then the Status words' rules
+    assert len(sheets.protected[712500]) == 1 and len(sheets.rules[712500]) == len(work_views.rule_requests(712500))
     inbox = sheets.tabs["Inbox"]
     for name, kw in sheets.calls:
         if name == "batchUpdate:work":
@@ -4578,3 +4579,112 @@ def test_one_look_at_the_sheet_says_which_work_tabs_are_there():
     sheets.delete_tab("Client billing")
     found = sheet_writer.views_standing(SID, svc=sheets)
     assert found.work == {"t_a": ("ours", 712500), "t_b": ("deleted", None)}
+
+
+# --------------------------------------------------------------------------- #
+# The work tabs in Midnight (S6 on S4) — made in it on a Midnight sheet,
+# whichever step makes them; restyled with an existing sheet; the Status
+# words keep the system's meaning ("Your move" accent, a long wait amber,
+# theirs quiet)
+# --------------------------------------------------------------------------- #
+
+def _made(sheets: FakeSheets) -> dict:
+    """The addSheet of the last creation batch a work tab was made in."""
+    return next(r["addSheet"]["properties"] for r in _batch_of(sheets, "batchUpdate:work") if "addSheet" in r)
+
+
+def _status_looks(sheets: FakeSheets, sheet_id: int) -> dict[str, dict]:
+    column = sheet_layout.WORK_HEADERS.index("Status")
+    return {
+        rule["booleanRule"]["condition"]["values"][0]["userEnteredValue"]: rule["booleanRule"]["format"]["textFormat"]
+        for rule in sheets.rules.get(sheet_id, [])
+        if rule["booleanRule"]["condition"]["type"] == "TEXT_EQ"
+        and rule["ranges"][0].get("startColumnIndex") == column
+    }
+
+
+def _status_words_are_midnights(sheets: FakeSheets, sheet_id: int) -> None:
+    looks = _status_looks(sheets, sheet_id)
+    assert set(looks) == {"Your move", "Overdue reply", "Chasing", "Waiting on them"}, \
+        "the words the tab writes — never the Worktree's 'Waiting on us'"
+    assert looks["Your move"] == {"foregroundColor": sheet_style.rgb(sheet_style.WAITING_ON_US_TEXT), "bold": True}
+    assert looks["Chasing"] == looks["Overdue reply"] == {
+        "foregroundColor": sheet_style.rgb(sheet_style.CHASE_TEXT), "bold": True}, "amber, never red"
+    assert looks["Waiting on them"] == {"foregroundColor": sheet_style.rgb(sheet_style.MUTED_TEXT), "bold": False}
+
+
+def test_on_a_midnight_sheet_a_work_tab_is_made_in_midnight_whichever_step_makes_it():
+    sheets = FakeSheets()                                             # a new sheet: Midnight
+    sheet_writer.setup(SID, svc=sheets, focus=WANTED, work=(_want("t_a", "Hiring"),))
+    wid = sheets.tabs["Hiring"]
+    assert _made(sheets)["gridProperties"]["hideGridlines"] is True
+    assert sheets.widths[(wid, 0)] == sheet_layout.FOCUS_MIDNIGHT_WIDTHS[0]
+    assert sheets.fills[(wid, 2, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
+    creation = _batch_of(sheets, "batchUpdate:work")
+    body = [r["repeatCell"]["range"] for r in creation if "repeatCell" in r]
+    assert max(rng.get("endRowIndex", 0) for rng in body) == sheet_layout.WORK_GRID_ROWS, "the work tab's own rows"
+    content = next(r["updateCells"] for r in creation if "updateCells" in r)
+    assert content["fields"].endswith("userEnteredFormat.borders")
+    assert len(sheets.rules[wid]) == len(work_views.rule_requests(wid))
+    _status_words_are_midnights(sheets, wid)
+    assert next(iter(creation[-1])) == "createDeveloperMetadata", "the marker still last"
+
+    # The fire's own step — the fire after "Make these tabs" — reads the
+    # sheet's look off the same one read: Midnight too.
+    sheets.calls.clear()
+    (made,) = _step(sheets, _want("t_b", "Client billing"))
+    assert made.created and sheets.names() == ["get", "batchUpdate:work"], "no read of its own for the look"
+    assert _made(sheets)["gridProperties"]["hideGridlines"] is True
+    _status_words_are_midnights(sheets, made.sheet_id)
+
+
+def test_on_a_classic_sheet_a_work_tab_is_classic_like_its_sheet():
+    sheets = current_sheet()
+    sheet_writer.setup(SID, svc=sheets, work=(_want("t_a", "Hiring"),))
+    wid = sheets.tabs["Hiring"]
+    assert "hideGridlines" not in _made(sheets)["gridProperties"]
+    assert sheets.widths[(wid, 0)] == sheet_layout.FOCUS_COLUMN_WIDTHS[0]
+    assert len(sheets.rules[wid]) == len(focus_tabs.rule_requests(wid)) and not _status_looks(sheets, wid)
+    sheets.calls.clear()
+    (made,) = _step(sheets, _want("t_b", "Client billing"))
+    assert "hideGridlines" not in _made(sheets)["gridProperties"] and not _status_looks(sheets, made.sheet_id)
+
+
+def test_the_restyle_dresses_her_classic_work_tabs_once_keeping_hers_and_skips_one_made_on_that_pass():
+    sheets = current_sheet()
+    sheet_writer.setup(SID, svc=sheets, work=(_want("t_a", "Hiring"),))
+    wid = sheets.tabs["Hiring"]
+    sheets.rules[wid].insert(0, _her_rule(wid))
+    sheets.widths[(wid, 1)] = 400                                     # she widened "Next action"
+    sheets.calls.clear()
+    wanted = (_want("t_a", "Hiring", "ours", recorded="Hiring"), _want("t_b", "Vendors"))
+    done = sheet_writer.setup(SID, svc=sheets, theme=True, work=wanted)
+    assert done.theme == sheet_writer.THEME_APPLIED
+    batch = _batch_of(sheets, "batchUpdate:theme")
+    assert sheet_style.hide_gridlines(wid) in batch
+    rules = sheets.rules[wid]
+    assert rules[0] == _her_rule(wid), "hers keep precedence"
+    assert len(rules) == 1 + len(work_views.rule_requests(wid)), "the agent's swapped for Midnight's, once"
+    _status_words_are_midnights(sheets, wid)
+    assert sheets.widths[(wid, 1)] == 400 and sheets.widths[(wid, 0)] == sheet_layout.FOCUS_MIDNIGHT_WIDTHS[0]
+    assert sheets.fills[(wid, 2, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
+    new = sheets.tabs["Vendors"]
+    assert f"'sheetId': {new}" not in repr(batch), "made in Midnight on this pass: not restyled again"
+    assert len(sheets.rules[new]) == len(work_views.rule_requests(new))
+
+    sheets.calls.clear()
+    again = sheet_writer.setup(SID, svc=sheets, theme=True, work=(
+        _want("t_a", "Hiring", "ours", recorded="Hiring"), _want("t_b", "Vendors", "ours", recorded="Vendors")))
+    assert again.theme == sheet_writer.THEME_ALREADY and "batchUpdate:theme" not in sheets.names()
+    assert len(sheets.rules[wid]) == 1 + len(work_views.rule_requests(wid))
+
+
+def test_a_work_tab_she_deleted_is_not_in_the_restyle():
+    sheets = current_sheet()
+    sheet_writer.setup(SID, svc=sheets, work=(_want("t_a", "Hiring"), _want("t_b", "Vendors")))
+    gone = sheets.tabs["Vendors"]
+    sheets.delete_tab("Vendors")
+    sheets.calls.clear()
+    assert sheet_writer.setup(SID, svc=sheets, theme=True).theme == sheet_writer.THEME_APPLIED
+    batch = _batch_of(sheets, "batchUpdate:theme")
+    assert f"'sheetId': {gone}" not in repr(batch) and sheet_style.hide_gridlines(sheets.tabs["Hiring"]) in batch

@@ -2221,6 +2221,13 @@ def _theme_covers(user_id: str) -> bool:
         return False
 
 
+def _sheet_midnight(user_id: str, doc: dict) -> bool:
+    """Are the agent's view tabs written in Midnight on this fire? Yes on a
+    sheet that wears it (made new, or restyled), and for a user
+    ``INBOX_THEME`` covers (her restyle may land on this very check)."""
+    return bool((doc.get("sheet") or {}).get("themed")) or _theme_covers(user_id)
+
+
 def _focus_record(doc: dict, key: str) -> dict:
     """``focus.<key>`` of a connection document, read with a default: a
     document from before the focus tabs has no such map."""
@@ -2422,8 +2429,7 @@ def _focus_build(
     # the tabs are written in it (links, hairlines), and the hash is salted so
     # the first build after it rewrites them. A classic sheet: the very calls,
     # and the very hash, of before.
-    themed = bool((doc.get("sheet") or {}).get("themed"))
-    midnight = {"midnight": True} if themed or _theme_covers(user_id) else {}
+    midnight = {"midnight": True} if _sheet_midnight(user_id, doc) else {}
     zone = _focus_zone(doc.get("sheet") or {})
     local = now.astimezone(zone)
     reading = partial or not (
@@ -2953,11 +2959,15 @@ def _work_store_routes(
 def _work_plan(
     user_id: str, tab_id: str, sheet_id: int, previous: dict, processes: list, *, by_words: bool, title: str,
     local: datetime, zone, reading: bool, partial: bool, spreadsheet_id: str, now: datetime,
+    midnight: bool = False,
 ) -> "_FocusPlan":
     """One work tab's build: written whole when what it says changed, and
     hourly whatever it says; a part never replaces a whole. A defect costs
     this tab this build and — once — turns its stamp into "Not updated
-    since …"."""
+    since …". ``midnight``: the sheet wears Midnight — the focus tabs'
+    Midnight writer, and a hash salted so the first build after a restyle
+    rewrites the tab."""
+    look = {"midnight": True} if midnight else {}
     on_tab = f"{spreadsheet_id}:{sheet_id}"
     same_tab = previous.get("tab") == on_tab
     try:
@@ -2968,7 +2978,7 @@ def _work_plan(
             plan.record = {**previous, "at": _iso(now), "error": _work_kept_error(previous)}
             return plan
         grid = work_views.content(built_view, local=local, reading=reading, by_words=by_words, tab=title)
-        digest = focus_tabs.content_hash(grid)
+        digest = focus_tabs.content_hash(grid, **look)
         built = {
             **previous, "sheet_id": sheet_id, "tab": on_tab, "hash": digest, "rows": len(built_view.shown),
             **built_view.counts(), "partial": partial, "at": _iso(now), "error": _work_kept_error(previous),
@@ -2978,7 +2988,8 @@ def _work_plan(
         hourly = written_at is None or previous.get("stale_noted") \
             or (now - written_at).total_seconds() >= WORKTREE_REFRESH_SECONDS
         if changed or hourly:
-            plan.requests = work_views.content_requests(sheet_id, grid, stamp=focus_tabs.stamp_text(local))
+            plan.requests = work_views.content_requests(sheet_id, grid, stamp=focus_tabs.stamp_text(local),
+                                                        **look)
             plan.record = {**built, "state": work_views.OURS, "written_at": _iso(now), "stale_noted": False}
             plan.wrote = "rows" if changed else "stamp"
         else:
@@ -3054,6 +3065,7 @@ def _work_build(
             by_words=by_words.get(tab_id, True), title=items[tab_id].title, local=local, zone=zone,
             reading=reading,
             partial=partial, spreadsheet_id=spreadsheet_id, now=now,
+            **({"midnight": True} if _sheet_midnight(user_id, doc) else {}),
         ))
     return plans
 

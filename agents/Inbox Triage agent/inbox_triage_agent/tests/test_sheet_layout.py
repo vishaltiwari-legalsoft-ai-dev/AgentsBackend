@@ -2543,7 +2543,9 @@ def test_a_tab_says_how_many_are_open_how_many_wait_on_her_and_what_is_overdue_a
 def test_a_row_that_waits_on_them_is_plain_type_and_only_what_she_must_do_is_bold():
     """S7 5.5: the column is bold for her next action; the two sentences of
     a row that waits on them (and "Nothing is asked of you.") are each one
-    run that is NOT bold. Colour stays S6's: no colour in the run."""
+    run that is NOT bold. A classic run carries no colour; on a Midnight
+    sheet each carries its S7 colour (3.4, 5.5): quiet for what asks nothing
+    of her, plain ink for the chase hint."""
     rows = [_conv("w", status=wt.STATUS_WAITING_ON_THEM, action="", due=0, hours_ago=2),
             _conv("c", status=wt.STATUS_CHASING, action="", hours_ago=60), _conv("m"),
             _conv("f", action="", hours_ago=1, status=wt.STATUS_WAITING_ON_US)]
@@ -2560,6 +2562,19 @@ def test_a_row_that_waits_on_them_is_plain_type_and_only_what_she_must_do_is_bol
     assert sl.FOCUS_NO_ACTION not in str(requests), "never Act's bold 'Open the email' on these rows"
     assert [r["values"][0]["userEnteredValue"]["stringValue"] for r in _rect(requests)["rows"][3:7]] == [
         "Waiting 1 day", "Sent 2 days ago", "Sent today", "FYI"]
+
+    midnight = wk.content_requests(912, grid, stamp="Updated Tue 8 Dec at 12:00 pm (GMT+5:30)", midnight=True)
+    sw._views_only(midnight, {912})
+    sw._raw_only(midnight, what="a view")
+    cells = [row["values"][1] for row in _rect(midnight)["rows"][3:7]]
+    assert "textFormatRuns" not in cells[0], "her next action keeps the column's bold ink"
+    quiet, ink = style.rgb(style.MUTED_TEXT), style.rgb(style.BODY_TEXT)
+    assert [cell["textFormatRuns"] for cell in cells[1:]] == [
+        [{"startIndex": 0, "format": {"bold": False, "foregroundColor": ink}}],     # No reply yet. Chase them ...
+        [{"startIndex": 0, "format": {"bold": False, "foregroundColor": quiet}}],   # Nothing for you until ...
+        [{"startIndex": 0, "format": {"bold": False, "foregroundColor": quiet}}],   # Nothing is asked of you.
+    ]
+    assert _rect(midnight)["fields"].endswith("userEnteredFormat.borders"), "Midnight's writer: the hairlines"
 
 
 def test_a_work_tab_is_written_whole_as_text_with_her_filter_cleared_and_the_link_a_run():

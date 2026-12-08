@@ -972,16 +972,19 @@ def setup(
         worked = _work_once(
             spreadsheet_id, svc, meta, tabs=tabs, wanted=work, taken=taken, board=board,
             focus_made=sum(1 for r in focused if r.created),
+            **({"midnight": True} if midnight else {}),
         )
     themed = ""
     if theme:
-        # After the focus tabs: one made on this pass is already Midnight. A
-        # sheet the format pass just did is Midnight too (it wrote the theme
-        # marker), and one whose format pass failed waits for the next check.
+        # After the focus and work tabs: one made on this pass is already
+        # Midnight. A sheet the format pass just did is Midnight too (it wrote
+        # the theme marker), and one whose format pass failed waits for the
+        # next check.
         themed = THEME_ALREADY if formatting != FORMAT_ALREADY else _theme_safely(
             spreadsheet_id, svc, meta, tabs=tabs, inbox_sheet_id=inbox_sheet_id,
             upcoming_sheet_id=tabs[UPCOMING_TAB], worktree_sheet_id=worktree_sheet_id,
             made={f.key for f in focused if f.created},
+            made_work={int(w.sheet_id) for w in worked if w.created and w.sheet_id is not None},
         )
     ordering, ordering_note = _order_once(
         spreadsheet_id, svc, meta, inbox_sheet_id=inbox_sheet_id, reorder=reorder, hold=hold,
@@ -1183,7 +1186,12 @@ def work_step(spreadsheet_id: str, *, wanted: tuple[WorkWanted, ...], svc=None) 
     """The work tabs alone, on a fire whose hourly check did not run: ONE
     metadata read (the read set-up itself makes), then whatever creation or
     rename ``wanted`` needs (:func:`_work_once`). For the fire that follows
-    her "Make these tabs" — she is not made to wait for the hourly check."""
+    her "Make these tabs" — she is not made to wait for the hourly check.
+
+    A tab made here wears its sheet's look: Midnight when the sheet carries
+    the theme marker (read off the same answer), classic otherwise — and a
+    classic one on a sheet whose restyle is still to come is restyled with
+    it at that check."""
     svc = svc or service()
     meta = _metadata(spreadsheet_id, svc)
     tabs = {
@@ -1195,7 +1203,8 @@ def work_step(spreadsheet_id: str, *, wanted: tuple[WorkWanted, ...], svc=None) 
     except Exception:  # noqa: BLE001 — only where a new tab goes depends on it
         state, sheet_id = dashboard.ABSENT, None
     board = DashboardResult(state, sheet_id if state == dashboard.OURS else None)
-    return _work_once(spreadsheet_id, svc, meta, tabs=tabs, wanted=wanted, taken=set(tabs.values()), board=board)
+    return _work_once(spreadsheet_id, svc, meta, tabs=tabs, wanted=wanted, taken=set(tabs.values()), board=board,
+                      **({"midnight": True} if sheet_style.is_themed(meta) else {}))
 
 
 def _work_anchor(meta: dict, tabs: dict[str, int], board: DashboardResult, *, focus_made: int) -> int:
@@ -1219,7 +1228,7 @@ def _work_anchor(meta: dict, tabs: dict[str, int], board: DashboardResult, *, fo
 
 def _work_once(
     spreadsheet_id: str, svc, meta: dict, *, tabs: dict[str, int], wanted: tuple[WorkWanted, ...],
-    taken: set[int], board: DashboardResult, focus_made: int = 0,
+    taken: set[int], board: DashboardResult, focus_made: int = 0, midnight: bool = False,
 ) -> tuple[WorkResult, ...]:
     """Every work tab in ``wanted``, in her order: found, made, renamed, or
     left alone. One :class:`WorkResult` each; never fatal — a refusal, an
@@ -1244,7 +1253,8 @@ def _work_once(
     results: list[WorkResult] = []
     for want in wanted:
         try:
-            result = _work_tab_once(spreadsheet_id, svc, meta, want, tabs=tabs, taken=taken, index=anchor)
+            result = _work_tab_once(spreadsheet_id, svc, meta, want, tabs=tabs, taken=taken, index=anchor,
+                                    **({"midnight": True} if midnight else {}))
         except Exception:  # noqa: BLE001 — a derived extra: never the check, never the mail
             logger.exception(
                 "a12: a work tab step failed with an internal error; rows are still written and it "
@@ -1260,7 +1270,7 @@ def _work_once(
 
 def _work_tab_once(
     spreadsheet_id: str, svc, meta: dict, want: WorkWanted, *, tabs: dict[str, int], taken: set[int],
-    index: int,
+    index: int, midnight: bool = False,
 ) -> WorkResult:
     state, sheet_id, current = work_views.standing(meta, tabs, want.id, want.title)
     if state == work_views.OURS:
@@ -1310,7 +1320,8 @@ def _work_tab_once(
         return WorkResult(want.id, want.state)
 
     new_id = work_views.free_sheet_id(taken, meta)
-    requests = work_views.creation_requests(meta, want.id, want.title, sheet_id=new_id, index=index)
+    requests = work_views.creation_requests(meta, want.id, want.title, sheet_id=new_id, index=index,
+                                            **({"midnight": True} if midnight else {}))
     _raw_only(requests, what="a work tab")
 
     def on_the_sheet() -> tuple[str, int | None]:
@@ -1514,13 +1525,15 @@ def _theme_safely(spreadsheet_id: str, svc, meta: dict, **kwargs) -> str:
 def _theme_once(
     spreadsheet_id: str, svc, meta: dict, *, tabs: dict[str, int], inbox_sheet_id: int,
     upcoming_sheet_id: int, worktree_sheet_id: int | None, made: set[str] = frozenset(),
+    made_work: set[int] = frozenset(),
 ) -> str:
     """The Midnight look over an existing sheet, ONCE: nothing at all while
     the theme marker is on the sheet. Otherwise two reads — every tab's
     rules and banding, then the head rows of Inbox, Upcoming, the agent's
-    Worktree and each focus tab of the agent's (stored fills, widths,
-    heights) — and ONE atomic batch: ``sheet_style.theme_requests``, ``focus_tabs.restyle_requests``
-    for each focus tab not made on this pass, and the marker last. Every
+    Worktree and each focus and work tab of the agent's (stored fills,
+    widths, heights) — and ONE atomic batch: ``sheet_style.theme_requests``,
+    ``focus_tabs.restyle_requests`` / ``work_views.restyle_requests`` for each
+    focus and work tab not made on this pass, and the marker last. Every
     change there is compare-and-swap (see those two), so what she changed
     stays hers. A refusal costs the restyle this pass and nothing else: it
     is logged, the answer is :data:`THEME_FAILED`, and the next hourly check
@@ -1540,6 +1553,13 @@ def _theme_once(
             focus_ids[tab.key] = int(sheet_id)
             title = dashboard.title_of(tabs, int(sheet_id))
             ranges.append(f"{dashboard.quote_tab(title)}!{focus_tabs.RESTYLE_RANGE}")
+    # Her work tabs are the same family: restyled exactly like a focus tab.
+    work_ids = sorted(
+        int(sheet_id) for state, sheet_id in work_views.marked(meta, tabs).values()
+        if state == work_views.OURS and sheet_id is not None and int(sheet_id) not in made_work
+    )
+    for sheet_id in work_ids:
+        ranges.append(f"{dashboard.quote_tab(dashboard.title_of(tabs, sheet_id))}!{focus_tabs.RESTYLE_RANGE}")
     try:
         # Two reads: a get naming ranges hears only of the rules and banding
         # that touch them, and the agent's rules start at row 2.
@@ -1564,6 +1584,9 @@ def _theme_once(
         for sheet_id in focus_ids.values():
             if sheet_id in sheets:
                 requests += focus_tabs.restyle_requests(sheets[sheet_id], sheet_id)
+        for sheet_id in work_ids:
+            if sheet_id in sheets:
+                requests += work_views.restyle_requests(sheets[sheet_id], sheet_id)
         requests += sheet_style.theme_marker_requests(live)
         _run(
             svc.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": requests}),
@@ -1575,7 +1598,7 @@ def _theme_once(
             "retried on the next check", exc,
         )
         return THEME_FAILED
-    logger.info("a12: Midnight restyle applied (%d focus tab(s))", len(focus_ids))
+    logger.info("a12: Midnight restyle applied (%d focus tab(s), %d work tab(s))", len(focus_ids), len(work_ids))
     return THEME_APPLIED
 
 

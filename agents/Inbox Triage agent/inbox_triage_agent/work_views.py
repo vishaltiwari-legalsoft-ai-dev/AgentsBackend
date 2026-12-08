@@ -49,7 +49,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
-from . import focus_tabs, work_tabs, worktree
+from . import focus_tabs, sheet_style, work_tabs, worktree
 from .focus_tabs import WIDTH, _line, dated_when, due_text, same_title, waited_when
 from .profile import (
     GENERIC_KEYWORDS, SIGNAL_DOMAIN, SIGNAL_KEYWORD,
@@ -65,7 +65,10 @@ from .sheet_layout import (
     WORK_STORY_NONE_READING, WORK_STORY_ONE_NEEDS, WORK_STORY_ONE_NOT, WORK_WHEN_FYI, WORK_WHEN_SENT_MANY,
     WORK_WHEN_SENT_ONE, WORK_WHEN_SENT_TODAY,
 )
-from .worktree import STATUS_CHASING, STATUS_WAITING_ON_THEM, STATUS_WAITING_ON_US, YOUR_MOVE_STATUSES, Process
+from .worktree import (
+    STATUS_CHASING, STATUS_OVERDUE_REPLY, STATUS_WAITING_ON_THEM, STATUS_WAITING_ON_US,
+    YOUR_MOVE_STATUSES, Process,
+)
 
 # --------------------------------------------------------------------------- #
 # States — the shapes file's enum, shared by ``tabs.items[].state`` and
@@ -485,8 +488,16 @@ def status_text(process: Process) -> str:
 
 
 #: "Next action" sentences that ask nothing of her: written as one run that
-#: is not bold, under the column's bold (S7 5.5). The colour is S6's.
+#: is not bold, under the column's bold (S7 5.5).
 QUIET_ACTIONS: frozenset[str] = frozenset({WORK_NOTHING_FOR_YOU, WORK_CHASE_HINT, WORK_ACTION_FYI})
+#: Their run's colour on a Midnight sheet (S7 3.4, 5.5): what asks nothing
+#: of her is quiet; the chase hint, which may, is plain ink. A classic
+#: sheet's run leaves the colour to the cell.
+QUIET_COLOURS: dict[str, str] = {
+    WORK_NOTHING_FOR_YOU: sheet_style.MUTED_TEXT,
+    WORK_ACTION_FYI: sheet_style.MUTED_TEXT,
+    WORK_CHASE_HINT: sheet_style.BODY_TEXT,
+}
 
 
 def _longest_wait_first(process: Process) -> tuple:
@@ -603,19 +614,30 @@ def pending() -> list[list[str]]:
     return [_line(FOCUS_PENDING_STORY), _line(FOCUS_PENDING_HOW), list(WORK_HEADERS)]
 
 
-def content_requests(sheet_id: int, grid: list[list[str]], *, stamp: str, clear_filter: bool = True) -> list[dict]:
+def content_requests(
+    sheet_id: int, grid: list[list[str]], *, stamp: str, clear_filter: bool = True,
+    midnight: bool = False,
+) -> list[dict]:
     """The whole rectangle, rows 1 to :data:`LAST_ROW` — the focus tabs'
     writer, a taller rectangle: her filter cleared first, text only, the
     link a text run — and each :data:`QUIET_ACTIONS` sentence one run that
-    is not bold, so only what she has to do is bold in "Next action"."""
+    is not bold, so only what she has to do is bold in "Next action".
+    ``midnight``: the focus tabs' Midnight writer (link colour, a hairline
+    under each conversation row), and each quiet sentence's run in its S7
+    colour (:data:`QUIET_COLOURS`)."""
     requests = focus_tabs.content_requests(
-        sheet_id, grid, stamp=stamp, clear_filter=clear_filter, last_row=LAST_ROW)
+        sheet_id, grid, stamp=stamp, clear_filter=clear_filter, last_row=LAST_ROW,
+        **({"midnight": True} if midnight else {}))
     column = WORK_HEADERS.index("Next action")
     for request in requests:
         for row in (request.get("updateCells") or {}).get("rows", [])[FOCUS_FIRST_ROW - 1:]:
             cell = row["values"][column]
-            if (cell.get("userEnteredValue") or {}).get("stringValue") in QUIET_ACTIONS:
-                cell["textFormatRuns"] = [{"startIndex": 0, "format": {"bold": False}}]
+            text = (cell.get("userEnteredValue") or {}).get("stringValue")
+            if text in QUIET_ACTIONS:
+                run = {"bold": False}
+                if midnight:
+                    run["foregroundColor"] = sheet_style.rgb(QUIET_COLOURS[text])
+                cell["textFormatRuns"] = [{"startIndex": 0, "format": run}]
     return requests
 
 
@@ -711,13 +733,35 @@ def free_sheet_id(taken: set[int], meta: dict | None = None) -> int:
     return sheet_id
 
 
-def creation_requests(meta: dict, tab_id: str, title: str, *, sheet_id: int, index: int) -> list[dict]:
+def creation_requests(
+    meta: dict, tab_id: str, title: str, *, sheet_id: int, index: int, midnight: bool = False,
+) -> list[dict]:
     """The whole tab as ONE atomic batch, the focus tabs' recipe: any stale
     marker of its own dropped (a tab she deleted and asked back), the tab
     added at ``index`` under the chosen id, its look, its first words and
     header, the colour rules on "When", the edit warning, and — last — the
-    marker. No tab colour: blue marks only the tab to open first."""
+    marker. No tab colour: blue marks only the tab to open first.
+    ``midnight``: the Act tab's Midnight look (no gridlines, hairlines, the
+    approved widths, wraps and tints) and the Status words' typography."""
     *stale, marker = focus_tabs.marker_requests_for(meta, marker_key(tab_id), sheet_id)
+    if midnight:
+        return [
+            *stale,
+            {"addSheet": {"properties": {
+                "sheetId": sheet_id, "title": title, "index": index,
+                "gridProperties": {
+                    "rowCount": WORK_GRID_ROWS, "columnCount": WIDTH, "frozenRowCount": FOCUS_HEADER_ROW,
+                    "hideGridlines": True,
+                },
+            }}},
+            *focus_tabs.look_requests(sheet_id, rows=WORK_GRID_ROWS, wraps=WORK_COLUMN_WRAPS, midnight=True),
+            *content_requests(sheet_id, pending(), stamp="", clear_filter=False, midnight=True),
+            *rule_requests(sheet_id),
+            {"addProtectedRange": {"protectedRange": {
+                "range": {"sheetId": sheet_id}, "description": FOCUS_PROTECTION_NOTE, "warningOnly": True,
+            }}},
+            marker,
+        ]
     return [
         *stale,
         {"addSheet": {"properties": {
@@ -734,6 +778,47 @@ def creation_requests(meta: dict, tab_id: str, title: str, *, sheet_id: int, ind
         }}},
         marker,
     ]
+
+
+#: Midnight's Status typography on a work tab, the Worktree's words with the
+#: shared system's meaning: your move accent bold; a wait gone on too long
+#: amber bold; theirs muted. Text only, no fill.
+_STATUS_LOOKS: tuple[tuple[str, str, bool], ...] = (
+    (WORK_STATUS_YOUR_MOVE, sheet_style.WAITING_ON_US_TEXT, True),
+    (STATUS_OVERDUE_REPLY, sheet_style.CHASE_TEXT, True),
+    (STATUS_CHASING, sheet_style.CHASE_TEXT, True),
+    (STATUS_WAITING_ON_THEM, sheet_style.WAITING_ON_THEM_TEXT, False),
+)
+_STATUS_COL = WORK_HEADERS.index("Status")
+
+
+def rule_requests(sheet_id: int, *, start: int = 0) -> list[dict]:
+    """A Midnight work tab's conditional rules: the Act tab's ("When" tints,
+    the stale stamp), then the Status words'. Built-in text conditions, so
+    a ";" locale takes them."""
+    requests = focus_tabs.rule_requests(sheet_id, midnight=True, start=start)
+    status = {"sheetId": sheet_id, "startRowIndex": focus_tabs.FOCUS_FIRST_ROW - 1,
+              "startColumnIndex": _STATUS_COL, "endColumnIndex": _STATUS_COL + 1}
+    requests += [
+        focus_tabs._text_rule(dict(status), "TEXT_EQ", word, sheet_style.look(None, color, bold=bold),
+                              start + len(requests) + offset)
+        for offset, (word, color, bold) in enumerate(_STATUS_LOOKS)
+    ]
+    return requests
+
+
+def restyle_requests(sheet: dict, sheet_id: int) -> list[dict]:
+    """Midnight over a work tab made in the classic look (``INBOX_THEME``):
+    the focus tabs' restyle exactly (compare-and-swap widths, head heights
+    and header band; the agent's rules matched exactly and replaced, hers
+    kept first), over the work tab's taller grid, gridlines off, then the
+    Status words' rules after the rest."""
+    requests = focus_tabs.restyle_requests(sheet, sheet_id, rows=WORK_GRID_ROWS)
+    rules = (sheet or {}).get("conditionalFormats") or []
+    signatures = focus_tabs.agent_rule_signatures(sheet_id)
+    kept = len(rules) - sum(1 for rule in rules if focus_tabs.rule_signature(rule) in signatures)
+    when = len(focus_tabs.rule_requests(sheet_id, midnight=True))
+    return requests + rule_requests(sheet_id, start=kept)[when:]
 
 
 def rename_requests(sheet_id: int, title: str) -> list[dict]:

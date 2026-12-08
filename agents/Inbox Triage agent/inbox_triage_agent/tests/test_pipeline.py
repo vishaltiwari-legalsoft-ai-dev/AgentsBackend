@@ -10928,3 +10928,60 @@ def test_a_defect_in_the_work_tabs_never_costs_the_mail_the_worktree_or_the_fixe
     assert len(sheet.worktree) == 2
     assert _record(working, WORK_A)["error"] == pipeline.FOCUS_INTERNAL_ERROR
     assert sheet.work_column(WORK_ID, "Conversation") == ["Paralegal search"], "the tab keeps what it showed"
+
+
+def test_on_a_midnight_sheet_her_work_tab_is_made_and_filled_in_midnight(working, mailbox, sheet):
+    """S6 on S4: on a sheet that wears Midnight the tab the fire makes is
+    Midnight from its creation batch (the look read off the fire's one read),
+    and its fill is Midnight's writer — a hairline under each conversation
+    row, the link in link colour."""
+    from inbox_triage_agent import sheet_style
+
+    grid = sheet.grid_sheet
+    grid.metadata.append({"metadataId": 2, "metadataKey": sheet_style.THEME_MARKER_KEY,
+                          "metadataValue": sheet_style.THEME_VERSION})
+    working.connections[UID]["sheet"]["themed"] = True
+    _tabs(working, _work_item(WORK_A, "Paralegals", about="Paralegal hiring for clients"))
+    _asks(mailbox, "a")
+
+    assert pipeline.fire(UID, email=EMAIL, now=NOW).ok
+
+    assert grid.names() == ["get", "batchUpdate:work"], "no read of its own for the look"
+    creation = [c[1]["body"]["requests"] for c in grid.calls if c[0] == "batchUpdate:work"][-1]
+    made = next(r["addSheet"]["properties"] for r in creation if "addSheet" in r)
+    assert made["sheetId"] == WORK_ID and made["gridProperties"]["hideGridlines"] is True
+    (batch,) = sheet.view_writes
+    fill = next(r["updateCells"] for r in batch
+                if "updateCells" in r and r["updateCells"]["start"]["sheetId"] == WORK_ID)
+    assert fill["fields"].endswith("userEnteredFormat.borders")
+    row = fill["rows"][3]["values"]
+    assert row[1]["userEnteredFormat"]["borders"] == {"bottom": sheet_style.rule_line()}
+    assert row[6]["textFormatRuns"][0]["format"]["foregroundColor"] == sheet_style.rgb(sheet_style.LINK_TEXT)
+    assert sheet.focus_row(WORK_ID, 4)[4] == "Your move"
+
+
+def test_a_work_tabs_build_on_a_midnight_sheet_has_a_hash_of_its_own_so_a_restyle_rewrites_it():
+    """The classic tab was written five minutes ago and says the same words
+    now: classic sends nothing; once the sheet wears Midnight the very same
+    words are rewritten whole in Midnight's writer, so the restyled tab gets
+    its hairlines and link colour on the first build, not an hour later."""
+    local = NOW.astimezone(TEAM_TIMEZONE)
+    common = dict(by_words=True, title="Paralegals", local=local, zone=TEAM_TIMEZONE, reading=False,
+                  partial=False, spreadsheet_id=SID, now=NOW)
+
+    def fields(plan):
+        return next(r["updateCells"]["fields"] for r in plan.requests if "updateCells" in r)
+
+    classic = pipeline._work_plan(UID, WORK_A, WORK_ID, {}, [], **common)
+    midnight = pipeline._work_plan(UID, WORK_A, WORK_ID, {}, [], midnight=True, **common)
+    assert classic.record["hash"] != midnight.record["hash"]
+    assert not fields(classic).endswith("borders") and fields(midnight).endswith("userEnteredFormat.borders")
+
+    later = dict(common, now=NOW + timedelta(minutes=5))
+    same = pipeline._work_plan(UID, WORK_A, WORK_ID, classic.record, [], **later)
+    assert same.wrote == "none" and same.requests == [], "the same words on a classic sheet: nothing sent"
+    after = pipeline._work_plan(UID, WORK_A, WORK_ID, classic.record, [], midnight=True, **later)
+    assert after.wrote == "rows" and fields(after).endswith("userEnteredFormat.borders")
+    again = pipeline._work_plan(UID, WORK_A, WORK_ID, after.record, [], midnight=True,
+                                **dict(common, now=NOW + timedelta(minutes=10)))
+    assert again.wrote == "none", "rewritten once, then hash-gated as before"
