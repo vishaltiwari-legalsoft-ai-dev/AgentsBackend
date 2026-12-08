@@ -308,6 +308,96 @@ FOCUS_LONG_NO_DATE_NOTE = (
 )
 
 
+# --------------------------------------------------------------------------- #
+# The work tabs (v2, S4) — one per tab she confirmed in Agent Hub, named by
+# her. The same layout family as "Act within 3 days": story line and stamp,
+# how a row leaves, the header, the conversations. Rules and requests are
+# ``work_tabs``; the look is ``sheet_style``'s, never a colour of its own.
+# --------------------------------------------------------------------------- #
+
+#: Spreadsheet developer metadata ``<prefix><tab id>`` holds that work tab's
+#: sheet id; the tab id is the one Agent Hub gave it (``tabs.items[].id``).
+WORK_MARKER_PREFIX = "agentos.a12.work."
+#: Read left to right: when, what to do, about what, who, whose move, the
+#: real date, and the email. All seven are the agent's; her notes belong on
+#: Inbox. "Status" is the Worktree's own word for whose move it is.
+WORK_HEADERS: tuple[str, ...] = (
+    "When", "Next action", "Conversation", "From", "Status", "Due date", "Link",
+)
+#: Pixels, in :data:`WORK_HEADERS` order — the Act tab's widths.
+WORK_COLUMN_WIDTHS: tuple[int, ...] = FOCUS_COLUMN_WIDTHS
+#: ``wrapStrategy`` of each column from the first conversation row down:
+#: every column wraps but the link ("Open email") — and "When", whose words
+#: are at most "Sent 120 days ago" (125 px at 10 pt in the 128 px column: it
+#: never needs a second line, and a cell with a filled neighbour is clipped,
+#: not spilled) and which carries the footer lines, which must read across
+#: the empty row they sit on.
+WORK_COLUMN_WRAPS: tuple[str, ...] = (
+    "OVERFLOW_CELL", "WRAP", "WRAP", "WRAP", "WRAP", "WRAP", "CLIP",
+)
+#: The grid a work tab is created with: three head rows, the cap's worth of
+#: conversations (``work_tabs.WORK_MAX_ROWS``), a blank row and two footer
+#: lines fit in it with room over.
+WORK_GRID_ROWS = 212
+#: "When" on a row that waits on THEM (Waiting on them, Chasing): the whole
+#: days since her last message, which is the thread's last (S7 3.7). Never
+#: "Waiting N days" on such a row — she is not the one waiting. Rows that
+#: are her move use the Act tab's words; a row that asks nobody, "FYI".
+WORK_WHEN_SENT_TODAY = "Sent today"
+WORK_WHEN_SENT_ONE = "Sent 1 day ago"
+WORK_WHEN_SENT_MANY = "Sent {days} days ago"
+WORK_WHEN_FYI = "FYI"
+#: "Next action" on rows that ask nothing of her (S7 5.5). Code's words,
+#: never model text, and never Act's bold "Open the email to see what is
+#: needed.": each is written as one text run that is NOT bold.
+WORK_NOTHING_FOR_YOU = "Nothing for you until they reply."
+WORK_CHASE_HINT = "No reply yet. Chase them if you still need an answer."
+WORK_ACTION_FYI = "Nothing is asked of you."
+#: "Status" for a row that is her move: the Worktree's "Waiting on us" says
+#: the same thing in the words of a shared inbox. "Overdue reply",
+#: "Chasing" and "Waiting on them" stay as the Worktree says them.
+WORK_STATUS_YOUR_MOVE = "Your move"
+#: "Status" for a row that would be her move but asks her nothing — no open
+#: action, no usable due date, not "Needs review" (S7 5.3 item 2). Shown on
+#: work tabs only for now; the Worktree keeps its words until its own slice.
+STATUS_NOTHING_ASKED = "Nothing asked"
+#: Row 1 (S7 5.5). {tab} is the tab's name, {open} and {need} carry
+#: thousands separators; {need} is the tab's ``your_move``.
+WORK_STORY_MANY = "{open} open conversations in {tab}. {need} need you."
+WORK_STORY_MANY_ONE = "{open} open conversations in {tab}. 1 needs you."
+WORK_STORY_MANY_NONE = "{open} open conversations in {tab}. None needs you right now."
+WORK_STORY_ONE_NEEDS = "1 open conversation in {tab}. It needs you."
+WORK_STORY_ONE_NOT = "1 open conversation in {tab}. It does not need you right now."
+WORK_STORY_EMPTY = "No open conversations in {tab} right now."
+WORK_STORY_NONE_READING = "None found yet."
+#: Row 2: what the tab holds and how a row leaves.
+WORK_HOW = (
+    "Every open conversation the agent filed under {tab}, with the ones that need you first. "
+    "To clear a row, reply, or set its Status to Done or Ignore on the Inbox tab."
+)
+WORK_HOW_EMPTY = "Conversations the agent files under {tab} appear here within a few minutes."
+#: The footer's last line: how rows are picked, by the kind of tab.
+WORK_PICKED_SUGGESTED = (
+    "Rows are picked by the subjects and senders the agent found for this kind of work. "
+    "It can be wrong, so check anything that matters."
+)
+WORK_PICKED_OWN = (
+    "Rows are picked by the words of this tab's name and description in email subjects. "
+    "It can be wrong, so check anything that matters."
+)
+#: The stamp of a tab she turned off in Agent Hub: written once, then the
+#: tab is left exactly as it is. {when} is ``focus_tabs.clock_text`` of the
+#: last good write.
+WORK_PAUSED = "Paused: not updated since {when}. Turn it back on in Inbox Triage in Agent Hub."
+WORK_PAUSED_NEVER = "Paused. Turn it back on in Inbox Triage in Agent Hub."
+#: The record's reason when she renamed a work tab in Sheets to a name the
+#: panel would refuse (S5's name rules): the panel keeps her name for it, the
+#: tab keeps hers. {why} is S5's sentence for the rule it breaks.
+WORK_SHEET_NAME_KEPT = (
+    "You renamed this tab “{title}” in your sheet. {why} Agent Hub keeps the name “{name}”."
+)
+
+
 def _whole(col: int) -> str:
     letter = column_letter(col)
     return f"{INBOX_TAB}!{letter}:{letter}"

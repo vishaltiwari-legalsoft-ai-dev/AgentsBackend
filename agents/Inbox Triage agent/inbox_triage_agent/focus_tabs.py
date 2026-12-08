@@ -218,14 +218,25 @@ def act_when(process: Process, local: datetime) -> str:
     The date is the one the tab shows the row by (``worktree.tab_due``)."""
     due = worktree.tab_due(process, local=local)
     if due is not None:
-        ahead = (due - local.date()).days
-        if ahead < -1:
-            return FOCUS_WHEN_OVERDUE_MANY.format(days=-ahead)
-        if ahead == -1:
-            return FOCUS_WHEN_OVERDUE_ONE
-        if ahead == 0:
-            return FOCUS_WHEN_TODAY
-        return FOCUS_WHEN_TOMORROW if ahead == 1 else FOCUS_WHEN_IN.format(days=ahead)
+        return dated_when(due, local.date())
+    return waited_when(process, local)
+
+
+def dated_when(due: date, today: date) -> str:
+    """The Act tab's words for a due date against the sheet's today:
+    "Overdue 3 days", "Today", "Tomorrow", "In 5 days"."""
+    ahead = (due - today).days
+    if ahead < -1:
+        return FOCUS_WHEN_OVERDUE_MANY.format(days=-ahead)
+    if ahead == -1:
+        return FOCUS_WHEN_OVERDUE_ONE
+    if ahead == 0:
+        return FOCUS_WHEN_TODAY
+    return FOCUS_WHEN_TOMORROW if ahead == 1 else FOCUS_WHEN_IN.format(days=ahead)
+
+
+def waited_when(process: Process, local: datetime) -> str:
+    """The Act tab's words for how long an undated request has waited."""
     waited = worktree.days_waited(process, local=local)
     if waited <= 0:
         return FOCUS_WHEN_CAME_TODAY
@@ -477,11 +488,12 @@ def _hairline(cell: dict) -> dict:
 
 def content_requests(
     sheet_id: int, grid: list[list[str]], *, stamp: str, clear_filter: bool = True,
-    midnight: bool = False,
+    last_row: int = LAST_ROW, midnight: bool = False,
 ) -> list[dict]:
-    """The whole rectangle — rows 1 to :data:`LAST_ROW`, every column — as
-    ONE ``updateCells``: ``grid`` on top, blanks under it. Text only; a URL
-    in the Link column of a conversation row becomes the words "Open email"
+    """The whole rectangle — rows 1 to ``last_row`` (:data:`LAST_ROW` for a
+    focus tab; a work tab's is taller), every column — as ONE
+    ``updateCells``: ``grid`` on top, blanks under it. Text only; a URL in
+    the Link column of a conversation row becomes the words "Open email"
     linked by a text run, exactly as the Dashboard's plan rows are.
 
     Ahead of it, ``clearBasicFilter`` on this tab (``clear_filter``; not in
@@ -490,10 +502,10 @@ def content_requests(
     today's — live conversations gone from a tab that exists to show them.
     The tab is the agent's and rewritten whole; a view of it is not kept.
     Sheets takes the request on a tab with no filter and does nothing."""
-    if len(grid) > LAST_ROW or any(len(row) != WIDTH for row in grid):
+    if len(grid) > last_row or any(len(row) != WIDTH for row in grid):
         raise ValueError("a focus tab's content does not fit its rectangle")
     rows: list[dict] = []
-    for index in range(LAST_ROW):
+    for index in range(last_row):
         line = grid[index] if index < len(grid) else [""] * WIDTH
         cells = [_text_cell(value) for value in line]
         conversation = index >= FOCUS_FIRST_ROW - 1 and bool(line[_LINK])
@@ -620,12 +632,12 @@ def rule_requests(sheet_id: int, *, midnight: bool = False, start: int = 0) -> l
             for index, (rng, kind, text, fmt) in enumerate(rules)]
 
 
-def _midnight_cells(sheet_id: int) -> list[dict]:
+def _midnight_cells(sheet_id: int, *, rows: int = FOCUS_GRID_ROWS) -> list[dict]:
     """Midnight's cell formats on a focus tab (no widths or heights): quiet
     head rows, the header band, ink body text with padding, the bold "what to
     do" column, a muted "When" column, wrap on every text column and the
-    link in link colour. No gridlines."""
-    sid, last = sheet_id, FOCUS_GRID_ROWS
+    link in link colour. No gridlines. ``rows``: a work tab's taller grid."""
+    sid, last = sheet_id, rows
     g = style.grid_range
     head = (0, 6, 0, 8)
     requests = [
@@ -651,16 +663,21 @@ def _midnight_cells(sheet_id: int) -> list[dict]:
     return requests
 
 
-def look_requests(sheet_id: int, *, midnight: bool = False) -> list[dict]:
+def look_requests(
+    sheet_id: int, *, rows: int = FOCUS_GRID_ROWS, wraps: tuple[str, ...] = FOCUS_COLUMN_WRAPS,
+    midnight: bool = False,
+) -> list[dict]:
     """Widths, the three head rows' heights, and every cell's format. Applied
-    once, in the creation batch; what she changes afterwards stays hers."""
+    once, in the creation batch; what she changes afterwards stays hers.
+    ``rows`` and ``wraps`` are a work tab's own when it is one of those (in
+    Midnight every family tab wraps the same: only the link clips)."""
     if midnight:
         requests = [style.width_request(sheet_id, index, width)
                     for index, width in enumerate(FOCUS_MIDNIGHT_WIDTHS)]
         requests += [style.height_request(sheet_id, row, row + 1, pixels)
                      for row, pixels in enumerate(FOCUS_MIDNIGHT_HEAD_PIXELS)]
-        return requests + _midnight_cells(sheet_id)
-    sid, last = sheet_id, FOCUS_GRID_ROWS
+        return requests + _midnight_cells(sheet_id, rows=rows)
+    sid, last = sheet_id, rows
     requests = [
         _dimension(sid, "COLUMNS", index, index + 1, {"pixelSize": width})
         for index, width in enumerate(FOCUS_COLUMN_WIDTHS)
@@ -685,7 +702,7 @@ def look_requests(sheet_id: int, *, midnight: bool = False) -> list[dict]:
     ]
     requests += [
         _format(sid, index + 1, FOCUS_FIRST_ROW, index + 1, last, wrap=wrap)
-        for index, wrap in enumerate(FOCUS_COLUMN_WRAPS)
+        for index, wrap in enumerate(wraps)
     ]
     return requests
 
@@ -694,14 +711,19 @@ def marker_requests(meta: dict, tab: Tab, sheet_id: int) -> list[dict]:
     """``[drop any marker of this tab's that is in ``meta``…, write this one]``
     — the first part goes at the head of the creation batch and the last
     request at its very end."""
+    return marker_requests_for(meta, tab.marker_key, sheet_id)
+
+
+def marker_requests_for(meta: dict, key: str, sheet_id: int) -> list[dict]:
+    """:func:`marker_requests` by the marker's key — a work tab's too."""
     requests: list[dict] = [
         {"deleteDeveloperMetadata": {"dataFilter": {
             "developerMetadataLookup": {"metadataId": entry["metadataId"]}}}}
         for entry in (meta or {}).get("developerMetadata") or []
-        if entry.get("metadataKey") == tab.marker_key and entry.get("metadataId") is not None
+        if entry.get("metadataKey") == key and entry.get("metadataId") is not None
     ]
     requests.append({"createDeveloperMetadata": {"developerMetadata": {
-        "metadataKey": tab.marker_key, "metadataValue": str(sheet_id),
+        "metadataKey": key, "metadataValue": str(sheet_id),
         "location": {"spreadsheet": True}, "visibility": "DOCUMENT",
     }}})
     return requests
@@ -735,14 +757,17 @@ def creation_requests(meta: dict, tab: Tab, *, sheet_id: int, index: int, midnig
     ]
 
 
-def grid_repair_requests(sheet_id: int, *, rows: int | None, columns: int | None) -> list[dict]:
+def grid_repair_requests(
+    sheet_id: int, *, rows: int | None, columns: int | None, want_rows: int = FOCUS_GRID_ROWS,
+) -> list[dict]:
     """Rows or columns she deleted from the agent's tab, added back at the
     end — a write to a cell outside the grid is refused whole. ``None`` (the
-    read did not say) is not a size: nothing is guessed."""
+    read did not say) is not a size: nothing is guessed. ``want_rows`` is a
+    work tab's taller grid when it is one."""
     requests: list[dict] = []
-    if rows is not None and rows < FOCUS_GRID_ROWS:
+    if rows is not None and rows < want_rows:
         requests.append({"appendDimension": {
-            "sheetId": sheet_id, "dimension": "ROWS", "length": FOCUS_GRID_ROWS - int(rows)}})
+            "sheetId": sheet_id, "dimension": "ROWS", "length": want_rows - int(rows)}})
     if columns is not None and columns < WIDTH:
         requests.append({"appendDimension": {
             "sheetId": sheet_id, "dimension": "COLUMNS", "length": WIDTH - int(columns)}})
@@ -758,7 +783,7 @@ def grid_repair_requests(sheet_id: int, *, rows: int | None, columns: int | None
 RESTYLE_RANGE = f"A1:{chr(ord('A') + WIDTH - 1)}{FOCUS_HEADER_ROW}"
 
 
-def restyle_requests(sheet: dict, sheet_id: int) -> list[dict]:
+def restyle_requests(sheet: dict, sheet_id: int, *, rows: int = FOCUS_GRID_ROWS) -> list[dict]:
     """Midnight over a focus tab of the agent's that was made in the classic
     look, from ``sheet`` — its entry in ``sheet_style.theme_live`` (every
     rule of the tab, and :data:`RESTYLE_RANGE`'s stored look). The tab is the agent's view, rewritten
@@ -767,7 +792,8 @@ def restyle_requests(sheet: dict, sheet_id: int) -> list[dict]:
     while it still holds the classic value, the header band only on cells
     still classic blue, and of the conditional rules only the agent's own
     (:func:`agent_rule_signatures`) are replaced — hers keep precedence. The
-    tab's colour is left alone: Midnight's is the same blue."""
+    tab's colour is left alone: Midnight's is the same blue. ``rows``: a
+    work tab's taller grid (``work_views.restyle_requests``)."""
     formats, widths, heights = style.stored_grid(sheet)
     rules = (sheet or {}).get("conditionalFormats") or []
     signatures = agent_rule_signatures(sheet_id)
@@ -782,7 +808,7 @@ def restyle_requests(sheet: dict, sheet_id: int) -> list[dict]:
     for index, (before, after) in enumerate(zip(FOCUS_COLUMN_WIDTHS, FOCUS_MIDNIGHT_WIDTHS)):
         if widths.get(index) == before:
             requests.append(style.width_request(sheet_id, index, after))
-    cells = _midnight_cells(sheet_id)
+    cells = _midnight_cells(sheet_id, rows=rows)
     header = style.header_look(sheet_id, row=FOCUS_HEADER_ROW - 1, width=WIDTH)
     requests += [request for request in cells if request != header]
     requests += style.swapped_header(sheet_id, formats, row=FOCUS_HEADER_ROW - 1, width=WIDTH)
