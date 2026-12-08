@@ -19,8 +19,10 @@ written. Otherwise the agent creates its own.
 **Created whole or not at all.** The tab, its look, its header, its colour
 rules, its warning-only protection and its marker are ONE atomic batch
 (:func:`creation_requests`), marker last, with the sheet id chosen up front.
-Nothing in it is a formula — the colour rules are built-in text conditions —
-so a sheet whose locale separates arguments with ";" takes it like any other.
+Nothing in it is a formula with an argument separator — the colour rules are
+built-in text conditions, and Midnight's stale band reads one letter with a
+one-argument ``LEFT`` — so a sheet whose locale separates arguments with ";"
+takes it like any other.
 
 **Written RAW, the whole rectangle.** Every write replaces rows 1 to
 :data:`LAST_ROW` in one ``updateCells`` addressed by sheet id
@@ -69,7 +71,10 @@ from .sheet_layout import (
     FOCUS_WHEN_WAITING_ONE, INBOX_TAB, MONTH_NAMES, UPCOMING_TAB, WORKTREE_TAB,
 )
 from . import sheet_style as style
-from .sheet_layout import FOCUS_MIDNIGHT_HEAD_PIXELS, FOCUS_MIDNIGHT_WIDTHS, FOCUS_MIDNIGHT_WRAPS
+from .sheet_layout import (
+    FOCUS_MIDNIGHT_1_HEAD_PIXELS, FOCUS_MIDNIGHT_HEAD_PIXELS, FOCUS_MIDNIGHT_WIDTHS, FOCUS_MIDNIGHT_WRAPS,
+    FOCUS_STALE_MIDNIGHT, FOCUS_STAMP_MIDNIGHT,
+)
 from .sheet_style import Classic, _cell_format, rgb
 
 #: The classic look's values, which every request built with
@@ -174,6 +179,15 @@ class Tab:
         return FOCUS_MARKER_PREFIX + self.key
 
 
+def tab_color(tab: Tab, *, midnight: bool = False) -> str | None:
+    """The colour ``tab`` is made with. Classic: its own (only the tab to
+    open first has one). Midnight, tab colours as a system (S7 3.5): the tab
+    to open first keeps blue, every other tab the agent writes is slate."""
+    if midnight:
+        return tab.color or style.AGENT_TAB_COLOR
+    return tab.color
+
+
 # --------------------------------------------------------------------------- #
 # Words
 # --------------------------------------------------------------------------- #
@@ -202,14 +216,16 @@ def clock_text(local: datetime) -> str:
     )
 
 
-def stamp_text(local: datetime) -> str:
-    return FOCUS_STAMP.format(when=clock_text(local))
+def stamp_text(local: datetime, *, midnight: bool = False) -> str:
+    """``midnight``: signed, as every Midnight tab is (S7 3.9)."""
+    return (FOCUS_STAMP_MIDNIGHT if midnight else FOCUS_STAMP).format(when=clock_text(local))
 
 
-def stale_text(last_written: datetime) -> str:
+def stale_text(last_written: datetime, *, midnight: bool = False) -> str:
     """What the stamp says when a build could not be made: the time of the
-    last good write, which is how old the rows under it are."""
-    return FOCUS_STALE.format(when=clock_text(last_written))
+    last good write, which is how old the rows under it are. ``midnight``:
+    S7's words, which also turn the band cream (:data:`STALE_BAND_FORMULA`)."""
+    return (FOCUS_STALE_MIDNIGHT if midnight else FOCUS_STALE).format(when=clock_text(last_written))
 
 
 def act_when(process: Process, local: datetime) -> str:
@@ -476,14 +492,25 @@ def _midnight_link_cell(url: str) -> dict:
     }
 
 
+def _bordered(cell: dict, borders: dict) -> dict:
+    out = dict(cell)
+    fmt = dict(out.get("userEnteredFormat") or {})
+    fmt["borders"] = borders
+    out["userEnteredFormat"] = fmt
+    return out
+
+
 def _hairline(cell: dict) -> dict:
     """``cell`` with the row's hairline under it (rule change 7: drawn by the
     content write, under conversation rows only)."""
-    out = dict(cell)
-    fmt = dict(out.get("userEnteredFormat") or {})
-    fmt["borders"] = {"bottom": style.rule_line()}
-    out["userEnteredFormat"] = fmt
-    return out
+    return _bordered(cell, {"bottom": style.rule_line()})
+
+
+def _chip_gap(cell: dict) -> dict:
+    """A "When" cell with white 3 px edges above and below, so one chip
+    reads apart from the next (S7 3.3: the When column carries the gaps,
+    the hairline starts at the column after it)."""
+    return _bordered(cell, {"top": style.chip_gap(), "bottom": style.chip_gap()})
 
 
 def content_requests(
@@ -512,7 +539,7 @@ def content_requests(
         if conversation:
             cells[_LINK] = (_midnight_link_cell if midnight else _link_cell)(line[_LINK])
         if midnight and conversation:
-            cells = [_hairline(cell) for cell in cells]
+            cells = [_chip_gap(cells[0])] + [_hairline(cell) for cell in cells[1:]]
         rows.append({"values": cells})
     rows[FOCUS_STORY_ROW - 1]["values"][WIDTH - 1] = _text_cell(stamp)
     return [
@@ -520,9 +547,10 @@ def content_requests(
         {"updateCells": {
             "start": {"sheetId": sheet_id, "rowIndex": 0, "columnIndex": 0},
             "rows": rows,
-            # Midnight also writes every cell's borders: the hairline under a
-            # conversation row, none anywhere else — so a row that is no
-            # longer a conversation loses its line.
+            # Midnight also writes every cell's borders: on a conversation
+            # row the chip gaps on "When" and the hairline under the rest,
+            # none anywhere else — so a row that is no longer a conversation
+            # loses its lines.
             "fields": _CONTENT_FIELDS + (",userEnteredFormat.borders" if midnight else ""),
         }},
     ]
@@ -564,12 +592,23 @@ def _rule_ranges(sheet_id: int) -> tuple[dict, dict]:
     return when, stamp
 
 
+#: Midnight's stale band (S7 3.8): row 1 turns cream while the stamp says
+#: the tab was not updated. A formula, because the band colours by another
+#: cell than its own — and one with no argument separator, so a ";" locale
+#: takes it exactly as a "," one does. Of everything the stamp cell may say
+#: (signed stamp, stale, paused, empty) only the stale words begin with "N".
+STALE_BAND_FORMULA = f'=LEFT(${chr(ord("A") + WIDTH - 1)}${FOCUS_STORY_ROW})="{FOCUS_STALE_PREFIX[0]}"'
+
+
 def _midnight_rules(sheet_id: int) -> list[tuple[dict, str, str, dict]]:
     """Midnight's "When": the chip fills only for time urgency — red tint for
     a passed date, amber for today or tomorrow — and "In N days" plain ink
-    over the column's muted base (rule change 6). The stamp turns amber when
-    it says the tab was not updated."""
-    when, stamp = _rule_ranges(sheet_id)
+    over the column's muted base (rule change 6). The whole band turns cream
+    with amber-brown bold words when the stamp says the tab was not updated
+    (S7 4.5 P1, which replaces the stamp-only rule)."""
+    when, _ = _rule_ranges(sheet_id)
+    band = {"sheetId": sheet_id, "startRowIndex": FOCUS_STORY_ROW - 1, "endRowIndex": FOCUS_STORY_ROW,
+            "startColumnIndex": 0, "endColumnIndex": WIDTH}
     soon = style.look(style.DUE_SOON_FILL, style.DUE_SOON_TEXT, bold=True)
     return [
         (when, "TEXT_STARTS_WITH", FOCUS_OVERDUE_WORD,
@@ -577,7 +616,8 @@ def _midnight_rules(sheet_id: int) -> list[tuple[dict, str, str, dict]]:
         (dict(when), "TEXT_EQ", FOCUS_WHEN_TODAY, soon),
         (dict(when), "TEXT_EQ", FOCUS_WHEN_TOMORROW, dict(soon)),
         (dict(when), "TEXT_STARTS_WITH", FOCUS_IN_PREFIX, style.look(None, style.BODY_TEXT, bold=False)),
-        (stamp, "TEXT_STARTS_WITH", FOCUS_STALE_PREFIX, style.look(None, style.DEADLINE_SOON_TEXT, bold=True)),
+        (band, "CUSTOM_FORMULA", STALE_BAND_FORMULA,
+         style.look(style.STALE_BAND_FILL, style.STALE_BAND_TEXT, bold=True)),
     ]
 
 
@@ -599,11 +639,13 @@ def rule_signature(rule: dict) -> tuple | None:
 
 
 def agent_rule_signatures(sheet_id: int) -> set[tuple]:
-    """Every rule the agent writes on a focus tab, in either look. The rules
-    are built-in text conditions — no formula, so ";" locales take them — and
-    so cannot carry ``sheet_style.RULE_TAG``: they are told from hers by
-    matching their condition and range exactly (``theme-C-midnight-spec``:
-    "matched exactly")."""
+    """Every rule the agent writes on a focus tab, in either look — and so
+    every rule a released version wrote: released Midnight's stamp rule has
+    the classic one's condition and range. The rules carry no formula with an
+    argument separator, so ";" locales take them, and so cannot carry
+    ``sheet_style.RULE_TAG``: they are told from hers by matching their
+    condition and range exactly (``theme-C-midnight-spec``: "matched
+    exactly")."""
     built = [r["addConditionalFormatRule"]["rule"] for r in rule_requests(sheet_id)]
     built += [r["addConditionalFormatRule"]["rule"] for r in rule_requests(sheet_id, midnight=True)]
     return {sig for sig in map(rule_signature, built) if sig is not None}
@@ -614,7 +656,8 @@ def rule_requests(sheet_id: int, *, midnight: bool = False, start: int = 0) -> l
     has passed; amber, today or tomorrow; green, dated and not yet pressing;
     none, no date — however long an undated row has waited. And the stamp
     turns amber when it says the tab was not updated. ``midnight``: the
-    Midnight set (:func:`_midnight_rules`)."""
+    Midnight set (:func:`_midnight_rules`), whose last rule turns the whole
+    band cream instead."""
     if midnight:
         return [_text_rule(rng, kind, text, fmt, start + index)
                 for index, (rng, kind, text, fmt) in enumerate(_midnight_rules(sheet_id))]
@@ -632,28 +675,57 @@ def rule_requests(sheet_id: int, *, midnight: bool = False, start: int = 0) -> l
             for index, (rng, kind, text, fmt) in enumerate(rules)]
 
 
-def _midnight_cells(sheet_id: int, *, rows: int = FOCUS_GRID_ROWS) -> list[dict]:
-    """Midnight's cell formats on a focus tab (no widths or heights): quiet
-    head rows, the header band, ink body text with padding, the bold "what to
-    do" column, a muted "When" column, wrap on every text column and the
-    link in link colour. No gridlines. ``rows``: a work tab's taller grid."""
+#: The columns S7 mutes on a page tab, beside "When": Kind (a work tab's
+#: Status sits in its slot, and its rules colour the words that ask) and Due
+#: date (S7 4.5 "Static").
+_MUTED_COLUMNS = (4, 5)
+
+
+def _band_requests(sheet_id: int, columns) -> list[dict]:
+    """Row 1 as S7's dark band over ``columns`` (S7 3.1, 4.3): the header
+    fill, white, vertically centred, overflowing; the story in A1 12 pt
+    bold; the stamp in the last column 9 pt slate, right-aligned with 8 px
+    on its right. A column not in ``columns`` is left exactly as it is."""
+    sid, g = sheet_id, style.grid_range
+    columns = sorted(set(columns))
+    requests = [
+        style.repeat(g(sid, row=FOCUS_STORY_ROW - 1, end_row=FOCUS_STORY_ROW, col=start, end_col=end),
+                     fill=style.HEADER_FILL, color=style.HEADER_TEXT, bold=False, size=style.TYPE_NOTE_PT,
+                     valign="MIDDLE", wrap="OVERFLOW_CELL", padding=style.HEADER_PADDING)
+        for start, end in style.runs_of(columns)
+    ]
+    if 0 in columns:
+        requests.append(style.repeat(g(sid, row=FOCUS_STORY_ROW - 1, end_row=FOCUS_STORY_ROW, col=0, end_col=1),
+                                     size=style.TYPE_SECTION_PT, bold=True))
+    if WIDTH - 1 in columns:
+        requests.append(style.repeat(
+            g(sid, row=FOCUS_STORY_ROW - 1, end_row=FOCUS_STORY_ROW, col=WIDTH - 1, end_col=WIDTH),
+            color=style.STAMP_ON_BAND, halign="RIGHT", padding={**style.HEADER_PADDING, "right": 8}))
+    return requests
+
+
+def _midnight_body(sheet_id: int, *, rows: int = FOCUS_GRID_ROWS) -> list[dict]:
+    """Everything of Midnight's cell formats on a page tab but row 1 and the
+    heads: no gridlines; the how-to line quiet; ink body text with padding,
+    the bold "what to do" column, "When", Kind and Due date muted, wrap on
+    every text column and the link in link colour. ``rows``: a work tab's
+    taller grid."""
     sid, last = sheet_id, rows
     g = style.grid_range
-    head = (0, 6, 0, 8)
     requests = [
         style.hide_gridlines(sid),
-        style.repeat(g(sid, row=0, end_row=FOCUS_HOW_ROW, col=0, end_col=WIDTH), size=style.TYPE_NOTE_PT,
-                     color=style.MUTED_TEXT, bold=False, valign="MIDDLE", wrap="OVERFLOW_CELL",
-                     padding=dict(zip(("top", "right", "bottom", "left"), head))),
-        style.repeat(g(sid, row=0, end_row=1, col=0, end_col=1), size=style.TYPE_SECTION_PT, bold=True,
-                     color=style.BODY_TEXT),
-        style.repeat(g(sid, row=0, end_row=1, col=WIDTH - 1, end_col=WIDTH), halign="RIGHT"),
-        style.header_look(sid, row=FOCUS_HEADER_ROW - 1, width=WIDTH),
+        style.repeat(g(sid, row=FOCUS_HOW_ROW - 1, end_row=FOCUS_HOW_ROW, col=0, end_col=WIDTH),
+                     size=style.TYPE_NOTE_PT, color=style.MUTED_TEXT, bold=False, valign="MIDDLE",
+                     wrap="OVERFLOW_CELL", padding=style.HEADER_PADDING),
         style.repeat(g(sid, row=FOCUS_FIRST_ROW - 1, end_row=last, col=0, end_col=WIDTH),
                      color=style.BODY_TEXT, valign="TOP", padding=style.PADDING),
         style.repeat(g(sid, row=FOCUS_FIRST_ROW - 1, end_row=last, col=FOCUS_HEADERS.index("Next action"),
                        end_col=FOCUS_HEADERS.index("Next action") + 1), bold=True),
-        style.repeat(g(sid, row=FOCUS_FIRST_ROW - 1, end_row=last, col=0, end_col=1), color=style.MUTED_TEXT),
+    ]
+    requests += [
+        style.repeat(g(sid, row=FOCUS_FIRST_ROW - 1, end_row=last, col=index, end_col=index + 1),
+                     color=style.MUTED_TEXT)
+        for index in (0, *_MUTED_COLUMNS)
     ]
     requests += [
         style.repeat(g(sid, row=FOCUS_FIRST_ROW - 1, end_row=last, col=index, end_col=index + 1), wrap=wrap)
@@ -661,6 +733,18 @@ def _midnight_cells(sheet_id: int, *, rows: int = FOCUS_GRID_ROWS) -> list[dict]
     ]
     requests.append(style.link_look(sid, _LINK, row=FOCUS_FIRST_ROW - 1, end_row=last, number=False))
     return requests
+
+
+def _midnight_cells(sheet_id: int, *, rows: int = FOCUS_GRID_ROWS) -> list[dict]:
+    """Midnight's cell formats on a page tab (no widths or heights), S7's
+    page anatomy: the dark band on row 1 holding the story and the signed
+    stamp, the quiet how-to line, the light column heads on row 3, then the
+    body (:func:`_midnight_body`)."""
+    return [
+        *_band_requests(sheet_id, range(WIDTH)),
+        style.table_head_look(sheet_id, row=FOCUS_HEADER_ROW - 1, width=WIDTH),
+        *_midnight_body(sheet_id, rows=rows),
+    ]
 
 
 def look_requests(
@@ -742,8 +826,9 @@ def creation_requests(meta: dict, tab: Tab, *, sheet_id: int, index: int, midnig
             "rowCount": FOCUS_GRID_ROWS, "columnCount": WIDTH, "frozenRowCount": FOCUS_HEADER_ROW,
         },
     }
-    if tab.color:
-        properties["tabColorStyle"] = {"rgbColor": rgb(tab.color)}
+    color = tab_color(tab, midnight=midnight)
+    if color:
+        properties["tabColorStyle"] = {"rgbColor": rgb(color)}
     return [
         *stale,
         {"addSheet": {"properties": properties}},
@@ -775,7 +860,8 @@ def grid_repair_requests(
 
 
 # --------------------------------------------------------------------------- #
-# The one-time Midnight restyle of a focus tab that exists (``INBOX_THEME``)
+# The one-time Midnight restyle of a focus tab that exists (``INBOX_THEME``),
+# and the one-time S7 upgrade of one on a sheet already in Midnight
 # --------------------------------------------------------------------------- #
 
 #: The head rows a restyle reads back (row 1 to the header), as A1 without
@@ -783,34 +869,65 @@ def grid_repair_requests(
 RESTYLE_RANGE = f"A1:{chr(ord('A') + WIDTH - 1)}{FOCUS_HEADER_ROW}"
 
 
-def restyle_requests(sheet: dict, sheet_id: int, *, rows: int = FOCUS_GRID_ROWS) -> list[dict]:
-    """Midnight over a focus tab of the agent's that was made in the classic
-    look, from ``sheet`` — its entry in ``sheet_style.theme_live`` (every
-    rule of the tab, and :data:`RESTYLE_RANGE`'s stored look). The tab is the agent's view, rewritten
-    whole and warning-protected, so its cell formats are simply set; what she
-    may have changed is compared first: a width or a head row's height only
-    while it still holds the classic value, the header band only on cells
-    still classic blue, and of the conditional rules only the agent's own
-    (:func:`agent_rule_signatures`) are replaced — hers keep precedence. The
-    tab's colour is left alone: Midnight's is the same blue. ``rows``: a
-    work tab's taller grid (``work_views.restyle_requests``)."""
+#: The head-row heights a released version set, which a restyle may swap:
+#: the classic look's, and released Midnight's (``midnight/1``).
+_RELEASED_HEAD_PIXELS: tuple[tuple[int, int, int], ...] = (
+    (FOCUS_STORY_ROW_PIXELS, FOCUS_HOW_ROW_PIXELS, HEADER_ROW_PIXELS),
+    FOCUS_MIDNIGHT_1_HEAD_PIXELS,
+)
+
+
+def restyle_requests(
+    sheet: dict, sheet_id: int, *, rows: int = FOCUS_GRID_ROWS, color: str | None = None,
+    signatures: set[tuple] | None = None, rules: Callable[[int], list[dict]] | None = None,
+) -> list[dict]:
+    """S7's Midnight page anatomy over a page tab of the agent's made in an
+    earlier look — classic, or released Midnight with its dark header on
+    row 3 — from ``sheet``: its entry in ``sheet_style.theme_live`` (every
+    rule of the tab, its colour, and :data:`RESTYLE_RANGE`'s stored look).
+    The tab is the agent's view, rewritten whole and warning-protected, so
+    its body formats are simply set; what she may have changed is compared
+    first, against values only the agent ever set:
+
+    * a head row's height only while it holds a released value, a width
+      only while it holds the classic one;
+    * the band only on row-1 cells with no fill of hers (none, white, or
+      the band already); row-1 type only on those cells;
+    * the light heads only on header cells still classic blue or Midnight's
+      dark header;
+    * of the conditional rules only the agent's (``signatures``, default
+      :func:`agent_rule_signatures`) are replaced, the new set (``rules``,
+      given the index to start at; default the Midnight set) after hers;
+    * the tab colour ``color`` only on a tab with none (S7 3.5).
+
+    ``rows``: a work tab's taller grid (``work_views.restyle_requests``)."""
     formats, widths, heights = style.stored_grid(sheet)
-    rules = (sheet or {}).get("conditionalFormats") or []
-    signatures = agent_rule_signatures(sheet_id)
-    ours = [i for i, rule in enumerate(rules) if rule_signature(rule) in signatures]
+    existing = (sheet or {}).get("conditionalFormats") or []
+    signatures = agent_rule_signatures(sheet_id) if signatures is None else signatures
+    ours = [i for i, rule in enumerate(existing) if rule_signature(rule) in signatures]
     requests: list[dict] = [
         {"deleteConditionalFormatRule": {"sheetId": sheet_id, "index": i}} for i in sorted(ours, reverse=True)
     ]
-    classic_heights = (FOCUS_STORY_ROW_PIXELS, FOCUS_HOW_ROW_PIXELS, HEADER_ROW_PIXELS)
-    for row, (before, after) in enumerate(zip(classic_heights, FOCUS_MIDNIGHT_HEAD_PIXELS)):
-        if heights.get(row) == before:
+    for row, after in enumerate(FOCUS_MIDNIGHT_HEAD_PIXELS):
+        if heights.get(row) != after and heights.get(row) in {pixels[row] for pixels in _RELEASED_HEAD_PIXELS}:
             requests.append(style.height_request(sheet_id, row, row + 1, after))
     for index, (before, after) in enumerate(zip(FOCUS_COLUMN_WIDTHS, FOCUS_MIDNIGHT_WIDTHS)):
         if widths.get(index) == before:
             requests.append(style.width_request(sheet_id, index, after))
-    cells = _midnight_cells(sheet_id, rows=rows)
-    header = style.header_look(sheet_id, row=FOCUS_HEADER_ROW - 1, width=WIDTH)
-    requests += [request for request in cells if request != header]
-    requests += style.swapped_header(sheet_id, formats, row=FOCUS_HEADER_ROW - 1, width=WIDTH)
-    requests += rule_requests(sheet_id, midnight=True, start=len(rules) - len(ours))
+    requests += _midnight_body(sheet_id, rows=rows)
+    band = [c for c in range(WIDTH) if style.is_unfilled(formats.get((FOCUS_STORY_ROW - 1, c)) or {})
+            or style.has_fill(formats.get((FOCUS_STORY_ROW - 1, c)) or {}, style.HEADER_FILL)]
+    requests += _band_requests(sheet_id, band)
+    heads = [c for c in range(WIDTH) if any(
+        style.has_fill(formats.get((FOCUS_HEADER_ROW - 1, c)) or {}, fill)
+        for fill in (Classic.BRAND_BLUE, style.HEADER_FILL))]
+    requests += [style.table_head_look(sheet_id, row=FOCUS_HEADER_ROW - 1, width=end, start=start)
+                 for start, end in style.runs_of(heads)]
+    start = len(existing) - len(ours)
+    requests += rules(start) if rules is not None else rule_requests(sheet_id, midnight=True, start=start)
+    if color and not ((sheet or {}).get("properties") or {}).get("tabColorStyle"):
+        requests.append({"updateSheetProperties": {
+            "properties": {"sheetId": sheet_id, "tabColorStyle": {"rgbColor": rgb(color)}},
+            "fields": "tabColorStyle",
+        }})
     return requests

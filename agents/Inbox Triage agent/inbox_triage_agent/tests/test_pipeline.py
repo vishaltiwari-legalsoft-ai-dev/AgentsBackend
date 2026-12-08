@@ -7455,6 +7455,39 @@ def test_a_tab_that_stops_being_built_says_since_when_once_and_recovers(focused,
     assert pipeline.status_payload(UID, now=NOW)["focus"]["act"]["note"] is None
 
 
+
+def test_on_a_midnight_sheet_the_stamp_is_signed_and_the_notice_says_inbox_triage_is_retrying(
+    focused, mailbox, sheet, monkeypatch,
+):
+    """S7 3.8, 3.9 and 5.4, on a sheet that wears Midnight: the stamp is
+    signed, and the notice of a build that could not be made is S7's — the
+    words the band's rule turns cream. Classic keeps its words (above)."""
+    focused.connections[UID]["sheet"]["themed"] = True
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert sheet.focus_row(FOCUS_ID, 1)[6] == "Updated by Inbox Triage on Fri 18 Sep at 2:30 pm (GMT+5:30)"
+    with monkeypatch.context() as patch:
+        patch.setattr(focus_tabs, "content", _boom)
+        _asks(mailbox, "b")
+        pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert sheet.focus_row(FOCUS_ID, 1)[6] == (
+        "Not updated since Fri 18 Sep at 2:30 pm (GMT+5:30). Inbox Triage is retrying.")
+
+
+def test_a_midnight_work_tab_that_could_not_be_built_says_so_in_s7s_words(monkeypatch):
+    local = NOW.astimezone(TEAM_TIMEZONE)
+    common = dict(by_words=True, title="Paralegals", local=local, zone=TEAM_TIMEZONE, reading=False,
+                  partial=False, spreadsheet_id=SID)
+    written = pipeline._work_plan(UID, WORK_A, WORK_ID, {}, [], midnight=True, now=NOW, **common)
+    monkeypatch.setattr(pipeline.work_views, "view", _boom)
+    broken = pipeline._work_plan(UID, WORK_A, WORK_ID, written.record, [], midnight=True,
+                                 now=NOW + timedelta(minutes=5), **common)
+    assert broken.wrote == "notice"
+    (notice,) = broken.requests
+    assert notice["updateCells"]["rows"][0]["values"][0]["userEnteredValue"]["stringValue"] == (
+        f"Not updated since {focus_tabs.clock_text(local)}. Inbox Triage is retrying.")
+
+
 def test_a_batch_sheets_refuses_does_not_cost_the_worktree_its_write(focused, mailbox, sheet):
     _asks(mailbox, "a")
     sheet.view_error = sheet_writer.SheetsRefused("Sheets views write was refused: HTTP 400", status=400)
@@ -10956,6 +10989,8 @@ def test_on_a_midnight_sheet_her_work_tab_is_made_and_filled_in_midnight(working
     assert fill["fields"].endswith("userEnteredFormat.borders")
     row = fill["rows"][3]["values"]
     assert row[1]["userEnteredFormat"]["borders"] == {"bottom": sheet_style.rule_line()}
+    assert row[0]["userEnteredFormat"]["borders"] == {"top": sheet_style.chip_gap(), "bottom": sheet_style.chip_gap()}
+    assert sheet.focus_row(WORK_ID, 1)[6].startswith("Updated by Inbox Triage on "), "signed (S7 3.9)"
     assert row[6]["textFormatRuns"][0]["format"]["foregroundColor"] == sheet_style.rgb(sheet_style.LINK_TEXT)
     assert sheet.focus_row(WORK_ID, 4)[4] == "Your move"
 

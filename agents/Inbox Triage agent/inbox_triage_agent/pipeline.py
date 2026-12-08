@@ -2494,7 +2494,7 @@ def _focus_build(
                 # The whole rectangle either way: an hourly write that sent the
                 # stamp alone would leave whatever she typed on the tab in place.
                 plan.requests = focus_tabs.content_requests(
-                    sheet_id, grid, stamp=focus_tabs.stamp_text(local), **midnight)
+                    sheet_id, grid, stamp=focus_tabs.stamp_text(local, **midnight), **midnight)
                 plan.record, plan.wrote = written, ("rows" if changed else "stamp")
             else:
                 plan.record = built
@@ -2518,7 +2518,7 @@ def _focus_build(
                 last_written = _parse_iso(previous.get("written_at")) if same_tab else None
                 if last_written is not None and not previous.get("stale_noted"):
                     plan.requests = focus_tabs.stamp_requests(
-                        sheet_id, focus_tabs.stale_text(last_written.astimezone(zone)))
+                        sheet_id, focus_tabs.stale_text(last_written.astimezone(zone), **midnight))
                     plan.record, plan.wrote = {**plan.record, "stale_noted": True}, "notice"
             except Exception:  # noqa: BLE001 — the notice is a courtesy; the handler must not raise
                 logger.exception(
@@ -2991,7 +2991,7 @@ def _work_plan(
         hourly = written_at is None or previous.get("stale_noted") \
             or (now - written_at).total_seconds() >= WORKTREE_REFRESH_SECONDS
         if changed or hourly:
-            plan.requests = work_views.content_requests(sheet_id, grid, stamp=focus_tabs.stamp_text(local),
+            plan.requests = work_views.content_requests(sheet_id, grid, stamp=focus_tabs.stamp_text(local, **look),
                                                         **look)
             plan.record = {**built, "state": work_views.OURS, "written_at": _iso(now), "stale_noted": False}
             plan.wrote = "rows" if changed else "stamp"
@@ -3007,7 +3007,7 @@ def _work_plan(
         if last_written is not None and not previous.get("stale_noted"):
             try:
                 plan.requests = focus_tabs.stamp_requests(
-                    sheet_id, focus_tabs.stale_text(last_written.astimezone(zone)))
+                    sheet_id, focus_tabs.stale_text(last_written.astimezone(zone), **look))
                 plan.record, plan.wrote = {**plan.record, "stale_noted": True}, "notice"
             except Exception:  # noqa: BLE001 — the notice is a courtesy
                 plan.requests, plan.wrote = [], "none"

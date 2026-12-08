@@ -1390,6 +1390,115 @@ def test_the_stamp_names_the_day_the_time_and_the_offset_never_a_zone_abbreviati
     assert ft.stale_text(local).startswith(sl.FOCUS_STALE_PREFIX)
 
 
+
+def test_on_a_midnight_sheet_the_stamp_is_signed_and_only_the_stale_one_turns_the_band_cream():
+    """S7 3.8, 3.9 and 5.4: "Updated by Inbox Triage on ..." and "Not updated
+    since ... Inbox Triage is retrying.". The band's rule reads the stamp's
+    first letter with a one-argument LEFT — no separator for a ";" locale to
+    refuse — and of everything the stamp cell holds only the stale words
+    begin with "N"."""
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+
+    local = datetime(2026, 12, 8, 15, 46, tzinfo=timezone.utc).astimezone(ZoneInfo("Asia/Kolkata"))
+    words = "Tue 8 Dec at 9:16 pm (GMT+5:30)"
+    assert ft.stamp_text(local, midnight=True) == "Updated by Inbox Triage on " + words
+    assert ft.stale_text(local, midnight=True) == f"Not updated since {words}. Inbox Triage is retrying."
+    assert ft.stamp_text(local) == "Updated " + words, "classic keeps its words"
+    assert ft.STALE_BAND_FORMULA == '=LEFT($G$1)="N"'
+    held = [ft.stamp_text(local, midnight=True), ft.stamp_text(local), wk.paused_text(local), wk.paused_text(None), ""]
+    assert not [text for text in held if text[:1] == "N"]
+    assert ft.stale_text(local, midnight=True)[:1] == ft.stale_text(local)[:1] == "N"
+    band = [r["addConditionalFormatRule"]["rule"] for r in ft.rule_requests(712200, midnight=True)][-1]
+    assert band["ranges"] == [{"sheetId": 712200, "startRowIndex": 0, "endRowIndex": 1,
+                               "startColumnIndex": 0, "endColumnIndex": 7}], "the whole band, A1:G1"
+    assert band["booleanRule"]["condition"] == {
+        "type": "CUSTOM_FORMULA", "values": [{"userEnteredValue": '=LEFT($G$1)="N"'}]}
+    assert band["booleanRule"]["format"] == {
+        "backgroundColor": style.rgb("#FFF0C7"), "textFormat": {"foregroundColor": style.rgb("#7A4900"), "bold": True}}
+    assert ft.rule_signature(band) in ft.agent_rule_signatures(712200), "the agent's, so a restyle can replace it"
+    stamp_rule = ft.rule_requests(712200)[-1]["addConditionalFormatRule"]["rule"]
+    assert ft.rule_signature(stamp_rule) in ft.agent_rule_signatures(712200), \
+        "released Midnight's stamp rule (the classic one's condition and range) is still recognised"
+
+
+def _merged_format(requests: list[dict], sheet_id: int, row: int, col: int) -> dict:
+    """The cell format the ``repeatCell`` requests give one cell, in order."""
+    out: dict = {}
+    for request in requests:
+        cell = request.get("repeatCell")
+        if not cell:
+            continue
+        rng = cell["range"]
+        if rng["sheetId"] != sheet_id or not (
+            rng.get("startRowIndex", 0) <= row < rng.get("endRowIndex", 10 ** 6)
+            and rng.get("startColumnIndex", 0) <= col < rng.get("endColumnIndex", 10 ** 6)
+        ):
+            continue
+        fmt = cell["cell"]["userEnteredFormat"]
+        for key, value in fmt.items():
+            out[key] = {**out.get(key, {}), **value} if key == "textFormat" else value
+    return out
+
+
+def test_a_midnight_page_tab_is_made_in_s7s_anatomy_band_stamp_light_heads_and_quiet_kind_and_due():
+    """S7 3.1, 3.3, 3.5 and 4.3 (``act_after.png``): row 1 the dark band —
+    the story 12 pt bold white, the stamp 9 pt slate right-aligned with 8 px
+    on its right — 36 px; row 2 the how-to line 9 pt muted, 24 px; row 3
+    the light heads (band tint, 10 pt bold ink, centred, clipped), 28 px.
+    "When", Kind and Due date muted. Act blue, Long-term slate; classic
+    unchanged."""
+    sid = 712200
+    requests = ft.creation_requests(_focus_meta(), ft.ACT, sheet_id=sid, index=1, midnight=True)
+    rows = [r["updateDimensionProperties"] for r in requests if "updateDimensionProperties" in r
+            and r["updateDimensionProperties"]["range"]["dimension"] == "ROWS"]
+    assert [(h["range"]["startIndex"], h["properties"]["pixelSize"]) for h in rows] == [(0, 36), (1, 24), (2, 28)]
+    band, white, slate = style.rgb("#0F1A30"), style.rgb("#FFFFFF"), style.rgb("#B9C5DB")
+    for col in range(7):
+        cell = _merged_format(requests, sid, 0, col)
+        assert cell["backgroundColor"] == band and cell["verticalAlignment"] == "MIDDLE", col
+        assert cell["wrapStrategy"] == "OVERFLOW_CELL", "the story and the stamp spill into the empty band"
+    a1, g1 = _merged_format(requests, sid, 0, 0), _merged_format(requests, sid, 0, 6)
+    assert a1["textFormat"] == {"foregroundColor": white, "bold": True, "fontSize": 12}
+    assert g1["textFormat"] == {"foregroundColor": slate, "bold": False, "fontSize": 9}
+    assert g1["horizontalAlignment"] == "RIGHT" and g1["padding"]["right"] == 8
+    how = _merged_format(requests, sid, 1, 0)
+    assert "backgroundColor" not in how
+    assert how["textFormat"] == {"foregroundColor": style.rgb(style.MUTED_TEXT), "bold": False, "fontSize": 9}
+    for col in range(7):
+        head = _merged_format(requests, sid, 2, col)
+        assert head["backgroundColor"] == style.rgb("#F2F5FA") and head["wrapStrategy"] == "CLIP", col
+        assert head["textFormat"] == {"foregroundColor": style.rgb(style.BODY_TEXT), "bold": True, "fontSize": 10}
+        assert head["verticalAlignment"] == "MIDDLE"
+    muted = style.rgb(style.MUTED_TEXT)
+    body = [_merged_format(requests, sid, 3, col)["textFormat"]["foregroundColor"] == muted for col in range(7)]
+    assert body == [True, False, False, False, True, True, False], "When, Kind and Due date quiet"
+    props = next(r["addSheet"]["properties"] for r in requests if "addSheet" in r)
+    assert props["tabColorStyle"] == {"rgbColor": style.rgb(style.BRAND_BLUE)}, "Act: start here"
+    long = next(r["addSheet"]["properties"] for r in ft.creation_requests(
+        _focus_meta(), ft.LONG, sheet_id=712300, index=2, midnight=True) if "addSheet" in r)
+    assert long["tabColorStyle"] == {"rgbColor": slate}, "Long-term: the agent writes it"
+    assert ft.tab_color(ft.LONG) is None and ft.tab_color(ft.ACT) == style.BRAND_BLUE, "classic: Act alone"
+    assert sl.FOCUS_MIDNIGHT_HEAD_PIXELS == (36, 24, 28) and sl.FOCUS_MIDNIGHT_1_HEAD_PIXELS == (36, 24, 36)
+
+
+def test_midnight_conversation_rows_carry_chip_gaps_on_when_and_a_hairline_from_the_next_column():
+    """S7 3.3 and 4.3: white 3 px edges above and below each "When" chip, so
+    chips read apart; the hairline under the rest of the row starts at the
+    column after When. Head, blank and footer rows carry no border; classic
+    writes none."""
+    grid = [ft._line("1 conversation to act on within 3 days."), ft._line("How."), list(sl.FOCUS_HEADERS),
+            ["Today", "Send it.", "Invoice", "Ann", "Reply needed", "Tue 8 Dec", "https://mail.google.com/x"],
+            ft._line(""), ft._line("1 more is not shown.")]
+    (_, write) = ft.content_requests(712200, grid, stamp="s", midnight=True)
+    rows = write["updateCells"]["rows"]
+    gap = {"style": "SOLID_THICK", "colorStyle": {"rgbColor": style.rgb("#FFFFFF")}}
+    assert rows[3]["values"][0]["userEnteredFormat"]["borders"] == {"top": gap, "bottom": gap}
+    assert [v["userEnteredFormat"]["borders"] for v in rows[3]["values"][1:]] == [{"bottom": style.rule_line()}] * 6
+    assert not [v for r in rows[:3] + rows[4:] for v in r["values"] if "borders" in (v.get("userEnteredFormat") or {})]
+    assert "borders" not in repr(ft.content_requests(712200, grid, stamp="s"))
+
+
 def _focus_meta(*entries: tuple[str, str]) -> dict:
     return {"developerMetadata": [
         {"metadataId": 40 + i, "metadataKey": key, "metadataValue": value}

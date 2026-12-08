@@ -323,6 +323,8 @@ class FakeSheets:
                 out["protectedRanges"] = [{"protectedRangeId": p} for p in self.protected[sheet_id]]
             if sheet_id in self.index:
                 out["properties"]["index"] = self.index[sheet_id]
+            if sheet_id in self.tab_colors and "tabColorStyle" in str(kw.get("fields") or ""):
+                out["properties"]["tabColorStyle"] = copy.deepcopy(self.tab_colors[sheet_id])
             if sheet_id in self.grids:
                 rows, columns = self.grids[sheet_id]
                 out["properties"]["gridProperties"] = {"rowCount": rows, "columnCount": columns}
@@ -517,6 +519,12 @@ class FakeSheets:
             elif "deleteDeveloperMetadata" in request:
                 wanted = request["deleteDeveloperMetadata"]["dataFilter"]["developerMetadataLookup"]["metadataId"]
                 self.metadata = [m for m in self.metadata if m["metadataId"] != wanted]
+            elif (request.get("updateSheetProperties") or {}).get("fields") == "tabColorStyle":
+                props = request["updateSheetProperties"]["properties"]
+                if props["sheetId"] not in self.tabs.values():
+                    refuse(f"Invalid requests[0].updateSheetProperties: No grid with id: {props['sheetId']}")
+                self.tab_colors[props["sheetId"]] = copy.deepcopy(props["tabColorStyle"])
+                self.styled.append(request)
             elif "repeatCell" in request and name == "batchUpdate:rows":
                 self.plain_rows.append(request["repeatCell"]["range"])
             elif "repeatCell" in request and "backgroundColor" in (
@@ -4105,7 +4113,10 @@ def test_long_term_is_made_whole_right_of_act_under_its_own_id_and_marker():
     assert (act, long) == (712200, 712300)
     assert sheets.names().count("batchUpdate:focus") == 2, "one atomic batch a tab"
     assert sheets.index[long] == sheets.index[act] + 1 == sheets.index[sheets.tabs[dashboard.DASHBOARD_TAB]] + 2
-    assert sheets.grids[long] == [110, 7] and long not in sheets.tab_colors, "no colour on any tab but Act"
+    assert sheets.grids[long] == [110, 7]
+    assert sheets.tab_colors[long] == {"rgbColor": sheet_style.rgb(sheet_style.AGENT_TAB_COLOR)}, \
+        "a new sheet is Midnight: slate, a tab the agent writes (S7 3.5)"
+    assert sheets.tab_colors[act] == {"rgbColor": sheet_style.rgb(sheet_style.BRAND_BLUE)}, "blue: open first"
     assert [m["metadataValue"] for m in _long_markers(sheets)] == ["712300"]
     assert [m["metadataValue"] for m in _focus_markers(sheets)] == ["712200"]
     assert len(sheets.protected[long]) == 1 and len(sheets.rules[long]) == 5
@@ -4350,14 +4361,19 @@ def test_an_existing_focus_tab_is_restyled_matching_the_agents_rules_exactly_and
     formats = [r["booleanRule"]["format"] for r in rules[1:]]
     assert formats[0]["backgroundColor"] == sheet_style.rgb(sheet_style.DUE_OVERDUE_FILL)
     assert sheets.widths[(act, 1)] == 400 and sheets.widths[(act, 0)] == 128
-    assert sheets.fills[(act, 2, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
+    assert sheets.fills[(act, 2, 0)] == sheet_style.rgb(sheet_style.BAND_TINT), "S7: light heads on row 3"
+    assert sheets.fills[(act, 0, 0)] == sheets.fills[(act, 0, 6)] == sheet_style.rgb(sheet_style.HEADER_FILL), \
+        "and the dark band on row 1"
+    assert (sheets.heights[(act, 0)], sheets.heights[(act, 1)], sheets.heights[(act, 2)]) == (36, 24, 28)
+    assert sheets.tab_colors[act] == {"rgbColor": sheet_style.rgb(sheet_style.BRAND_BLUE)}, "kept: the same blue"
 
 
 def test_a_focus_tab_made_for_a_themed_user_is_midnight_from_the_start():
     sheets = FakeSheets()
     sheet_writer.setup(SID, svc=sheets, focus=("act",), theme=True)
     act = sheets.tabs[focus_tabs.ACT.title]
-    assert sheets.widths[(act, 0)] == 128 and sheets.fills[(act, 2, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
+    assert sheets.widths[(act, 0)] == 128 and sheets.fills[(act, 2, 0)] == sheet_style.rgb(sheet_style.BAND_TINT)
+    assert sheets.fills[(act, 0, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
     creation = _batch_of(sheets, "batchUpdate:focus")
     content = next(r["updateCells"] for r in creation if "updateCells" in r)
     assert content["fields"].endswith("userEnteredFormat.borders")
@@ -4367,8 +4383,10 @@ def test_every_tab_made_on_a_new_sheet_is_midnight_and_later_tabs_follow_the_she
     sheets = FakeSheets()
     sheet_writer.setup(SID, svc=sheets, focus=("act",))
     act, board = sheets.tabs[focus_tabs.ACT.title], sheets.tabs["Dashboard"]
-    assert sheets.fills[(act, 2, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
+    assert sheets.fills[(act, 2, 0)] == sheet_style.rgb(sheet_style.BAND_TINT)
+    assert sheets.fills[(act, 0, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
     assert sheets.fills[(board, 0, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL), "the v1 Dashboard too"
+    assert [m["metadataValue"] for m in _theme_markers(sheets)] == [sheet_style.THEME_VERSION] == ["midnight/2"]
     # A tab made later on that sheet (Long-term, when its switch turns on) is Midnight as well.
     later = sheet_writer.setup(SID, svc=sheets, focus=("act", "long"))
     long = sheets.tabs[focus_tabs.LONG.title]
@@ -4435,6 +4453,160 @@ def test_the_v1_dashboard_in_midnight_draws_the_renders_hairlines_and_top_aligns
                    for r in classic)
 
 
+
+# --------------------------------------------------------------------------- #
+# S7 page anatomy on a sheet already in released Midnight (``midnight/1``)
+# --------------------------------------------------------------------------- #
+
+def _as_released_midnight(sheets: FakeSheets) -> None:
+    """Turn a sheet made by this code into what released Midnight
+    (``midnight/1``, e02cc60) left on its page tabs: no band on row 1, the
+    dark header on row 3 at 36 px, the stamp-only stale rule where the band
+    rule is, no colour on any page tab but Act — and the marker at
+    revision 1."""
+    for marker in _theme_markers(sheets):
+        marker["metadataValue"] = "midnight/1"
+    act = sheets.tabs.get(focus_tabs.ACT.title)
+    pages = [int(m["metadataValue"]) for m in sheets.metadata
+             if m["metadataKey"].startswith((sheet_layout.FOCUS_MARKER_PREFIX, sheet_layout.WORK_MARKER_PREFIX))
+             and int(m["metadataValue"]) in sheets.tabs.values()]
+    for sid in pages:
+        for col in range(7):
+            sheets.fills.pop((sid, 0, col), None)
+            sheets.fills[(sid, 2, col)] = sheet_style.rgb(sheet_style.HEADER_FILL)
+        sheets.heights[(sid, 2)] = 36
+        stamp = copy.deepcopy(focus_tabs.rule_requests(sid)[4]["addConditionalFormatRule"]["rule"])
+        stamp["booleanRule"]["format"] = sheet_style.look(None, sheet_style.DEADLINE_SOON_TEXT, bold=True)
+        rules = sheets.rules[sid]
+        (band,) = [i for i, r in enumerate(rules) if r["booleanRule"]["condition"]["type"] == "CUSTOM_FORMULA"]
+        rules[band] = stamp
+        if sid != act:
+            sheets.tab_colors.pop(sid, None)
+
+
+def test_the_theme_marker_says_the_revision_and_a_format_pass_never_moves_it():
+    """``midnight/1`` is released Midnight; ``midnight/2`` adds S7's page
+    anatomy. Both are Midnight; only an older one owes the page upgrade. A
+    format pass (a Worktree made again) does not touch the page tabs, so it
+    writes back the revision the sheet has."""
+    def meta(value):
+        return {"developerMetadata": [{"metadataId": 7, "metadataKey": sheet_style.THEME_MARKER_KEY,
+                                       "metadataValue": value}]}
+
+    assert sheet_style.THEME_VERSION == "midnight/2"
+    cases = {"midnight/1": (1, True, True), "midnight/2": (2, True, False), "midnight/3": (3, True, False),
+             "midnight/x": (0, False, False), "classic": (0, False, False)}
+    for value, (revision, themed, behind) in cases.items():
+        assert (sheet_style.theme_revision(meta(value)), sheet_style.is_themed(meta(value)),
+                sheet_style.pages_behind(meta(value))) == (revision, themed, behind), value
+    assert (sheet_style.theme_revision({}), sheet_style.is_themed({}), sheet_style.pages_behind({})) == (0, False, False)
+    assert sheet_style.theme_value_after_format(meta("midnight/1")) == "midnight/1", "the page upgrade still owed"
+    assert sheet_style.theme_value_after_format(meta("midnight/3")) == "midnight/3", "a newer revision is kept"
+    assert sheet_style.theme_value_after_format({}) == sheet_style.THEME_VERSION
+
+
+def test_a_sheet_in_released_midnight_has_its_page_tabs_brought_to_s7_once_keeping_what_is_hers():
+    """S7 3.1, 3.5 and 10.6: on a sheet released Midnight made, every page
+    tab of the agent's (Act, Long-term, her work tabs) gets the dark band on
+    row 1, the light heads on row 3, S7's heights and rules and the slate
+    tab colour — compare-and-swap, so her header cell, her row-1 cell, her
+    row height, her rule and her tab colour stay — in ONE batch with the
+    marker last, and Inbox, Upcoming and Worktree are not touched."""
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=BOTH, work=(_want("t_a", "Hiring"),))
+    act, long, wid = sheets.tabs[focus_tabs.ACT.title], sheets.tabs[focus_tabs.LONG.title], sheets.tabs["Hiring"]
+    _as_released_midnight(sheets)
+    sheets.fills[(act, 2, 4)] = sheet_style.rgb("#FF0000")              # she coloured the Kind head
+    sheets.fills[(long, 0, 3)] = sheet_style.rgb("#00FF00")             # and a cell of Long-term's row 1
+    sheets.heights[(act, 0)] = 50                                       # she made Act's row 1 taller
+    sheets.rules[wid].insert(0, _her_rule(wid))
+    sheets.tab_colors[long] = {"rgbColor": sheet_style.rgb("#FF00FF")}  # her colour on Long-term
+    untouched = {name: sheets.tabs[name] for name in ("Inbox", "Upcoming", "Worktree")}
+    rules_before = {sid: copy.deepcopy(sheets.rules.get(sid)) for sid in untouched.values()}
+    sheets.calls.clear()
+
+    done = sheet_writer.setup(SID, svc=sheets, focus=BOTH, work=(_want("t_a", "Hiring", "ours", recorded="Hiring"),))
+
+    assert done.pages == sheet_writer.THEME_APPLIED and done.themed and done.theme == ""
+    assert sheets.names().count("batchUpdate:theme") == 1, "one atomic batch"
+    batch = _batch_of(sheets, "batchUpdate:theme")
+    assert "createDeveloperMetadata" in batch[-1], "the marker last, in the same batch"
+    assert [m["metadataValue"] for m in _theme_markers(sheets)] == ["midnight/2"]
+    for sid in (act, long, wid):
+        assert (sheets.heights[(sid, 1)], sheets.heights[(sid, 2)]) == (24, 28)
+        assert sheets.fills[(sid, 2, 0)] == sheet_style.rgb(sheet_style.BAND_TINT)
+        assert sheets.fills[(sid, 0, 0)] == sheets.fills[(sid, 0, 6)] == sheet_style.rgb(sheet_style.HEADER_FILL)
+    assert (sheets.heights[(act, 0)], sheets.heights[(long, 0)]) == (50, 36), "her height is hers"
+    assert sheets.fills[(act, 2, 4)] == sheet_style.rgb("#FF0000"), "her head cell"
+    assert sheets.fills[(long, 0, 3)] == sheet_style.rgb("#00FF00"), "her row-1 cell"
+    assert not [r for r in batch if "repeatCell" in r and r["repeatCell"]["range"]["sheetId"] == long
+                and r["repeatCell"]["range"].get("startRowIndex") == 0
+                and r["repeatCell"]["range"].get("startColumnIndex", 0) <= 3 < r["repeatCell"]["range"].get("endColumnIndex", 99)], \
+        "no type set on it either"
+    for sid in (act, long):
+        assert sheets.rules[sid] == [r["addConditionalFormatRule"]["rule"]
+                                     for r in focus_tabs.rule_requests(sid, midnight=True)]
+    assert sheets.rules[wid] == [_her_rule(wid)] + [r["addConditionalFormatRule"]["rule"]
+                                                    for r in work_views.rule_requests(wid, start=1)], \
+        "hers first; the agent's — the Status words' too — replaced, never doubled"
+    assert sheets.tab_colors[act] == {"rgbColor": sheet_style.rgb(sheet_style.BRAND_BLUE)}
+    assert sheets.tab_colors[long] == {"rgbColor": sheet_style.rgb("#FF00FF")}, "her colour"
+    assert sheets.tab_colors[wid] == {"rgbColor": sheet_style.rgb(sheet_style.AGENT_TAB_COLOR)}
+    for name, sid in untouched.items():
+        assert f"'sheetId': {sid}," not in repr(batch) and f"'sheetId': {sid}}}" not in repr(batch), name
+        assert sheets.rules.get(sid) == rules_before[sid], name
+
+    sheets.calls.clear()
+    again = sheet_writer.setup(SID, svc=sheets, focus=BOTH, work=(_want("t_a", "Hiring", "ours", recorded="Hiring"),))
+    assert again.pages == "" and "batchUpdate:theme" not in sheets.names(), "once"
+
+
+def test_a_released_midnight_sheet_with_no_page_tab_only_moves_its_marker():
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets)
+    _as_released_midnight(sheets)
+    sheets.calls.clear()
+    assert sheet_writer.setup(SID, svc=sheets).pages == sheet_writer.THEME_APPLIED
+    batch = _batch_of(sheets, "batchUpdate:theme")
+    assert [next(iter(r)) for r in batch] == ["deleteDeveloperMetadata", "createDeveloperMetadata"]
+    assert sheets.names().count("get") == 2, "the set-up read and the rules read; no head read for no tab"
+    assert [m["metadataValue"] for m in _theme_markers(sheets)] == ["midnight/2"]
+
+
+def test_a_refused_page_tab_upgrade_costs_only_itself_and_is_tried_again():
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=("act",))
+    act = sheets.tabs[focus_tabs.ACT.title]
+    _as_released_midnight(sheets)
+    sheets.fail["batchUpdate:theme"] = _http_error(400, "nope")
+    rules_before = copy.deepcopy(sheets.rules)
+    done = sheet_writer.setup(SID, svc=sheets, focus=("act",))
+    assert done.pages == sheet_writer.THEME_FAILED and done.focus[0].state == focus_tabs.OURS
+    assert [m["metadataValue"] for m in _theme_markers(sheets)] == ["midnight/1"]
+    assert sheets.rules == rules_before and sheets.fills[(act, 2, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
+    del sheets.fail["batchUpdate:theme"]
+    assert sheet_writer.setup(SID, svc=sheets, focus=("act",)).pages == sheet_writer.THEME_APPLIED
+    assert sheets.fills[(act, 2, 0)] == sheet_style.rgb(sheet_style.BAND_TINT)
+
+
+def test_a_worktree_made_again_on_a_released_midnight_sheet_still_leaves_the_page_upgrade_to_run():
+    """The format pass that dresses a Worktree made again writes the theme
+    marker too; it writes back revision 1, and the page upgrade of the same
+    check still runs — never a marker that says S7 over tabs without it."""
+    sheets = FakeSheets()
+    sheet_writer.setup(SID, svc=sheets, focus=("act",))
+    act = sheets.tabs[focus_tabs.ACT.title]
+    _as_released_midnight(sheets)
+    sheets.delete_tab("Worktree")
+    sheets.calls.clear()
+    done = sheet_writer.setup(SID, svc=sheets, focus=("act",))
+    fmt = _batch_of(sheets, "batchUpdate:format")
+    assert fmt[-1]["createDeveloperMetadata"]["developerMetadata"]["metadataValue"] == "midnight/1"
+    assert done.pages == sheet_writer.THEME_APPLIED
+    assert [m["metadataValue"] for m in _theme_markers(sheets)] == ["midnight/2"]
+    assert sheets.fills[(act, 2, 0)] == sheet_style.rgb(sheet_style.BAND_TINT)
+
+
 # --------------------------------------------------------------------------- #
 # The work tabs (v2, S4) — made in her order right of the fixed tabs, found by
 # their marker, renamed both ways, never made again once she deletes them
@@ -4477,7 +4649,9 @@ def test_work_tabs_are_made_in_her_order_right_of_the_fixed_tabs_each_whole_in_o
     assert sheets.index[712500] == sheets.index[act] + 1 and sheets.index[712501] == sheets.index[712500] + 1, \
         "right of the fixed tabs, in her order"
     assert _work_markers(sheets) == {"t_a": "712500", "t_b": "712501"}
-    assert sheets.grids[712500] == [sheet_layout.WORK_GRID_ROWS, 7] and 712500 not in sheets.tab_colors
+    assert sheets.grids[712500] == [sheet_layout.WORK_GRID_ROWS, 7]
+    assert sheets.tab_colors[712500] == {"rgbColor": sheet_style.rgb(sheet_style.AGENT_TAB_COLOR)}, \
+        "a new sheet is Midnight: slate (S7 3.5)"
     assert sheets.row("Hiring", 2, 7) == list(sheet_layout.WORK_HEADERS)
     assert sheets.cell("Hiring", 0, 0) == "Getting your list ready."
     # a new sheet: Midnight, so the Act rules and then the Status words' rules
@@ -4620,7 +4794,9 @@ def test_on_a_midnight_sheet_a_work_tab_is_made_in_midnight_whichever_step_makes
     wid = sheets.tabs["Hiring"]
     assert _made(sheets)["gridProperties"]["hideGridlines"] is True
     assert sheets.widths[(wid, 0)] == sheet_layout.FOCUS_MIDNIGHT_WIDTHS[0]
-    assert sheets.fills[(wid, 2, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
+    assert sheets.fills[(wid, 2, 0)] == sheet_style.rgb(sheet_style.BAND_TINT)
+    assert sheets.fills[(wid, 0, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
+    assert _made(sheets)["tabColorStyle"] == {"rgbColor": sheet_style.rgb(sheet_style.AGENT_TAB_COLOR)}
     creation = _batch_of(sheets, "batchUpdate:work")
     body = [r["repeatCell"]["range"] for r in creation if "repeatCell" in r]
     assert max(rng.get("endRowIndex", 0) for rng in body) == sheet_layout.WORK_GRID_ROWS, "the work tab's own rows"
@@ -4668,7 +4844,10 @@ def test_the_restyle_dresses_her_classic_work_tabs_once_keeping_hers_and_skips_o
     assert len(rules) == 1 + len(work_views.rule_requests(wid)), "the agent's swapped for Midnight's, once"
     _status_words_are_midnights(sheets, wid)
     assert sheets.widths[(wid, 1)] == 400 and sheets.widths[(wid, 0)] == sheet_layout.FOCUS_MIDNIGHT_WIDTHS[0]
-    assert sheets.fills[(wid, 2, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
+    assert sheets.fills[(wid, 2, 0)] == sheet_style.rgb(sheet_style.BAND_TINT)
+    assert sheets.fills[(wid, 0, 0)] == sheet_style.rgb(sheet_style.HEADER_FILL)
+    assert sheets.tab_colors[wid] == {"rgbColor": sheet_style.rgb(sheet_style.AGENT_TAB_COLOR)}, \
+        "a classic work tab had no colour: it takes the slate"
     new = sheets.tabs["Vendors"]
     assert f"'sheetId': {new}" not in repr(batch), "made in Midnight on this pass: not restyled again"
     assert len(sheets.rules[new]) == len(work_views.rule_requests(new))

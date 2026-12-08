@@ -766,9 +766,11 @@ def creation_requests(
     marker of its own dropped (a tab she deleted and asked back), the tab
     added at ``index`` under the chosen id, its look, its first words and
     header, the colour rules on "When", the edit warning, and — last — the
-    marker. No tab colour: blue marks only the tab to open first.
-    ``midnight``: the Act tab's Midnight look (no gridlines, hairlines, the
-    approved widths, wraps and tints) and the Status words' typography."""
+    marker. Classic: no tab colour, blue marks only the tab to open first.
+    ``midnight``: the Act tab's Midnight look (S7's page anatomy, no
+    gridlines, chip gaps and hairlines, the approved widths, wraps and
+    tints), the Status words' typography, and the slate tab colour of every
+    tab the agent writes (S7 3.5)."""
     *stale, marker = focus_tabs.marker_requests_for(meta, marker_key(tab_id), sheet_id)
     if midnight:
         return [
@@ -779,6 +781,7 @@ def creation_requests(
                     "rowCount": WORK_GRID_ROWS, "columnCount": WIDTH, "frozenRowCount": FOCUS_HEADER_ROW,
                     "hideGridlines": True,
                 },
+                "tabColorStyle": {"rgbColor": sheet_style.rgb(sheet_style.AGENT_TAB_COLOR)},
             }}},
             *focus_tabs.look_requests(sheet_id, rows=WORK_GRID_ROWS, wraps=WORK_COLUMN_WRAPS, midnight=True),
             *content_requests(sheet_id, pending(), stamp="", clear_filter=False, midnight=True),
@@ -835,17 +838,20 @@ def rule_requests(sheet_id: int, *, start: int = 0) -> list[dict]:
 
 
 def restyle_requests(sheet: dict, sheet_id: int) -> list[dict]:
-    """Midnight over a work tab made in the classic look (``INBOX_THEME``):
-    the focus tabs' restyle exactly (compare-and-swap widths, head heights
-    and header band; the agent's rules matched exactly and replaced, hers
-    kept first), over the work tab's taller grid, gridlines off, then the
-    Status words' rules after the rest."""
-    requests = focus_tabs.restyle_requests(sheet, sheet_id, rows=WORK_GRID_ROWS)
-    rules = (sheet or {}).get("conditionalFormats") or []
-    signatures = focus_tabs.agent_rule_signatures(sheet_id)
-    kept = len(rules) - sum(1 for rule in rules if focus_tabs.rule_signature(rule) in signatures)
-    when = len(focus_tabs.rule_requests(sheet_id, midnight=True))
-    return requests + rule_requests(sheet_id, start=kept)[when:]
+    """S7's Midnight over a work tab made in an earlier look — classic
+    (``INBOX_THEME``), or released Midnight (the S7 upgrade): the focus
+    tabs' restyle exactly (compare-and-swap widths, head heights, band,
+    heads and tab colour), over the work tab's taller grid. Of the rules,
+    the agent's — the focus tabs' and the Status words' — are matched
+    exactly and replaced by this tab's set (:func:`rule_requests`), hers
+    kept first."""
+    signatures = focus_tabs.agent_rule_signatures(sheet_id) | {
+        sig for sig in (focus_tabs.rule_signature(r["addConditionalFormatRule"]["rule"])
+                        for r in rule_requests(sheet_id)) if sig is not None
+    }
+    return focus_tabs.restyle_requests(
+        sheet, sheet_id, rows=WORK_GRID_ROWS, color=sheet_style.AGENT_TAB_COLOR, signatures=signatures,
+        rules=lambda start: rule_requests(sheet_id, start=start))
 
 
 def rename_requests(sheet_id: int, title: str) -> list[dict]:

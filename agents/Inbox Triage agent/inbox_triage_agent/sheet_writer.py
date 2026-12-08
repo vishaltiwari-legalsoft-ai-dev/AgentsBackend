@@ -340,6 +340,10 @@ class Setup:
     #: The sheet wears Midnight (new, already themed, or restyled on this
     #: pass): the focus tabs' content is written in it.
     themed: bool = False
+    #: The S7 upgrade of the page tabs of a sheet in Midnight at an older
+    #: revision (:func:`_pages_once`): one of the THEME_* values; "" when the
+    #: sheet did not need it.
+    pages: str = ""
 
 
 @dataclass(frozen=True)
@@ -986,6 +990,16 @@ def setup(
             made={f.key for f in focused if f.created},
             made_work={int(w.sheet_id) for w in worked if w.created and w.sheet_id is not None},
         )
+    pages = ""
+    if sheet_style.pages_behind(meta):
+        # Midnight already, at an older revision: its page tabs take S7's
+        # anatomy, once. After the focus and work tabs, so one made on this
+        # pass (born in S7) is left out.
+        pages = _pages_safely(
+            spreadsheet_id, svc, meta, tabs=tabs,
+            made={f.key for f in focused if f.created},
+            made_work={int(w.sheet_id) for w in worked if w.created and w.sheet_id is not None},
+        )
     ordering, ordering_note = _order_once(
         spreadsheet_id, svc, meta, inbox_sheet_id=inbox_sheet_id, reorder=reorder, hold=hold,
         ordering_known=ordering_known,
@@ -995,7 +1009,7 @@ def setup(
         ordering=ordering, ordering_note=ordering_note, work=worked,
         dashboard=board.state, dashboard_sheet_id=board.sheet_id, dashboard_created=board.created,
         time_zone=str((meta.get("properties") or {}).get("timeZone") or ""),
-        focus=focused, theme=themed,
+        focus=focused, theme=themed, pages=pages,
         themed=midnight and (formatting != FORMAT_FAILED or sheet_style.is_themed(meta)),
         tab_titles=tuple(tabs.items()),
     )
@@ -1546,20 +1560,8 @@ def _theme_once(
     ]
     if worktree_sheet_id is not None:
         ranges.append(f"{WORKTREE_TAB}!A1:{column_letter(len(WORKTREE_HEADERS))}1")
-    focus_ids: dict[str, int] = {}
-    for tab in focus_tabs.TABS:
-        state, sheet_id = focus_tabs.standing(meta, tabs, tab)
-        if state == focus_tabs.OURS and tab.key not in made and sheet_id is not None:
-            focus_ids[tab.key] = int(sheet_id)
-            title = dashboard.title_of(tabs, int(sheet_id))
-            ranges.append(f"{dashboard.quote_tab(title)}!{focus_tabs.RESTYLE_RANGE}")
-    # Her work tabs are the same family: restyled exactly like a focus tab.
-    work_ids = sorted(
-        int(sheet_id) for state, sheet_id in work_views.marked(meta, tabs).values()
-        if state == work_views.OURS and sheet_id is not None and int(sheet_id) not in made_work
-    )
-    for sheet_id in work_ids:
-        ranges.append(f"{dashboard.quote_tab(dashboard.title_of(tabs, sheet_id))}!{focus_tabs.RESTYLE_RANGE}")
+    focus_ids, work_ids, page_ranges = _page_tabs(meta, tabs, made=made, made_work=made_work)
+    ranges += page_ranges
     try:
         # Two reads: a get naming ranges hears only of the rules and banding
         # that touch them, and the agent's rules start at row 2.
@@ -1578,15 +1580,7 @@ def _theme_once(
             live, inbox_sheet_id=inbox_sheet_id, upcoming_sheet_id=upcoming_sheet_id,
             worktree_sheet_id=worktree_sheet_id,
         )
-        sheets = {
-            int((s.get("properties") or {}).get("sheetId") or -1): s for s in live.get("sheets") or []
-        }
-        for sheet_id in focus_ids.values():
-            if sheet_id in sheets:
-                requests += focus_tabs.restyle_requests(sheets[sheet_id], sheet_id)
-        for sheet_id in work_ids:
-            if sheet_id in sheets:
-                requests += work_views.restyle_requests(sheets[sheet_id], sheet_id)
+        requests += _page_restyles(live, focus_ids, work_ids)
         requests += sheet_style.theme_marker_requests(live)
         _run(
             svc.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": requests}),
@@ -1599,6 +1593,110 @@ def _theme_once(
         )
         return THEME_FAILED
     logger.info("a12: Midnight restyle applied (%d focus tab(s), %d work tab(s))", len(focus_ids), len(work_ids))
+    return THEME_APPLIED
+
+
+def _page_tabs(
+    meta: dict, tabs: dict[str, int], *, made: set[str], made_work: set[int],
+) -> tuple[dict[str, int], list[int], list[str]]:
+    """The page tabs a restyle covers: every focus tab and work tab of the
+    agent's (by its marker) not made on this pass — one made now is already
+    in the current look. ``(focus key -> sheet id, work sheet ids, the A1
+    ranges of their head rows to read)``."""
+    ranges: list[str] = []
+    focus_ids: dict[str, int] = {}
+    for tab in focus_tabs.TABS:
+        state, sheet_id = focus_tabs.standing(meta, tabs, tab)
+        if state == focus_tabs.OURS and tab.key not in made and sheet_id is not None:
+            focus_ids[tab.key] = int(sheet_id)
+            title = dashboard.title_of(tabs, int(sheet_id))
+            ranges.append(f"{dashboard.quote_tab(title)}!{focus_tabs.RESTYLE_RANGE}")
+    # Her work tabs are the same family: restyled exactly like a focus tab.
+    work_ids = sorted(
+        int(sheet_id) for state, sheet_id in work_views.marked(meta, tabs).values()
+        if state == work_views.OURS and sheet_id is not None and int(sheet_id) not in made_work
+    )
+    for sheet_id in work_ids:
+        ranges.append(f"{dashboard.quote_tab(dashboard.title_of(tabs, sheet_id))}!{focus_tabs.RESTYLE_RANGE}")
+    return focus_ids, work_ids, ranges
+
+
+def _page_restyles(live: dict, focus_ids: dict[str, int], work_ids: list[int]) -> list[dict]:
+    """Each page tab's restyle against ``live`` (``sheet_style.theme_live``),
+    in the current look: ``focus_tabs.restyle_requests`` with the tab's own
+    colour, ``work_views.restyle_requests``. A tab the read did not see is
+    skipped."""
+    sheets = {int((s.get("properties") or {}).get("sheetId") or -1): s for s in live.get("sheets") or []}
+    requests: list[dict] = []
+    for key, sheet_id in focus_ids.items():
+        if sheet_id in sheets:
+            requests += focus_tabs.restyle_requests(
+                sheets[sheet_id], sheet_id, color=focus_tabs.tab_color(focus_tabs.by_key(key), midnight=True))
+    for sheet_id in work_ids:
+        if sheet_id in sheets:
+            requests += work_views.restyle_requests(sheets[sheet_id], sheet_id)
+    return requests
+
+
+def _pages_safely(spreadsheet_id: str, svc, meta: dict, **kwargs) -> str:
+    """:func:`_pages_once`, contained: a defect of ours costs the upgrade
+    this pass — logged with its trace — never the check, never the mail."""
+    try:
+        return _pages_once(spreadsheet_id, svc, meta, **kwargs)
+    except Exception:  # noqa: BLE001 — a derived extra: never the check
+        logger.exception(
+            "a12: the page-tab upgrade failed with an internal error; rows are still written and it "
+            "is tried again on the next check"
+        )
+        return THEME_FAILED
+
+
+def _pages_once(
+    spreadsheet_id: str, svc, meta: dict, *, tabs: dict[str, int], made: set[str] = frozenset(),
+    made_work: set[int] = frozenset(),
+) -> str:
+    """S7's page anatomy over the page tabs of a sheet ALREADY in Midnight at
+    an earlier revision (released ``midnight/1``: the dark header on row 3),
+    ONCE: nothing while the theme marker is at this revision. Not gated by
+    ``INBOX_THEME``: the sheet wears Midnight already, and a page tab made on
+    it from now on is born in S7, so every page tab of the sheet is brought
+    to the same top edge. Inbox, Upcoming and Worktree are not touched.
+
+    Two reads (every tab's rules and colour; the page tabs' head rows) and
+    ONE atomic batch: :func:`_page_restyles` — every change compare-and-swap,
+    so what she changed stays hers — and the theme marker rewritten, last.
+    A refusal costs the upgrade this pass and nothing else (logged,
+    :data:`THEME_FAILED`); the next hourly check tries again."""
+    if not sheet_style.pages_behind(meta):
+        return THEME_ALREADY
+    focus_ids, work_ids, ranges = _page_tabs(meta, tabs, made=made, made_work=made_work)
+    try:
+        rules = _run(
+            svc.spreadsheets().get(spreadsheetId=spreadsheet_id, fields=sheet_style.THEME_RULES_FIELDS),
+            what="page-tab read",
+        )
+        heads = _run(
+            svc.spreadsheets().get(
+                spreadsheetId=spreadsheet_id, ranges=ranges, fields=sheet_style.THEME_HEADS_FIELDS,
+            ),
+            what="page-tab read",
+        ) if ranges else {}
+        live = sheet_style.theme_live(rules, heads)
+        if not sheet_style.pages_behind(live):
+            return THEME_ALREADY  # another pass got there between the two reads
+        requests = _page_restyles(live, focus_ids, work_ids) + sheet_style.theme_marker_requests(live)
+        _run(
+            svc.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": requests}),
+            what="page-tab upgrade",
+        )
+    except SheetsUnavailable as exc:
+        logger.warning(
+            "a12: the page-tab upgrade was not applied (%s); rows are still written and it is "
+            "retried on the next check", exc,
+        )
+        return THEME_FAILED
+    logger.info("a12: page tabs upgraded to %s (%d focus tab(s), %d work tab(s))",
+                sheet_style.THEME_VERSION, len(focus_ids), len(work_ids))
     return THEME_APPLIED
 
 
