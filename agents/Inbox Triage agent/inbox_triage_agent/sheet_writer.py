@@ -194,6 +194,10 @@ class Hold(Protocol):
 FORMAT_APPLIED = "applied"
 FORMAT_ALREADY = "already"
 FORMAT_FAILED = "failed"
+#: The one-time Midnight restyle of an existing sheet (:func:`_theme_once`).
+THEME_APPLIED = "applied"
+THEME_ALREADY = "already"
+THEME_FAILED = "failed"
 
 #: What set-up did about the Inbox tab's row order (see :func:`_order_once`).
 #: ``applied``: found newest first on this pass, sorted if it had to be, and
@@ -284,6 +288,12 @@ class Setup:
     #: anyway, plus the tabs it created itself before the Dashboard. For the
     #: work tabs' "a tab with that title is already in your sheet" rule.
     tab_titles: tuple[tuple[str, int], ...] = ()
+    #: The Midnight restyle of an existing sheet (``INBOX_THEME``): one of the
+    #: THEME_* values; "" when it was not asked for.
+    theme: str = ""
+    #: The sheet wears Midnight (new, already themed, or restyled on this
+    #: pass): the focus tabs' content is written in it.
+    themed: bool = False
 
 
 @dataclass(frozen=True)
@@ -324,6 +334,10 @@ class SheetCheck:
     #: ``(title, sheet id)`` of every tab (:attr:`Setup.tab_titles`); empty
     #: for every answer that is not ``ok``, which has no standing to say.
     tab_titles: tuple[tuple[str, int], ...] = field(default=(), compare=False)
+    #: The Midnight restyle's answer (asked only for a user ``INBOX_THEME``
+    #: covers) and whether the sheet wears Midnight — set-up's report.
+    theme: str = field(default="", compare=False)
+    themed: bool = field(default=False, compare=False)
 
 
 def service(timeout: float = SHEETS_TIMEOUT_SECONDS):
@@ -458,6 +472,7 @@ def _send_once(request, *, what: str, service: str = "Sheets"):
 def check(
     spreadsheet_id: str, *, caller_email: str, svc=None, drive=None, reorder: bool = False,
     hold: Hold | None = None, ordering_known: str = "", focus: tuple[str, ...] = (),
+    theme: bool = False,
 ) -> SheetCheck:
     """Is this the caller's sheet, and can the hub see and edit it?
 
@@ -489,7 +504,11 @@ def check(
 
     ``focus`` names the focus tabs (``focus_tabs.Tab.key``) the caller's
     switch allows for this user. Empty — the default — and set-up neither
-    looks for one nor makes one."""
+    looks for one nor makes one.
+
+    ``theme`` (``INBOX_THEME``) restyles an existing classic sheet in
+    Midnight, once. A NEW sheet is made in Midnight whatever it says. Off by
+    default: then an existing sheet's set-up is exactly what it always was."""
     svc = svc or service()
     try:
         meta = _metadata(spreadsheet_id, svc)
@@ -506,6 +525,7 @@ def check(
         done = setup(
             spreadsheet_id, svc=svc, meta=meta, reorder=reorder, hold=hold,
             ordering_known=ordering_known, focus=focus,
+            **({"theme": True} if theme else {}),
         )
     except SheetsRefused as exc:
         if exc.status == 403:
@@ -516,6 +536,7 @@ def check(
         dashboard=done.dashboard, dashboard_sheet_id=done.dashboard_sheet_id,
         dashboard_created=done.dashboard_created, time_zone=done.time_zone,
         worktree_sheet_id=done.worktree_sheet_id, focus=done.focus, tab_titles=done.tab_titles,
+        theme=done.theme, themed=done.themed or done.theme in (THEME_APPLIED, THEME_ALREADY),
     )
 
 
@@ -660,6 +681,7 @@ def _worktree_marker_requests(meta: dict, sheet_id: int) -> list[dict]:
 def setup(
     spreadsheet_id: str, *, svc=None, meta: dict | None = None, reorder: bool = False,
     hold: Hold | None = None, ordering_known: str = "", focus: tuple[str, ...] = (),
+    theme: bool = False,
 ) -> Setup:
     """Idempotent: the three tabs exist, row 1 carries the headers, row 1 is
     frozen, the Message ID column is hidden, Status has its dropdown, and
@@ -860,10 +882,17 @@ def setup(
             ),
             what="formula write",
         )
+    # Midnight for every tab made on a NEW sheet (its Inbox made on this
+    # pass), whatever ``INBOX_THEME`` says — and for every tab made later on a
+    # sheet that is already Midnight. The switch itself governs only the
+    # restyle of an existing classic sheet (:func:`_theme_once`); an existing
+    # sheet it does not cover is formatted exactly as before.
+    midnight = theme or INBOX_TAB in missing or sheet_style.is_themed(meta)
     formatting = _format_once(
         spreadsheet_id, svc, meta, inbox_sheet_id=inbox_sheet_id,
         upcoming_sheet_id=tabs[UPCOMING_TAB], worktree_sheet_id=worktree_sheet_id,
         restyle=state == HEADER_LEGACY or worktree_created,
+        **({"midnight": True, "fresh": frozenset(tabs[t] for t in missing)} if midnight else {}),
     )
     if board is None:
         try:
@@ -871,10 +900,24 @@ def setup(
                 spreadsheet_id, svc, meta, tabs=tabs, worktree_sheet_id=worktree_sheet_id,
                 state=dashboard_state, sheet_id=dashboard_id, grid=dashboard_grid,
                 enabled=dashboard_on, locale_ok=locale_ok, made=set(missing),
+                **({"midnight": True} if midnight else {}),
             )
         except Exception:  # noqa: BLE001 — a derived extra: never the check
             board = _dashboard_defect(dashboard_state, dashboard_id)
-    focused = _focus_once(spreadsheet_id, svc, meta, tabs=tabs, keys=focus, board=board) if focus else ()
+    focused = _focus_once(
+        spreadsheet_id, svc, meta, tabs=tabs, keys=focus, board=board,
+        **({"midnight": True} if midnight else {}),
+    ) if focus else ()
+    themed = ""
+    if theme:
+        # After the focus tabs: one made on this pass is already Midnight. A
+        # sheet the format pass just did is Midnight too (it wrote the theme
+        # marker), and one whose format pass failed waits for the next check.
+        themed = THEME_ALREADY if formatting != FORMAT_ALREADY else _theme_safely(
+            spreadsheet_id, svc, meta, tabs=tabs, inbox_sheet_id=inbox_sheet_id,
+            upcoming_sheet_id=tabs[UPCOMING_TAB], worktree_sheet_id=worktree_sheet_id,
+            made={f.key for f in focused if f.created},
+        )
     ordering, ordering_note = _order_once(
         spreadsheet_id, svc, meta, inbox_sheet_id=inbox_sheet_id, reorder=reorder, hold=hold,
         ordering_known=ordering_known,
@@ -884,14 +927,15 @@ def setup(
         ordering=ordering, ordering_note=ordering_note,
         dashboard=board.state, dashboard_sheet_id=board.sheet_id, dashboard_created=board.created,
         time_zone=str((meta.get("properties") or {}).get("timeZone") or ""),
-        focus=focused,
+        focus=focused, theme=themed,
+        themed=midnight and (formatting != FORMAT_FAILED or sheet_style.is_themed(meta)),
         tab_titles=tuple(tabs.items()),
     )
 
 
 def _focus_once(
     spreadsheet_id: str, svc, meta: dict, *, tabs: dict[str, int], keys: tuple[str, ...],
-    board: DashboardResult,
+    board: DashboardResult, midnight: bool = False,
 ) -> tuple[FocusResult, ...]:
     """Every focus tab in ``keys``: found, made, or left alone — never fatal,
     and never a read of its own. One :class:`FocusResult` per tab asked for.
@@ -926,7 +970,8 @@ def _focus_once(
         try:
             index = _focus_index(meta, board, tab, results, made_at)
             result = _focus_tab_once(
-                spreadsheet_id, svc, meta, tab, tabs=tabs, taken=taken, board=board, index=index)
+                spreadsheet_id, svc, meta, tab, tabs=tabs, taken=taken, board=board, index=index,
+                **({"midnight": True} if midnight else {}))
             if result.created:
                 made_at[tab.key] = index
         except Exception:  # noqa: BLE001 — a derived extra: never the check
@@ -979,7 +1024,7 @@ def _index_right_of_dashboard(meta: dict, board: DashboardResult) -> int:
 
 def _focus_tab_once(
     spreadsheet_id: str, svc, meta: dict, tab: "focus_tabs.Tab", *, tabs: dict[str, int],
-    taken: set[int], board: DashboardResult, index: int | None = None,
+    taken: set[int], board: DashboardResult, index: int | None = None, midnight: bool = False,
 ) -> FocusResult:
     state, sheet_id = focus_tabs.standing(meta, tabs, tab)
     if state == focus_tabs.CLAIMED:
@@ -1020,6 +1065,7 @@ def _focus_tab_once(
     requests = focus_tabs.creation_requests(
         meta, tab, sheet_id=new_id,
         index=_index_right_of_dashboard(meta, board) if index is None else index,
+        **({"midnight": True} if midnight else {}),
     )
     _raw_only(requests, what="a focus tab")
 
@@ -1092,7 +1138,7 @@ def _dashboard_defect(state: str, sheet_id: int | None) -> DashboardResult:
 def _dashboard_once(
     spreadsheet_id: str, svc, meta: dict, *, tabs: dict[str, int], worktree_sheet_id: int | None,
     state: str, sheet_id: int | None, grid: list, enabled: bool, locale_ok: bool = True,
-    made: set[str] = frozenset(),
+    made: set[str] = frozenset(), midnight: bool = False,
 ) -> DashboardResult:
     """Create the Dashboard tab, or keep the agent's one right — never fatal.
 
@@ -1177,7 +1223,7 @@ def _dashboard_once(
         )
         sheets = taken.get("sheets") or []
         requests = dashboard.creation_requests(
-            meta, sheet_id=new_id, **ids,
+            meta, sheet_id=new_id, **ids, **({"midnight": True} if midnight else {}),
             taken_charts={int(c["chartId"]) for s in sheets for c in s.get("charts") or []
                           if c.get("chartId") is not None},
             taken_protected={int(p["protectedRangeId"]) for s in sheets
@@ -1208,6 +1254,91 @@ def _dashboard_once(
         return DashboardResult(dashboard.FAILED)
     logger.info("a12: Dashboard tab created")
     return DashboardResult(dashboard.OURS, new_id, created=True)
+
+
+# --------------------------------------------------------------------------- #
+# Midnight on a sheet that exists (``INBOX_THEME``) — once
+# --------------------------------------------------------------------------- #
+
+def _theme_safely(spreadsheet_id: str, svc, meta: dict, **kwargs) -> str:
+    """:func:`_theme_once`, contained: a defect of ours costs the restyle
+    this pass — logged with its trace — never the check, never the mail."""
+    try:
+        return _theme_once(spreadsheet_id, svc, meta, **kwargs)
+    except Exception:  # noqa: BLE001 — a derived extra: never the check
+        logger.exception(
+            "a12: the Midnight restyle failed with an internal error; rows are still written and it "
+            "is tried again on the next check"
+        )
+        return THEME_FAILED
+
+
+def _theme_once(
+    spreadsheet_id: str, svc, meta: dict, *, tabs: dict[str, int], inbox_sheet_id: int,
+    upcoming_sheet_id: int, worktree_sheet_id: int | None, made: set[str] = frozenset(),
+) -> str:
+    """The Midnight look over an existing sheet, ONCE: nothing at all while
+    the theme marker is on the sheet. Otherwise two reads — every tab's
+    rules and banding, then the head rows of Inbox, Upcoming, the agent's
+    Worktree and each focus tab of the agent's (stored fills, widths,
+    heights) — and ONE atomic batch: ``sheet_style.theme_requests``, ``focus_tabs.restyle_requests``
+    for each focus tab not made on this pass, and the marker last. Every
+    change there is compare-and-swap (see those two), so what she changed
+    stays hers. A refusal costs the restyle this pass and nothing else: it
+    is logged, the answer is :data:`THEME_FAILED`, and the next hourly check
+    tries again. Nothing here is read from or written to her rows."""
+    if sheet_style.is_themed(meta):
+        return THEME_ALREADY
+    ranges = [
+        f"{INBOX_TAB}!A1:{LAST_COL}1",
+        f"{UPCOMING_TAB}!A1:{column_letter(len(UPCOMING_HEADERS))}1",
+    ]
+    if worktree_sheet_id is not None:
+        ranges.append(f"{WORKTREE_TAB}!A1:{column_letter(len(WORKTREE_HEADERS))}1")
+    focus_ids: dict[str, int] = {}
+    for tab in focus_tabs.TABS:
+        state, sheet_id = focus_tabs.standing(meta, tabs, tab)
+        if state == focus_tabs.OURS and tab.key not in made and sheet_id is not None:
+            focus_ids[tab.key] = int(sheet_id)
+            title = dashboard.title_of(tabs, int(sheet_id))
+            ranges.append(f"{dashboard.quote_tab(title)}!{focus_tabs.RESTYLE_RANGE}")
+    try:
+        # Two reads: a get naming ranges hears only of the rules and banding
+        # that touch them, and the agent's rules start at row 2.
+        rules = _run(
+            svc.spreadsheets().get(spreadsheetId=spreadsheet_id, fields=sheet_style.THEME_RULES_FIELDS),
+            what="theme read",
+        )
+        heads = _run(
+            svc.spreadsheets().get(
+                spreadsheetId=spreadsheet_id, ranges=ranges, fields=sheet_style.THEME_HEADS_FIELDS,
+            ),
+            what="theme read",
+        )
+        live = sheet_style.theme_live(rules, heads)
+        requests = sheet_style.theme_requests(
+            live, inbox_sheet_id=inbox_sheet_id, upcoming_sheet_id=upcoming_sheet_id,
+            worktree_sheet_id=worktree_sheet_id,
+        )
+        sheets = {
+            int((s.get("properties") or {}).get("sheetId") or -1): s for s in live.get("sheets") or []
+        }
+        for sheet_id in focus_ids.values():
+            if sheet_id in sheets:
+                requests += focus_tabs.restyle_requests(sheets[sheet_id], sheet_id)
+        requests += sheet_style.theme_marker_requests(live)
+        _run(
+            svc.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": requests}),
+            what="theme restyle",
+        )
+    except SheetsUnavailable as exc:
+        logger.warning(
+            "a12: the Midnight restyle was not applied (%s); rows are still written and it is "
+            "retried on the next check", exc,
+        )
+        return THEME_FAILED
+    logger.info("a12: Midnight restyle applied (%d focus tab(s))", len(focus_ids))
+    return THEME_APPLIED
 
 
 @dataclass(frozen=True)
@@ -1436,7 +1567,8 @@ def _mark_in_order(spreadsheet_id: str, svc) -> None:
 
 def _format_once(
     spreadsheet_id: str, svc, meta: dict, *, inbox_sheet_id: int, upcoming_sheet_id: int,
-    worktree_sheet_id: int | None, restyle: bool,
+    worktree_sheet_id: int | None, restyle: bool, midnight: bool = False,
+    fresh: frozenset = frozenset(),
 ) -> str:
     """Apply the look unless the marker says it is already there at this
     version. ``restyle`` forces a pass on a sheet that just gained a column
@@ -1463,6 +1595,7 @@ def _format_once(
         requests = sheet_style.format_requests(
             live, inbox_sheet_id=inbox_sheet_id, upcoming_sheet_id=upcoming_sheet_id,
             worktree_sheet_id=worktree_sheet_id,
+            **({"midnight": True, "fresh": fresh} if midnight else {}),
         )
         _run(
             svc.spreadsheets().batchUpdate(

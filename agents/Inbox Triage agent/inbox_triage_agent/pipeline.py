@@ -277,6 +277,12 @@ FOCUS_SWITCH = "INBOX_FOCUS_TABS"
 #: ``focus.<tab>.error`` when a defect of ours, not Sheets, kept a build off
 #: its tab. Our words: an exception's own could carry anything.
 FOCUS_INTERNAL_ERROR = "An internal error (logged)."
+#: The staged switch for restyling an EXISTING sheet in the Midnight look
+#: (S6), same values as :data:`FOCUS_SWITCH`: a covered user's classic sheet
+#: is restyled once (compare-and-swap) and her focus tabs are written in it.
+#: A NEW sheet is made in Midnight whatever it says. Off — the default — is
+#: an existing classic sheet exactly as it was, request for request.
+THEME_SWITCH = "INBOX_THEME"
 #: The staged switch for the Sorter (S2), same values as :data:`FOCUS_SWITCH`.
 #: Covering a user makes every build of theirs run the Sorter stage and store
 #: what it read, and say in one log line what WOULD move — and changes no tab:
@@ -850,6 +856,7 @@ def _check_and_store(
         result = sheet_writer.check(
             spreadsheet_id, caller_email=email, reorder=reorder, hold=hold,
             ordering_known=ordering_known, **({"focus": wanted} if wanted else {}),
+            **({"theme": True} if _theme_covers(user_id) else {}),
         )
     carried = bool(ordering_known) and result.ordering == ordering_known
     checked_at = _iso(_utcnow())
@@ -908,6 +915,10 @@ def _check_and_store(
             # tab it was written to by this stamp, so a tab re-made under the
             # same sheet id still gets the plan back on the next fire.
             **({"dashboard_made": checked_at} if result.dashboard_created else {}),
+            # The sheet wears Midnight (made new, already themed, or restyled):
+            # on the record only once true, so a classic sheet's record is as
+            # it always was.
+            **({"themed": True} if getattr(result, "themed", False) else {}),
             # The spreadsheet's own zone, read at every check; kept as it was
             # when a check did not carry one.
             **({"time_zone": result.time_zone} if result.time_zone else {}),
@@ -2120,6 +2131,16 @@ def _focus_keys(user_id: str) -> tuple[str, ...]:
         return ()
 
 
+def _theme_covers(user_id: str) -> bool:
+    """Does :data:`THEME_SWITCH` cover this user? A defect is "no": the
+    classic look is what every existing sheet had."""
+    try:
+        return _switch_covers(THEME_SWITCH, user_id)
+    except Exception:  # noqa: BLE001 — a gate on a derived extra: never what stops the mail
+        logger.exception("a12: %s could not be read; the classic look is kept for this fire", THEME_SWITCH)
+        return False
+
+
 def _focus_record(doc: dict, key: str) -> dict:
     """``focus.<key>`` of a connection document, read with a default: a
     document from before the focus tabs has no such map."""
@@ -2311,6 +2332,12 @@ def _focus_build(
     plans: list[_FocusPlan] = []
     if not targets:
         return plans
+    # A sheet that wears Midnight (made new, or restyled by ``INBOX_THEME``):
+    # the tabs are written in it (links, hairlines), and the hash is salted so
+    # the first build after it rewrites them. A classic sheet: the very calls,
+    # and the very hash, of before.
+    themed = bool((doc.get("sheet") or {}).get("themed"))
+    midnight = {"midnight": True} if themed or _theme_covers(user_id) else {}
     zone = _focus_zone(doc.get("sheet") or {})
     local = now.astimezone(zone)
     reading = partial or not (
@@ -2352,7 +2379,7 @@ def _focus_build(
                 plans.append(plan)
                 continue
             grid = focus_tabs.content(tab, view, local=local, reading=reading)
-            digest = focus_tabs.content_hash(grid)
+            digest = focus_tabs.content_hash(grid, **midnight)
             built = {
                 **previous, **standing, "tab": on_tab, "hash": digest, "rows": len(view.shown),
                 "total": view.total, "slipped": view.slipped, "partial": partial,
@@ -2370,7 +2397,7 @@ def _focus_build(
                 # The whole rectangle either way: an hourly write that sent the
                 # stamp alone would leave whatever she typed on the tab in place.
                 plan.requests = focus_tabs.content_requests(
-                    sheet_id, grid, stamp=focus_tabs.stamp_text(local))
+                    sheet_id, grid, stamp=focus_tabs.stamp_text(local), **midnight)
                 plan.record, plan.wrote = written, ("rows" if changed else "stamp")
             else:
                 plan.record = built
@@ -3866,6 +3893,16 @@ def _write_views(
         # The tab is replaced whole, so sending it twice says the same thing
         # twice — but it is still a write, and only the lease's holder makes one.
         lease.cover(RETRIED_COVER_SECONDS)
+        own_id = (doc.get("sheet") or {}).get("worktree_id")
+        if (doc.get("sheet") or {}).get("themed") and isinstance(own_id, int)                 and not isinstance(own_id, bool):
+            # A values write resets each cell's number format, and Midnight's
+            # Latest column shows its URL as "Open email" by format: on a
+            # sheet that wears it, the body goes as cells, which keep theirs.
+            body = worktree_requests(own_id, values, previous_rows=previous_rows)
+            if body:
+                sheet_writer.write_views(spreadsheet_id, body, sheet_ids={own_id}, svc=sheets)
+            work.worktree_rows = len(values)
+            return
         work.worktree_rows = sheet_writer.write_worktree(
             spreadsheet_id, values, previous_rows=previous_rows, svc=sheets
         )

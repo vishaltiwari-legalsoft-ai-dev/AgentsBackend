@@ -1466,13 +1466,13 @@ def test_the_when_colours_are_text_rules_that_match_the_words_the_tab_writes():
         seen[(condition["type"], condition["values"][0]["userEnteredValue"])] = (
             rng, rule["rule"]["booleanRule"]["format"])
     when = {"sheetId": 5, "startRowIndex": 3, "startColumnIndex": 0, "endColumnIndex": 1}
-    red, _ = style.DUE_OVERDUE_FILL, style.DUE_OVERDUE_TEXT
-    assert seen[("TEXT_STARTS_WITH", "Overdue")] == (when, style._cell_format(red, style.DUE_OVERDUE_TEXT, bold=True))
+    red, _ = style.Classic.DUE_OVERDUE_FILL, style.Classic.DUE_OVERDUE_TEXT
+    assert seen[("TEXT_STARTS_WITH", "Overdue")] == (when, style._cell_format(red, style.Classic.DUE_OVERDUE_TEXT, bold=True))
     for word in ("Today", "Tomorrow"):
-        assert seen[("TEXT_EQ", word)] == (when, style._cell_format(style.DUE_SOON_FILL, style.DUE_SOON_TEXT, bold=True))
-    assert seen[("TEXT_STARTS_WITH", "In ")] == (when, style._cell_format(style.DUE_LATER_FILL, style.DUE_LATER_TEXT))
+        assert seen[("TEXT_EQ", word)] == (when, style._cell_format(style.Classic.DUE_SOON_FILL, style.Classic.DUE_SOON_TEXT, bold=True))
+    assert seen[("TEXT_STARTS_WITH", "In ")] == (when, style._cell_format(style.Classic.DUE_LATER_FILL, style.Classic.DUE_LATER_TEXT))
     stamp = {"sheetId": 5, "startRowIndex": 0, "endRowIndex": 1, "startColumnIndex": 6, "endColumnIndex": 7}
-    assert seen[("TEXT_STARTS_WITH", "Not updated")] == (stamp, style._cell_format(None, style.DEADLINE_SOON_TEXT, bold=True))
+    assert seen[("TEXT_STARTS_WITH", "Not updated")] == (stamp, style._cell_format(None, style.Classic.DEADLINE_SOON_TEXT, bold=True))
     assert len(seen) == 5
     for due, words in ((-3, "Overdue"), (2, "In ")):
         assert ft.act_when(_proc(due=due), FT_NOW).startswith(words)

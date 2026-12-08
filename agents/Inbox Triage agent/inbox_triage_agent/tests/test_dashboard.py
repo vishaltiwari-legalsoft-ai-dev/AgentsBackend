@@ -148,7 +148,7 @@ def test_one_merge_only_and_the_widths_and_plan_rows_as_specified():
         if d["range"]["dimension"] == "ROWS":
             for row in range(d["range"]["startIndex"] + 1, d["range"]["endIndex"] + 1):
                 heights[row] = d["properties"]["pixelSize"]
-    assert heights[1] == sheet_style.HEADER_ROW_PIXELS and heights[3] == 44
+    assert heights[1] == sheet_style.Classic.HEADER_ROW_PIXELS and heights[3] == 44
     assert all(heights[r] == dashboard.COLLAPSED_ROW_PIXELS for r in range(4, 9)), "no plan yet"
     assert heights[12] == heights[15] == 36 and heights[60] == 24
 
@@ -161,7 +161,7 @@ def test_every_conditional_rule_is_tagged_and_the_stale_plan_greys_its_own_chips
     assert conditions[0] == conditions[1] == (
         '=AND($G$3<>"", $G$3<TEXT(TODAY(),"yyyy-mm-dd"), N("agentos-a12")=0)')
     assert rules[1]["rule"]["booleanRule"]["format"]["textFormat"] == {
-        "foregroundColor": sheet_style.rgb(sheet_style.DONE_TEXT), "bold": False}
+        "foregroundColor": sheet_style.rgb(sheet_style.Classic.DONE_TEXT), "bold": False}
     chips = conditions[2:2 + len(dashboard.CHIP_ORDER)]
     assert chips == [f'=AND($B4="{chip}", N("agentos-a12")=0)' for chip in dashboard.CHIP_ORDER]
     assert conditions[-1] == '=AND($K19="Overdue reply", N("agentos-a12")=0)'
