@@ -19,7 +19,7 @@ from app.config import settings
 from app.services import firestore_repo
 from inbox_triage_agent import (
     daily_plan, dashboard, focus_tabs, gmail_client, gmail_oauth, pipeline, sheet_layout,
-    sheet_writer, summarise, worktree,
+    sheet_writer, summarise, work_views, worktree,
 )
 from inbox_triage_agent.gmail_client import HistoryExpired, Message, MessageGone
 from inbox_triage_agent.gmail_oauth import RevokedGrant, Tokens
@@ -433,6 +433,11 @@ class FakeSheet:
         self.gone: set[int] = set()
         #: what each check was asked beyond the focus tabs (theme)
         self.check_extras: list[dict] = []
+        #: The work tabs (S4): a grid fake from the writer tests standing in
+        #: for the spreadsheet's tabs and markers — the REAL work-tab step and
+        #: check run over it — and what each check was asked about.
+        self.grid_sheet = None
+        self.work_asked: list[tuple] = []
 
     def write_plan(self, spreadsheet_id, requests, *, svc=None, hold=None, timeout=None):
         """As the real writer: text only, the lease made to outlast the send."""
@@ -516,7 +521,35 @@ class FakeSheet:
             else:
                 focus[found.key] = (focus_tabs.OURS, found.sheet_id)
                 present.add(found.sheet_id)
-        return sheet_writer.ViewsStanding(present=frozenset(present - self.gone), focus=focus)
+        work = {}
+        if self.grid_sheet is not None:
+            tabs = {t: i for t, i in self.grid_sheet.tabs.items() if i not in self.gone}
+            work = work_views.marked({"developerMetadata": self.grid_sheet.metadata}, tabs)
+            present |= set(tabs.values())
+        return sheet_writer.ViewsStanding(present=frozenset(present - self.gone), focus=focus, work=work)
+
+    def work_step(self, spreadsheet_id, *, wanted, svc=None):
+        """The REAL step over the grid: one read, then what it makes or renames."""
+        self.events.append("work_step")
+        return REAL_WORK_STEP(spreadsheet_id, wanted=wanted, svc=self.grid_sheet)
+
+    def she_deletes(self, title: str) -> int:
+        """She deletes a tab in Sheets: gone from the grid, and a batch naming it is refused."""
+        sheet_id = self.grid_sheet.tabs[title]
+        self.grid_sheet.delete_tab(title)
+        self.gone.add(sheet_id)
+        return sheet_id
+
+    def work_column(self, sheet_id: int, name: str) -> list[str]:
+        """One column of a work tab's conversation rows, top to bottom."""
+        col = sheet_layout.WORK_HEADERS.index(name) + 1
+        cells = self.focus_cells.get(sheet_id, {})
+        out = []
+        for row in range(sheet_layout.FOCUS_FIRST_ROW, work_views.LAST_ROW + 1):
+            if not cells.get((row, 2), ""):
+                break
+            out.append(cells.get((row, col), ""))
+        return out
 
     def focus_row(self, sheet_id: int, row: int) -> list[str]:
         """Row ``row`` (1-based) of a focus tab, as it stands."""
@@ -535,10 +568,17 @@ class FakeSheet:
         return out
 
     def check(self, spreadsheet_id, *, caller_email, reorder=False, hold=None, ordering_known="",
-              focus=(), **extra):
+              focus=(), work=(), **extra):
         self.checks += 1
         self.check_extras.append(dict(extra))
         self.focus_asked.append(tuple(focus))
+        self.work_asked.append(tuple(work))
+        if work:
+            # As the real set-up: the work tabs ride in the check's own read.
+            found = REAL_WORK_STEP(spreadsheet_id, wanted=tuple(work), svc=self.grid_sheet)
+            result = self.check_result if not self.check_result.focus else dataclasses.replace(
+                self.check_result, focus=tuple(f for f in self.check_result.focus if f.key in focus))
+            return dataclasses.replace(result, work=found)
         self.checked_for.append(caller_email)
         self.reorders.append(reorder)
         self.known.append(ordering_known)
@@ -622,6 +662,10 @@ class FakeLLM:
         return type("R", (), {"content": _reply(), "usage_metadata": {"input_tokens": 300, "output_tokens": 40}})()
 
 
+#: The real work-tab step, kept before any fixture replaces it.
+REAL_WORK_STEP = sheet_writer.work_step
+
+
 #: Every ``firestore_repo`` function the a12 code calls — patched as a set so
 #: nothing can fall through to the real (offline-guarded) client.
 STORE_SEAMS = (
@@ -660,7 +704,7 @@ def sheet(monkeypatch) -> FakeSheet:
     monkeypatch.setattr(sheet_writer, "service", lambda: "sheets-service")
     monkeypatch.setattr(sheet_writer, "service_account_email", lambda: "hub@project.iam.gserviceaccount.com")
     for name in ("check", "id_rows", "blank_action_ids", "write_rows",
-                 "read_inbox", "write_worktree", "write_plan", "write_views", "views_standing"):
+                 "read_inbox", "write_worktree", "write_plan", "write_views", "views_standing", "work_step"):
         monkeypatch.setattr(sheet_writer, name, getattr(fake, name))
     from marketing_research_agent import sources_registry
 
@@ -10460,3 +10504,336 @@ def test_a_themed_user_is_asked_for_the_restyle_at_the_check_and_the_answer_is_r
     pipeline.fire(UID, email=EMAIL, now=NOW)
     assert sheet.check_extras[-1] == {"theme": True}
     assert connected.connections[UID]["sheet"]["themed"] is True
+
+
+# --------------------------------------------------------------------------- #
+# Slice S4 — the work tabs she confirmed in Agent Hub. One switch, off in
+# code: INBOX_WORK_TABS. Made on the fire after she confirmed (one read),
+# routed by code, filled in the views' one batch, renamed both ways, never
+# made again once she deletes them, one "Paused" stamp when she turns one off.
+# --------------------------------------------------------------------------- #
+
+WORK_A, WORK_B, WORK_C = "t_0a0a0a0a", "t_0b0b0b0b", "t_0c0c0c0c"
+WORK_ID = work_views.PREFERRED_SHEET_ID
+
+
+def _work_item(tab_id, name, *, state="being_made", key=None, about="", signals=()):
+    """A tab as S5 stores it — a kept suggestion with its signals copied on."""
+    item = {"id": tab_id, "name": name, "about": about, "source": "suggested" if key else "own", "key": key,
+            "state": state, "created_at": NOW.isoformat(), "state_at": NOW.isoformat()}
+    if signals:
+        item.update(evidence="signal", signals=[
+            {"kind": kind, "value": value, "hit": 0.6, "precision": precision} for kind, value, precision in signals])
+    return item
+
+
+def _tabs(store, *items, version=3):
+    store.connections[UID]["tabs"] = {"version": version, "answered_at": NOW.isoformat(), "dismissed_at": None,
+                                      "reconnected_at": None, "items": [dict(item) for item in items]}
+
+
+def _items(store) -> dict[str, dict]:
+    return {item["id"]: item for item in store.connections[UID]["tabs"]["items"]}
+
+
+def _record(store, tab_id) -> dict:
+    return store.connections[UID]["work_tabs"][tab_id]
+
+
+def _mail(mailbox, mid, subject, *, thread=None, sender=RIYA):
+    mailbox.messages[mid] = _message(mid, subject=subject, thread=thread or "t-" + mid, sender=sender)
+
+
+@pytest.fixture()
+def working(focused, sheet, monkeypatch):
+    """INBOX_WORK_TABS on; the agent's "Act within 3 days" and Worktree; and
+    a grid behind the work tabs holding the sheet's tabs and the markers, on
+    which the REAL work-tab step runs."""
+    from inbox_triage_agent.tests.test_sheet_writer import FakeSheets
+
+    monkeypatch.setenv("INBOX_WORK_TABS", "on")
+    grid = FakeSheets(tabs={"Dashboard": 5, "Act within 3 days": FOCUS_ID, "Inbox": 0, "Upcoming": 1,
+                            "Worktree": WT_ID})
+    grid.index = {5: 0, FOCUS_ID: 1, 0: 2, 1: 3, WT_ID: 4}
+    grid.metadata = [{"metadataId": 1, "metadataKey": focus_tabs.ACT.marker_key, "metadataValue": str(FOCUS_ID)}]
+    sheet.grid_sheet = grid
+    return focused
+
+
+def test_with_the_work_switch_off_her_confirmed_tabs_cost_not_one_call_and_nothing_is_written(
+    focused, mailbox, sheet, monkeypatch,
+):
+    monkeypatch.delenv("INBOX_WORK_TABS", raising=False)
+    from inbox_triage_agent.tests.test_sheet_writer import FakeSheets
+
+    sheet.grid_sheet = FakeSheets()
+    _tabs(focused, _work_item(WORK_A, "Paralegals"), _work_item(WORK_B, "Mine", state="ours"))
+    doc = focused.connections[UID]
+    doc["work_tabs"] = {WORK_B: {"state": "ours", "sheet_id": 712555, "tab": f"{SID}:712555", "title": "Mine"}}
+    doc["sheet"]["checked_at"] = (NOW - timedelta(hours=2)).isoformat()   # the hourly check runs too
+    before = copy.deepcopy((doc["tabs"], doc["work_tabs"]))
+    _asks(mailbox, "a")
+
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+
+    assert report.ok and report.new_rows == 1
+    assert "work_step" not in sheet.events and sheet.work_asked == [()], "set-up is not asked about a work tab"
+    assert sheet.grid_sheet.calls == [], "nothing read for them"
+    assert all(712555 not in {sid for _kind, sid in _sent(batch)} for batch in sheet.view_writes)
+    assert (focused.connections[UID]["tabs"], focused.connections[UID]["work_tabs"]) == before
+    assert not any(event.startswith("change:") for event in focused.events), "no transaction on her list"
+    assert not any("work_tabs" in event for event in focused.events if event.startswith("save:"))
+    assert focused.route_reads == 0, "no routes read for them"
+    assert "open" not in focused.connections[UID]["focus"]["act"], "the fixed tabs' records as they were"
+
+
+def test_a_tab_she_confirmed_is_made_by_the_next_fire_with_one_read_and_filled_on_that_same_fire(
+    working, mailbox, sheet, caplog,
+):
+    _tabs(working, _work_item(WORK_A, "Paralegals", about="Paralegal hiring for clients"))
+    _asks(mailbox, "a")
+    with caplog.at_level("INFO"):
+        report = pipeline.fire(UID, email=EMAIL, now=NOW)
+
+    assert report.ok and report.new_rows == 1
+    grid = sheet.grid_sheet
+    assert grid.tabs["Paralegals"] == WORK_ID and grid.index[WORK_ID] == grid.index[FOCUS_ID] + 1, \
+        "made right of the fixed tab, under her name"
+    assert grid.names() == ["get", "batchUpdate:work"], "one read and one creation batch — before the hourly check"
+    assert sheet.events.count("work_step") == 1 and sheet.events.count("write_views") == 1
+    (batch,) = sheet.view_writes
+    assert _sent(batch)[-2:] == [("clearBasicFilter", WORK_ID), ("updateCells", WORK_ID)], \
+        "filled in the same one batch as the Worktree and the fixed tab"
+    assert sheet.focus_row(WORK_ID, 1) == [
+        "1 open conversation of this kind. 1 waits on you.", "", "", "", "", "",
+        "Updated Fri 18 Sep at 2:30 pm (GMT+5:30)"]
+    assert sheet.focus_row(WORK_ID, 3) == list(sheet_layout.WORK_HEADERS)
+    assert sheet.focus_row(WORK_ID, 4) == [
+        "Today", "Send Rathore Legal a shortlist of two paralegals by 18 Sep.", "Paralegal search",
+        "Riya Shah", "Waiting on us", "Fri 18 Sep", "Open email"]
+    assert sheet.focus_row(WORK_ID, 6)[0] == sheet_layout.WORK_PICKED_OWN
+
+    item = _items(working)[WORK_A]
+    assert (item["state"], item["sheet_id"], item["open"], item["your_move"], item["state_at"]) == (
+        "ours", WORK_ID, 1, 1, NOW.isoformat()), "her panel's entry: made, filled, counted"
+    assert working.connections[UID]["tabs"]["version"] == 3, "her list's version is the panel's alone"
+    record = _record(working, WORK_A)
+    assert {k: record[k] for k in ("state", "sheet_id", "title", "rows", "open", "your_move", "new_24h",
+                                   "overdue", "written_at", "error")} == {
+        "state": "ours", "sheet_id": WORK_ID, "title": "Paralegals", "rows": 1, "open": 1, "your_move": 1,
+        "new_24h": 0, "overdue": 0, "written_at": NOW.isoformat(), "error": None}
+    act = working.connections[UID]["focus"]["act"]
+    assert {k: act[k] for k in ("open", "your_move", "new_24h", "overdue")} == {
+        "open": 1, "your_move": 1, "new_24h": 0, "overdue": 0}, "the fixed tab's counts, for S6"
+    assert "Paralegal" not in caplog.text and "Riya" not in caplog.text, "codes and counts only"
+    assert f"a12 work: user={user_label(UID)} tab={WORK_A} open=1 your_move=1" in caplog.text
+
+    # The next fire: nothing to make, so nothing read for it.
+    mailbox.history_added = []
+    grid.calls.clear()
+    sheet.events.clear()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert grid.names() == [] and sheet.events == ["id_rows"]
+
+
+def test_each_conversation_goes_to_one_tab_by_code_her_own_moves_stand_and_only_changes_are_stored(
+    working, mailbox, sheet, monkeypatch,
+):
+    _tabs(working,
+          _work_item(WORK_A, "Hiring", key="k1", signals=[("keyword", "paralegal", 0.9)]),
+          _work_item(WORK_B, "Client billing"),
+          _work_item(WORK_C, "Vendors", key="k3", signals=[("domain", "vendorx.example", 0.8)]))
+    _mail(mailbox, "a", "Paralegal search")
+    _mail(mailbox, "b", "Billing for October")
+    _mail(mailbox, "c", "Quick question", sender='"Vik Patel" <vik@vendorx.example>')
+    _mail(mailbox, "d", "Lunch on Friday")
+    mailbox.history_added = ["a", "b", "c", "d"]
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+
+    gid = {tab_id: item["sheet_id"] for tab_id, item in _items(working).items()}
+    assert gid == {WORK_A: WORK_ID, WORK_B: WORK_ID + 1, WORK_C: WORK_ID + 2}
+    assert sheet.work_column(gid[WORK_A], "Conversation") == ["Paralegal search"]
+    assert sheet.work_column(gid[WORK_B], "Conversation") == ["Billing for October"]
+    assert sheet.work_column(gid[WORK_C], "Conversation") == ["Quick question"], "by the other side's domain"
+    routed = {tid: (r["t"], r["tv"], r["ts"]) for tid, r in _routes(working).items()}
+    version = work_views.ROUTING_VERSION
+    assert routed == {"t-a": (WORK_A, version, "rule"), "t-b": (WORK_B, version, "rule"),
+                      "t-c": (WORK_C, version, "rule")}, "no tab, no route stored"
+
+    # A build that changes nothing writes no route.
+    stored = working.events.count("routes")
+    mailbox.history_added = []
+    monkeypatch.setattr(pipeline, "_plan_due_now", lambda doc, now: True)
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert working.events.count("routes") == stored
+
+    # Her own moves (S7's "Move to") stand: a route she chose is never written over.
+    epoch = working.connections[UID]["gmail"]["connected_at"]
+    working.save_inbox_routes(UID, {
+        "t-d": {"t": WORK_B, "ts": "user", "seen": NOW.isoformat()},
+        "t-a": {"t": None, "ts": "user", "seen": NOW.isoformat()},
+    }, epoch=epoch, now=NOW)
+    sent: list[set] = []
+    real_save = working.save_inbox_routes
+    monkeypatch.setattr(firestore_repo, "save_inbox_routes",
+                        lambda uid, routes, **kw: sent.append(set(routes)) or real_save(uid, routes, **kw))
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=10))
+    assert not any({"t-a", "t-d"} & keys for keys in sent), "her routes are never even sent (the store refuses them too)"
+    assert sheet.work_column(gid[WORK_B], "Conversation") == ["Billing for October", "Lunch on Friday"]
+    assert sheet.work_column(gid[WORK_A], "Conversation") == []
+    routes = _routes(working)
+    assert (routes["t-d"]["t"], routes["t-d"]["ts"]) == (WORK_B, "user")
+    assert (routes["t-a"]["t"], routes["t-a"]["ts"]) == (None, "user")
+
+
+def test_a_rename_in_the_panel_renames_her_tab_and_a_rename_in_sheets_becomes_her_name_never_fought(
+    working, mailbox, sheet,
+):
+    _tabs(working, _work_item(WORK_A, "Paralegals"))
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    mailbox.history_added = []
+    grid = sheet.grid_sheet
+
+    working.connections[UID]["tabs"]["items"][0]["name"] = "Paralegal hiring"   # S5's save
+    grid.calls.clear()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert grid.tabs.get("Paralegal hiring") == WORK_ID and "Paralegals" not in grid.tabs
+    assert grid.names() == ["get", "batchUpdate:rename"], "one read, one rename, by the next fire"
+    assert _record(working, WORK_A)["title"] == "Paralegal hiring"
+    grid.calls.clear()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=10))
+    assert grid.names() == [], "done: nothing read on the fire after"
+
+    grid.rename_tab("Paralegal hiring", "Hiring (Pune)")   # she renames it in Sheets
+    working.connections[UID]["sheet"]["checked_at"] = (NOW - timedelta(hours=2)).isoformat()
+    grid.calls.clear()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=15))
+    assert sheet.work_asked[-1] and grid.names() == ["get"], "seen by the hourly check's own read; nothing sent"
+    assert _items(working)[WORK_A]["name"] == "Hiring (Pune)", "her new title is her name in the panel"
+    assert _record(working, WORK_A)["title"] == "Hiring (Pune)"
+    grid.calls.clear()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=20))
+    assert grid.tabs.get("Hiring (Pune)") == WORK_ID and grid.names() == [], "never renamed back"
+
+
+def test_a_tab_she_deletes_is_said_deleted_never_made_again_and_comes_back_only_when_she_asks(
+    working, mailbox, sheet,
+):
+    _tabs(working, _work_item(WORK_A, "Paralegals"), _work_item(WORK_B, "Billing"))
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    grid = sheet.grid_sheet
+    sheet.she_deletes("Paralegals")
+
+    _mail(mailbox, "b", "Re: Paralegal search", thread="t-a")
+    mailbox.history_added = ["b"]
+    report = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert report.ok and report.new_rows == 1
+    assert sheet.events.count("write_views:refused") == 1 and sheet.events.count("views_standing") == 1
+    assert sheet.events.count("write_views") == 2, "the tabs that ARE there written in the same fire"
+    item = _items(working)[WORK_A]
+    assert (item["state"], item["sheet_id"]) == ("deleted", None)
+    assert _record(working, WORK_A)["state"] == "deleted"
+
+    # Never made again: not by a fire, not by the hourly check.
+    mailbox.history_added = []
+    working.connections[UID]["sheet"]["checked_at"] = (NOW - timedelta(hours=2)).isoformat()
+    grid.calls.clear()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=10))
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=80))
+    assert "batchUpdate:work" not in grid.names() and "Paralegals" not in grid.tabs
+    assert _items(working)[WORK_A]["state"] == "deleted"
+
+    # "Bring it back": the panel sends being_made again.
+    working.connections[UID]["tabs"]["items"][0]["state"] = "being_made"
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=85))
+    item = _items(working)[WORK_A]
+    assert (item["state"], item["sheet_id"]) == ("ours", WORK_ID + 2), "a new tab, clear of the deleted one's id"
+    assert sheet.work_column(WORK_ID + 2, "Conversation") == ["Paralegal search"], "filled from her mail"
+
+
+def test_a_tab_she_turns_off_gets_one_paused_stamp_and_is_then_never_written_nor_deleted(
+    working, mailbox, sheet,
+):
+    _tabs(working, _work_item(WORK_A, "Paralegals"))
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    working.connections[UID]["tabs"]["items"][0]["state"] = "off"   # S5's save
+    mailbox.history_added = []
+    sheet.view_writes.clear()
+
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    (batch,) = sheet.view_writes
+    assert _sent(batch) == [("updateCells", WORK_ID)], "the stamp cell alone"
+    assert sheet.focus_row(WORK_ID, 1)[6] == (
+        "Paused: not updated since Fri 18 Sep at 2:30 pm (GMT+5:30). Turn it back on in Inbox Triage in Agent Hub.")
+    assert sheet.work_column(WORK_ID, "Conversation") == ["Paralegal search"], "its rows stay"
+    assert _items(working)[WORK_A]["state"] == "off" and _record(working, WORK_A)["state"] == "off"
+
+    _mail(mailbox, "b", "Paralegal search, again")
+    mailbox.history_added = ["b"]
+    working.connections[UID]["sheet"]["checked_at"] = (NOW - timedelta(hours=2)).isoformat()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=10))
+    mailbox.history_added = []
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(hours=3))
+    assert all(WORK_ID not in {sid for _kind, sid in _sent(b)} for b in sheet.view_writes[1:])
+    assert sheet.grid_sheet.tabs["Paralegals"] == WORK_ID, "never deleted"
+    assert _items(working)[WORK_A]["state"] == "off", "her word, never written over"
+
+    # On again: made fresh from her mail, the stamp back to "Updated".
+    working.connections[UID]["tabs"]["items"][0]["state"] = "being_made"
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(hours=3, minutes=5))
+    assert _items(working)[WORK_A]["state"] == "ours"
+    assert sheet.focus_row(WORK_ID, 1)[6].startswith("Updated ")
+    assert sheet.work_column(WORK_ID, "Conversation") == ["Paralegal search", "Paralegal search, again"]
+
+
+def test_a_name_she_already_uses_is_claimed_nothing_is_made_and_a_new_name_from_the_panel_makes_it(
+    working, mailbox, sheet,
+):
+    grid = sheet.grid_sheet
+    grid.tabs["paralegals"] = 77
+    _tabs(working, _work_item(WORK_A, "Paralegals"))
+    _asks(mailbox, "a")
+    pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert _items(working)[WORK_A]["state"] == "claimed" and "batchUpdate:work" not in grid.names()
+    assert (_record(working, WORK_A)["state"], _record(working, WORK_A)["title"]) == ("claimed", "Paralegals")
+    assert grid.tabs["paralegals"] == 77, "hers, untouched"
+
+    mailbox.history_added = []
+    grid.calls.clear()
+    sheet.events.clear()
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert grid.names() == [] and "work_step" not in sheet.events, "no read a fire while the title is hers"
+
+    working.connections[UID]["tabs"]["items"][0]["name"] = "Paralegal hiring"   # she renames it in the panel
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=10))
+    assert grid.tabs.get("Paralegal hiring") == WORK_ID and _items(working)[WORK_A]["state"] == "ours"
+
+
+def test_a_defect_in_the_work_tabs_never_costs_the_mail_the_worktree_or_the_fixed_tab(
+    working, mailbox, sheet, monkeypatch,
+):
+    _tabs(working, _work_item(WORK_A, "Paralegals"))
+    _asks(mailbox, "a")
+    with monkeypatch.context() as patch:
+        patch.setattr(sheet_writer, "work_step", _boom)
+        report = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert report.ok and report.new_rows == 1 and report.worktree_rows == 1
+    assert [m for m in working.messages.values() if m["message_id"] == "a"], "the row is recorded"
+    assert sheet.focus_column(FOCUS_ID, "Conversation") == ["Paralegal search"], "the fixed tab written"
+    assert _items(working)[WORK_A]["state"] == "being_made", "tried again next fire"
+
+    pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))   # made now
+    assert _items(working)[WORK_A]["state"] == "ours"
+    _mail(mailbox, "b", "Paralegal search 2")
+    mailbox.history_added = ["b"]
+    with monkeypatch.context() as patch:
+        patch.setattr(work_views, "content", _boom)
+        report = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=10))
+    assert report.ok and report.new_rows == 1
+    assert sheet.focus_column(FOCUS_ID, "Conversation") == ["Paralegal search", "Paralegal search 2"]
+    assert len(sheet.worktree) == 2
+    assert _record(working, WORK_A)["error"] == pipeline.FOCUS_INTERNAL_ERROR
+    assert sheet.work_column(WORK_ID, "Conversation") == ["Paralegal search"], "the tab keeps what it showed"

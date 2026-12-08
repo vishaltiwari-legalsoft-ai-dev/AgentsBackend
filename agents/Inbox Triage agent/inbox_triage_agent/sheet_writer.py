@@ -89,10 +89,10 @@ from app.services.google_http import (
     within_deadline,  # noqa: F401 — re-exported: pipeline.fire enters it
 )
 
-from . import dashboard, focus_tabs, offline, refuse_if_offline, sheet_style
+from . import dashboard, focus_tabs, offline, refuse_if_offline, sheet_style, work_views
 from .sheet_layout import (
     AGENT_COLUMNS, CATEGORY_LABELS, COL_ACTION, COL_CATEGORY, COL_DATE, COL_MESSAGE_ID,
-    COL_STATUS, DATE_RANGE, HEADER_CURRENT, HEADER_EMPTY, HEADER_LEGACY, HEADERS,
+    COL_STATUS, DATE_RANGE, FOCUS_MARKER_PREFIX, HEADER_CURRENT, HEADER_EMPTY, HEADER_LEGACY, HEADERS,
     INBOX_HEADER_RANGE, INBOX_ROWS_RANGE, INBOX_TAB, LAST_AGENT_COL, LAST_COL, MESSAGE_ID_RANGE,
     MIGRATION_INSERTS, ORDER_VERSION, STATUS_OPTIONS, UPCOMING_FORMULA, UPCOMING_HEADERS,
     UPCOMING_TAB, WORKTREE_HEADER_RANGE, WORKTREE_HEADERS, WORKTREE_MARKER_KEY,
@@ -261,6 +261,50 @@ class FocusResult:
 
 
 @dataclass(frozen=True)
+class WorkWanted:
+    """One work tab set-up is asked about (``work_views.Item``, reduced to
+    what set-up needs). ``title`` is her name for it in the panel; ``state``
+    is the panel entry's as the caller read it; ``recorded`` is the title the
+    agent last wrote or saw on the sheet (``work_tabs[id].title``), "" when
+    it holds none — a tab whose title differs from it was renamed by HER, in
+    Sheets."""
+
+    id: str
+    title: str
+    state: str
+    recorded: str = ""
+
+
+@dataclass(frozen=True)
+class WorkResult:
+    """What set-up found or did about one work tab. ``state`` is one of
+    ``work_views.OURS / DELETED / CLAIMED / FAILED`` — or the panel entry's
+    own state, untouched, for a tab set-up was not to make (off, deleted).
+    ``title`` is the tab's title on the sheet now (ours only): after a
+    rename from the panel, her new name; after she renamed it in Sheets,
+    hers (``adopted``)."""
+
+    id: str
+    state: str
+    sheet_id: int | None = None
+    title: str = ""
+    created: bool = False
+    renamed: bool = False
+    adopted: bool = False
+    #: A sentence for the panel when a rename could not be made; "" otherwise.
+    error: str = ""
+
+
+#: Why a rename she asked for was not made: another tab has that title.
+WORK_RENAME_TAKEN = (
+    "Your sheet already has a tab with that name, so the agent kept the old one. "
+    "Choose another name in Agent Hub."
+)
+#: Why a rename she asked for was not made: Sheets refused it or did not answer.
+WORK_RENAME_FAILED = "The agent could not rename this tab in your sheet; it tries again later."
+
+
+@dataclass(frozen=True)
 class Setup:
     """What one set-up pass did beyond proving the sheet is writable."""
 
@@ -279,6 +323,8 @@ class Setup:
     dashboard_sheet_id: int | None = None
     #: The tab was (re-)created on this pass, so it holds no plan yet.
     dashboard_created: bool = False
+    #: One entry per work tab set-up was asked about; empty when it was not.
+    work: tuple[WorkResult, ...] = ()
     #: The spreadsheet's own time zone (``properties.timeZone``), as Google
     #: names it; "" when the read did not carry one.
     time_zone: str = ""
@@ -325,6 +371,8 @@ class SheetCheck:
     dashboard_sheet_id: int | None = field(default=None, compare=False)
     dashboard_created: bool = field(default=False, compare=False)
     time_zone: str = field(default="", compare=False)
+    #: The work tabs set-up was asked about, one :class:`WorkResult` each.
+    work: tuple[WorkResult, ...] = field(default=(), compare=False)
     #: The Worktree tab's sheet id when it is the agent's. The pipeline
     #: remembers which tab it last filled by it: a tab made again is empty
     #: however unchanged its content is.
@@ -472,6 +520,7 @@ def _send_once(request, *, what: str, service: str = "Sheets"):
 def check(
     spreadsheet_id: str, *, caller_email: str, svc=None, drive=None, reorder: bool = False,
     hold: Hold | None = None, ordering_known: str = "", focus: tuple[str, ...] = (),
+    work: tuple[WorkWanted, ...] = (),
     theme: bool = False,
 ) -> SheetCheck:
     """Is this the caller's sheet, and can the hub see and edit it?
@@ -504,7 +553,8 @@ def check(
 
     ``focus`` names the focus tabs (``focus_tabs.Tab.key``) the caller's
     switch allows for this user. Empty — the default — and set-up neither
-    looks for one nor makes one.
+    looks for one nor makes one. ``work`` is the same for her work tabs
+    (:func:`_work_once`).
 
     ``theme`` (``INBOX_THEME``) restyles an existing classic sheet in
     Midnight, once. A NEW sheet is made in Midnight whatever it says. Off by
@@ -524,7 +574,7 @@ def check(
     try:
         done = setup(
             spreadsheet_id, svc=svc, meta=meta, reorder=reorder, hold=hold,
-            ordering_known=ordering_known, focus=focus,
+            ordering_known=ordering_known, focus=focus, **({"work": work} if work else {}),
             **({"theme": True} if theme else {}),
         )
     except SheetsRefused as exc:
@@ -533,7 +583,7 @@ def check(
         raise
     return SheetCheck(
         CHECK_OK, title, done.formatting, done.worktree, done.ordering, done.ordering_note,
-        dashboard=done.dashboard, dashboard_sheet_id=done.dashboard_sheet_id,
+        dashboard=done.dashboard, dashboard_sheet_id=done.dashboard_sheet_id, work=done.work,
         dashboard_created=done.dashboard_created, time_zone=done.time_zone,
         worktree_sheet_id=done.worktree_sheet_id, focus=done.focus, tab_titles=done.tab_titles,
         theme=done.theme, themed=done.themed or done.theme in (THEME_APPLIED, THEME_ALREADY),
@@ -612,6 +662,9 @@ class ViewsStanding:
     present: frozenset
     #: ``{focus tab key: (focus_tabs.OURS | DELETED | CLAIMED | ABSENT, sheet id)}``.
     focus: dict
+    #: ``{work tab id: (work_views.OURS | DELETED, sheet id)}`` for every work
+    #: tab marker on the sheet; a tab id with no marker is not in it.
+    work: dict = field(default_factory=dict)
 
 
 def views_standing(spreadsheet_id: str, *, svc=None) -> ViewsStanding:
@@ -629,6 +682,7 @@ def views_standing(spreadsheet_id: str, *, svc=None) -> ViewsStanding:
     return ViewsStanding(
         present=frozenset(tabs.values()),
         focus={tab.key: focus_tabs.standing(meta, tabs, tab) for tab in focus_tabs.TABS},
+        work=work_views.marked(meta, tabs),
     )
 
 
@@ -681,6 +735,7 @@ def _worktree_marker_requests(meta: dict, sheet_id: int) -> list[dict]:
 def setup(
     spreadsheet_id: str, *, svc=None, meta: dict | None = None, reorder: bool = False,
     hold: Hold | None = None, ordering_known: str = "", focus: tuple[str, ...] = (),
+    work: tuple[WorkWanted, ...] = (),
     theme: bool = False,
 ) -> Setup:
     """Idempotent: the three tabs exist, row 1 carries the headers, row 1 is
@@ -908,6 +963,16 @@ def setup(
         spreadsheet_id, svc, meta, tabs=tabs, keys=focus, board=board,
         **({"midnight": True} if midnight else {}),
     ) if focus else ()
+    worked: tuple[WorkResult, ...] = ()
+    if work:
+        # After the focus tabs, so a work tab is made to the right of them;
+        # like them, never fatal and never a read of its own.
+        taken = set(tabs.values()) | {int(r.sheet_id) for r in focused if r.sheet_id is not None} \
+            | ({int(board.sheet_id)} if board.sheet_id is not None else set())
+        worked = _work_once(
+            spreadsheet_id, svc, meta, tabs=tabs, wanted=work, taken=taken, board=board,
+            focus_made=sum(1 for r in focused if r.created),
+        )
     themed = ""
     if theme:
         # After the focus tabs: one made on this pass is already Midnight. A
@@ -924,7 +989,7 @@ def setup(
     )
     return Setup(
         formatting=formatting, worktree=worktree_state, worktree_sheet_id=worktree_sheet_id,
-        ordering=ordering, ordering_note=ordering_note,
+        ordering=ordering, ordering_note=ordering_note, work=worked,
         dashboard=board.state, dashboard_sheet_id=board.sheet_id, dashboard_created=board.created,
         time_zone=str((meta.get("properties") or {}).get("timeZone") or ""),
         focus=focused, theme=themed,
@@ -1108,6 +1173,179 @@ def _focus_tab_once(
         return FocusResult(tab.key, focus_tabs.FAILED)
     logger.info("a12: %s tab created", tab.key)
     return FocusResult(tab.key, focus_tabs.OURS, new_id, created=True)
+
+
+# --------------------------------------------------------------------------- #
+# The work tabs (v2, S4): made, renamed, found again — never fatal
+# --------------------------------------------------------------------------- #
+
+def work_step(spreadsheet_id: str, *, wanted: tuple[WorkWanted, ...], svc=None) -> tuple[WorkResult, ...]:
+    """The work tabs alone, on a fire whose hourly check did not run: ONE
+    metadata read (the read set-up itself makes), then whatever creation or
+    rename ``wanted`` needs (:func:`_work_once`). For the fire that follows
+    her "Make these tabs" — she is not made to wait for the hourly check."""
+    svc = svc or service()
+    meta = _metadata(spreadsheet_id, svc)
+    tabs = {
+        str(s["properties"]["title"]): int(s["properties"]["sheetId"])
+        for s in meta.get("sheets") or [] if s.get("properties")
+    }
+    try:
+        state, sheet_id = dashboard.standing(meta, tabs)
+    except Exception:  # noqa: BLE001 — only where a new tab goes depends on it
+        state, sheet_id = dashboard.ABSENT, None
+    board = DashboardResult(state, sheet_id if state == dashboard.OURS else None)
+    return _work_once(spreadsheet_id, svc, meta, tabs=tabs, wanted=wanted, taken=set(tabs.values()), board=board)
+
+
+def _work_anchor(meta: dict, tabs: dict[str, int], board: DashboardResult, *, focus_made: int) -> int:
+    """Where the next new work tab goes: right of the rightmost of the
+    agent's focus and work tabs (by their markers) wherever she has put
+    them — or right of the Dashboard when it has none — and past the focus
+    tabs set-up made on this pass, which went in at or before that place."""
+    present = set(tabs.values())
+    ours = {
+        int(found) for entry in (meta or {}).get("developerMetadata") or []
+        if str(entry.get("metadataKey") or "").startswith((FOCUS_MARKER_PREFIX, work_views.WORK_MARKER_PREFIX))
+        for found in [str(entry.get("metadataValue") or "")] if found.isdigit() and int(found) in present
+    }
+    indexes = [
+        int((s.get("properties") or {}).get("index") or 0) for s in (meta or {}).get("sheets") or []
+        if (s.get("properties") or {}).get("sheetId") is not None and int(s["properties"]["sheetId"]) in ours
+    ]
+    base = max(indexes) + 1 if indexes else _index_right_of_dashboard(meta, board)
+    return base + int(focus_made)
+
+
+def _work_once(
+    spreadsheet_id: str, svc, meta: dict, *, tabs: dict[str, int], wanted: tuple[WorkWanted, ...],
+    taken: set[int], board: DashboardResult, focus_made: int = 0,
+) -> tuple[WorkResult, ...]:
+    """Every work tab in ``wanted``, in her order: found, made, renamed, or
+    left alone. One :class:`WorkResult` each; never fatal — a refusal, an
+    outage or a defect of ours costs that tab this pass (``failed``), and
+    rows are still written.
+
+    * the agent's (its marker names a tab that exists): her panel rename is
+      applied when she made one — unless another tab has that title, which
+      is said and nothing is changed; otherwise its title now is reported,
+      so a rename she made in Sheets is adopted, never fought. Rows or
+      columns she deleted are given back.
+    * she deleted it (marker, no tab): ``deleted``, never made again —
+      unless the panel says ``being_made`` again: she asked for it back.
+    * a tab of that title no marker names, or one of the agent's own names:
+      ``claimed``. Nothing is created.
+    * none: ONE atomic batch makes it whole, marker last, under an id clear
+      of every id an ``agentos.a12.*`` marker names, right of the agent's
+      focus and work tabs. Sent once; a lost answer or a refusal is settled
+      by reading the marker back, never by sending again."""
+    tabs = dict(tabs)
+    anchor = _work_anchor(meta, tabs, board, focus_made=focus_made)
+    results: list[WorkResult] = []
+    for want in wanted:
+        try:
+            result = _work_tab_once(spreadsheet_id, svc, meta, want, tabs=tabs, taken=taken, index=anchor)
+        except Exception:  # noqa: BLE001 — a derived extra: never the check, never the mail
+            logger.exception(
+                "a12: a work tab step failed with an internal error; rows are still written and it "
+                "is tried again on the next check")
+            result = WorkResult(want.id, work_views.FAILED)
+        if result.created and result.sheet_id is not None:
+            taken.add(int(result.sheet_id))
+            tabs[result.title] = int(result.sheet_id)
+            anchor += 1
+        results.append(result)
+    return tuple(results)
+
+
+def _work_tab_once(
+    spreadsheet_id: str, svc, meta: dict, want: WorkWanted, *, tabs: dict[str, int], taken: set[int],
+    index: int,
+) -> WorkResult:
+    state, sheet_id, current = work_views.standing(meta, tabs, want.id, want.title)
+    if state == work_views.OURS:
+        title, renamed, error = current, False, ""
+        # Hers first: a title that is not the one the agent last wrote is a
+        # rename she made in Sheets — adopted, never fought. Only a tab whose
+        # title is still the agent's takes the name she gave it in the panel.
+        adopted = bool(want.recorded) and current != want.recorded
+        if adopted:
+            pass
+        elif want.state != work_views.OFF and not focus_tabs.same_title(current, want.title):
+            if work_views.taken_title(want.title, tabs, besides=sheet_id):
+                error = WORK_RENAME_TAKEN
+            else:
+                try:
+                    _run(svc.spreadsheets().batchUpdate(
+                        spreadsheetId=spreadsheet_id,
+                        body={"requests": work_views.rename_requests(int(sheet_id), want.title)},
+                    ), what="work tab rename")
+                    title, renamed = want.title, True
+                    tabs.pop(current, None)
+                    tabs[title] = int(sheet_id)
+                except SheetsUnavailable as exc:
+                    logger.warning("a12: a work tab was not renamed (%s); it is tried again later", exc)
+                    error = WORK_RENAME_FAILED
+        grid = next(
+            ((s.get("properties") or {}).get("gridProperties") or {} for s in meta.get("sheets") or []
+             if (s.get("properties") or {}).get("sheetId") == sheet_id), {},
+        )
+        repair = work_views.grid_repair_requests(
+            int(sheet_id), rows=grid.get("rowCount"), columns=grid.get("columnCount"))
+        if repair and want.state != work_views.OFF:
+            try:
+                _run(svc.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": repair}),
+                     what="work tab grid repair")
+            except SheetsUnavailable as exc:
+                logger.warning("a12: a work tab's grid was not repaired (%s); it is retried later", exc)
+        return WorkResult(want.id, work_views.OURS, int(sheet_id), title=title, renamed=renamed,
+                          adopted=adopted, error=error)
+    if state == work_views.DELETED and want.state != work_views.BEING_MADE:
+        return WorkResult(want.id, work_views.DELETED)
+    if state == work_views.CLAIMED:
+        logger.warning("a12: a work tab's title is taken by a tab the agent did not make; nothing is created")
+        return WorkResult(want.id, work_views.CLAIMED)
+    if want.state not in work_views.MAKEABLE:
+        # Off, or deleted, and nothing of it on the sheet: nothing to make.
+        return WorkResult(want.id, want.state)
+
+    new_id = work_views.free_sheet_id(taken, meta)
+    requests = work_views.creation_requests(meta, want.id, want.title, sheet_id=new_id, index=index)
+    _raw_only(requests, what="a work tab")
+
+    def on_the_sheet() -> tuple[str, int | None]:
+        after = _metadata(spreadsheet_id, svc)
+        after_tabs = {
+            str(s["properties"]["title"]): int(s["properties"]["sheetId"])
+            for s in after.get("sheets") or [] if s.get("properties")
+        }
+        found, made_id, _title = work_views.standing(after, after_tabs, want.id, want.title)
+        return found, made_id
+
+    try:
+        try:
+            _send_once(
+                svc.spreadsheets().batchUpdate(spreadsheetId=spreadsheet_id, body={"requests": requests}),
+                what="work tab creation",
+            )
+        except SheetsUnsure:
+            if on_the_sheet() != (work_views.OURS, new_id):
+                raise
+            logger.warning("a12: a work tab creation's reply was lost, but the sheet shows it made")
+        except SheetsRefused:
+            found, made_id = on_the_sheet()
+            if found != work_views.OURS:
+                raise
+            logger.info("a12: a work tab was made by another set-up pass; it is the agent's")
+            return WorkResult(want.id, work_views.OURS, int(made_id), title=want.title)
+    except SheetsUnavailable as exc:
+        logger.warning(
+            "a12: a work tab was not created (%s); nothing was left behind, rows are still written "
+            "and it is tried again on the next check", exc,
+        )
+        return WorkResult(want.id, work_views.FAILED)
+    logger.info("a12: a work tab was created")
+    return WorkResult(want.id, work_views.OURS, new_id, title=want.title, created=True)
 
 
 #: Read only when a Dashboard of the agent's must have its look applied again

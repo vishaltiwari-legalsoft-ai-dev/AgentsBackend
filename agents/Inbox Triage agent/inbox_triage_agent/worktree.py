@@ -159,6 +159,13 @@ LATER_KEPT_SILENT_DAYS = 90
 READ_NOW = "now"
 READ_LATER = "later"
 READ_OPTIONAL = "optional"
+#: The most distinct subjects of one conversation a work tab's words are
+#: matched against (:attr:`Process.subjects`). A thread renamed twenty times
+#: is rare; the cap keeps a 300-message thread's cost bounded.
+ROUTING_SUBJECTS_MAX = 20
+#: "New in 24 hours" on the Dashboard (S6): the newest email she did not
+#: send arrived this many hours ago or less (:func:`new_lately`).
+NEW_WITHIN_HOURS = 24
 #: The most of a ``From`` header that is ever parsed. The patterns that take
 #: addresses and links out of a display name are quadratic in its length, and
 #: a header is third-party text of any size (a 20,000-character one took
@@ -394,6 +401,18 @@ class Process:
     focus_askers: tuple[str, ...] | None = None
     #: Some row that still asks carries an action and NO deadline of its own.
     focus_undated_ask: bool = False
+    #: For the work tabs (S4) only, and on no cell: the conversation's
+    #: distinct subjects, reply prefixes off, oldest first, at most
+    #: :data:`ROUTING_SUBJECTS_MAX` — what a work tab's words are matched
+    #: against. ``()`` on a process built by hand.
+    subjects: tuple[str, ...] = ()
+    #: The bare address of the newest row on the sheet that she did not send
+    #: (:func:`email_address`) — the other side, whose domain a work tab's
+    #: signal is compared with. "" when nobody else wrote.
+    counterpart_address: str = ""
+    #: When the newest email she did NOT send arrived — the Dashboard's "new
+    #: in 24 hours". ``None`` when nobody else wrote or its time is unknown.
+    inbound_at: datetime | None = None
 
     @property
     def chasing(self) -> bool:
@@ -564,6 +583,29 @@ def _counterpart(thread: list[ThreadMessage]) -> str:
     return ""
 
 
+def _inbound(thread: list[ThreadMessage]) -> ThreadMessage | None:
+    """The newest row on the sheet that she did not send, or ``None``."""
+    for message in reversed(rows_of(thread)):  # newest first
+        if not message.from_me:
+            return message
+    return None
+
+
+def _subjects(thread: list[ThreadMessage]) -> tuple[str, ...]:
+    """The conversation's distinct subjects (case ignored), reply prefixes
+    off, oldest first, at most :data:`ROUTING_SUBJECTS_MAX`."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for message in rows_of(thread):
+        subject = strip_reply_prefixes(message.subject)
+        if subject and subject.casefold() not in seen:
+            seen.add(subject.casefold())
+            out.append(subject)
+            if len(out) == ROUTING_SUBJECTS_MAX:
+                break
+    return tuple(out)
+
+
 def _still_asked(thread: list[ThreadMessage]) -> list[ThreadMessage]:
     """The messages of a thread that came AFTER the newest row she marked
     Done or Ignore. For the focus tabs, marking a row closes every older row
@@ -597,6 +639,7 @@ def describe(thread_id: str, thread: list[ThreadMessage], *, today: date) -> Pro
     newest = rows[-1] if rows else None
     asking_rows = [m for m in asked if m.on_sheet and not m.closed and (m.open_action or m.deadline)]
     asker = email_address(asking.sender) if asking is not None else ""
+    inbound = _inbound(thread)
     return Process(
         thread_id=thread_id,
         title=_title(thread),
@@ -623,6 +666,9 @@ def describe(thread_id: str, thread: list[ThreadMessage], *, today: date) -> Pro
             newest.category == NEEDS_REVIEW or not str(newest.summary or "").strip()),
         focus_askers=tuple(sorted({email_address(m.sender) for m in asking_rows})),
         focus_undated_ask=any(m.open_action and not m.deadline for m in asking_rows),
+        subjects=_subjects(thread),
+        counterpart_address=email_address(inbound.sender) if inbound is not None else "",
+        inbound_at=inbound.received_at if inbound is not None else None,
     )
 
 
@@ -979,6 +1025,21 @@ class Focus:
     slipped: int = 0
     #: Of ``shown``, how many have no date ("Long-term" explains them).
     undated: int = 0
+    #: Of ``total``, how many are hers to move (:data:`YOUR_MOVE_STATUSES`)
+    #: and how many had an email from someone else in the last
+    #: :data:`NEW_WITHIN_HOURS` (:func:`new_lately`) — the Dashboard's counts.
+    your_move: int = 0
+    new_24h: int = 0
+
+
+def new_lately(process: Process, *, local: datetime) -> bool:
+    """Did the newest email she did not send arrive within the last
+    :data:`NEW_WITHIN_HOURS` of ``local`` (now, on the sheet's clock)? An
+    email whose time is unknown is not new."""
+    arrived = process.inbound_at
+    if arrived is None:
+        return False
+    return (local - arrived).total_seconds() <= NEW_WITHIN_HOURS * 3600
 
 
 def _placed(
@@ -1026,6 +1087,8 @@ def act_view(
         shown=dated_shown + undated[: FOCUS_MAX_ROWS - len(dated_shown)], total=len(acting),
         overdue=sum(1 for _process, due in acting if due is not None and due < today),
         slipped=sum(1 for place, _p in places if place == FOCUS_SLIPPED),
+        your_move=sum(1 for process, _due in acting if process.status in YOUR_MOVE_STATUSES),
+        new_24h=sum(1 for process, _due in acting if new_lately(process, local=local)),
     )
 
 
@@ -1045,9 +1108,13 @@ def long_view(
         key=lambda pair: _act_order(*pair),
     )
     shown = planned[:FOCUS_MAX_ROWS]
+    today = local.date()
     return Focus(
         shown=[process for process, _due in shown], total=len(planned),
         undated=sum(1 for _process, due in shown if due is None),
+        overdue=sum(1 for _process, due in planned if due is not None and due < today),
+        your_move=sum(1 for process, _due in planned if process.status in YOUR_MOVE_STATUSES),
+        new_24h=sum(1 for process, _due in planned if new_lately(process, local=local)),
     )
 
 

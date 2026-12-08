@@ -58,6 +58,20 @@ One fire, in order:
    Derived data, and contained: nothing in it can stop the mail being
    written or recorded, and a conversation with no usable reading is shown
    exactly as slice one showed it.
+5b''. The **work tabs** (``INBOX_WORK_TABS``, S4): the tabs she confirmed in
+   Agent Hub (``tabs.items``). A tab she asked for (or renamed in the panel)
+   since the last check is made by the next fire, right after the mail is
+   written — one metadata read, one atomic batch a tab, marker last — and
+   the same fire's build fills it: every open conversation (and the quiet
+   ones S2 keeps) goes to at most one tab by code (``work_views.best_tab``;
+   a kept suggestion by its verified signals, a tab of hers by the words of
+   its name and about), the changed routes are stored with ``ts = rule``,
+   and each tab's rectangle rides in the views' one batch. Her entries get
+   the state, ``sheet_id`` and counts; ``work_tabs`` the fuller record S6
+   reads. A rename she makes in Sheets is adopted by the hourly check; a tab
+   she deletes is never made again unless she asks for it back; one she
+   turns off gets one "Paused" stamp and nothing more. Contained like every
+   derived step; with the switch off not one line of it runs.
 
 **Derived calls never touch the global model breaker.** The Sorter's and the
 plan's model calls are bigger than the breaker's probe, so a provider that
@@ -136,7 +150,7 @@ from app.services import firestore_repo
 
 from . import (
     ROLLOUT_PREFIX_CHARS, daily_plan, dashboard, focus_tabs, gmail_client, gmail_oauth, rollout,
-    sheet_writer, sorter, summarise, user_label, work_tabs, worktree,
+    sheet_writer, sorter, summarise, user_label, work_tabs, work_views, worktree,
 )
 # As ``profiler``: ``connect`` has a local called ``profile`` (Gmail's).
 from . import profile as profiler
@@ -148,7 +162,7 @@ from .sheet_layout import RowFacts, agent_values, parse_sheet_ref, sheet_url, wo
 from .sheet_writer import (
     CHECK_MR_SOURCE, CHECK_OK, ORDER_BLOCKED, ORDER_FILTERED, ORDER_RETRY_SECONDS,
     ORDER_SETTLED, RETRIED_COVER_SECONDS, WORKTREE_CLAIMED, WORKTREE_OURS, LayoutMismatch,
-    SheetCheck, SheetsRefused, SheetsUnavailable, SheetsUnreachable,
+    SheetCheck, SheetsRefused, SheetsUnavailable, SheetsUnreachable, WorkWanted,
 )
 from . import InboxOffline
 from .summarise import ModelCallFailed, ModelRefused, ModelUnavailable
@@ -383,6 +397,18 @@ PROFILE_HOLD_NO_BUILD, PROFILE_HOLD_NO_TIME = "no_build", "no_time"
 #: anything, a subject line included.
 PROFILE_INTERNAL_ERROR = "internal_error"
 PROFILE_INTERNAL_REASON = "The Profiler failed with an internal error (logged); no work tabs were suggested."
+#: The staged switch for the work tabs (S4), same values as
+#: :data:`FOCUS_SWITCH`. Covering a user makes her fires make the work tabs
+#: she confirmed in Agent Hub (``tabs.items``) and keep them filled; off —
+#: the default in code — and not one line of the work tabs runs: nothing is
+#: read for them, created, written, routed or deleted.
+WORK_SWITCH = "INBOX_WORK_TABS"
+#: A work tab whose making was refused, or whose title was taken, is tried
+#: again by the hourly check — and by a fire's own step (one read) only once
+#: this long has passed, so a refusal never costs a read on every fire.
+WORK_STEP_RETRY_SECONDS = 3600
+#: ``work_tabs.<id>.error`` when making the tab failed. Our words.
+WORK_CREATE_FAILED = "The agent could not add this tab to your sheet; it tries again within the hour."
 #: A Gmail grant revoked for longer than this is said out loud by the cron,
 #: once an hour: such a connection is on no list the cron polls, so nothing
 #: else would ever mention it (2026-12-08: one sat revoked for eight days).
@@ -829,7 +855,7 @@ def is_mr_sheet(spreadsheet_id: str) -> bool:
 def _check_and_store(
     user_id: str, spreadsheet_id: str, *, email: str, extra: dict | None = None,
     reorder: bool = False, hold: "_Lease | None" = None, ordering_known: str = "",
-    known_focus: dict | None = None,
+    known_focus: dict | None = None, work_from: "tuple[dict, datetime] | None" = None,
 ) -> dict:
     """MR's sheets are refused before Google is asked anything; every other
     sheet goes through ``sheet_writer.check``, which proves the caller owns
@@ -846,17 +872,31 @@ def _check_and_store(
     ``known_focus`` is the focus tabs' record for THIS sheet as the caller
     read it, passed only by a re-check from the panel (which holds no lease):
     a tab on record as the agent's is not marked ``failed`` by such a pass
-    (:func:`_focus_standing`)."""
+    (:func:`_focus_standing`).
+
+    ``work_from`` is ``(the fire's document, its now)``, passed only by a
+    fire's own check for a user ``INBOX_WORK_TABS`` covers: set-up is then
+    asked about every work tab she has (made, renamed, adopted, noticed
+    gone), and what it found is stored under ``work_tabs`` in the same save."""
+    work_items: list = []
+    if work_from is not None and hold is not None:
+        work_items = _work_safely("reading the work tabs", user_id, [], _work_items, user_id, work_from[0])
+    work_wanted: tuple = ()
     if is_mr_sheet(spreadsheet_id):
         result = SheetCheck(CHECK_MR_SOURCE, "")
     else:
         # Set-up is asked for the focus tabs only where the switch covers this
         # user; for everyone else the call is the one it has always been.
         wanted = _focus_keys(user_id)
+        if work_items:
+            work_wanted = _work_safely(
+                "deciding what set-up looks at for the work tabs", user_id, (), _work_wanted_for,
+                work_items, work_from[0], spreadsheet_id=spreadsheet_id, now=work_from[1], every=True)
         result = sheet_writer.check(
             spreadsheet_id, caller_email=email, reorder=reorder, hold=hold,
             ordering_known=ordering_known, **({"focus": wanted} if wanted else {}),
             **({"theme": True} if _theme_covers(user_id) else {}),
+            **({"work": work_wanted} if work_wanted else {}),
         )
     carried = bool(ordering_known) and result.ordering == ordering_known
     checked_at = _iso(_utcnow())
@@ -864,11 +904,19 @@ def _check_and_store(
         "what set-up found about the focus tabs", user_id, {}, _focus_standing, result,
         known=known_focus if hold is None else None,
     )
+    found_work: dict = {}
+    if work_wanted and result.status == CHECK_OK:
+        found_work = _work_safely(
+            "what set-up found about the work tabs", user_id, {}, _work_apply, user_id, work_from[0],
+            getattr(result, "work", ()) or (), work_items, spreadsheet_id=spreadsheet_id, now=work_from[1],
+        )
     doc = firestore_repo.save_inbox_connection(user_id, {
         # What set-up found about each focus tab it was asked for. Absent —
         # the key itself — whenever it was not asked: nothing is written for
         # a user the switch does not cover.
         **({"focus": focus} if focus else {}),
+        # The same for her work tabs (S4), only from a fire's own check.
+        **({"work_tabs": found_work} if found_work else {}),
         "sheet": {
             "id": spreadsheet_id,
             "url": sheet_url(spreadsheet_id),
@@ -1300,6 +1348,14 @@ class _Work:
     #: What to merge under ``profile`` on the connection document; ``None``
     #: on the (common) fire with nothing to say.
     profile: dict | None = None
+    #: ``{tab id: record}`` for the work tabs this fire's build looked at —
+    #: stored under ``work_tabs``. ``None`` on every fire of a user
+    #: ``INBOX_WORK_TABS`` does not cover.
+    work_tabs: dict | None = None
+    #: ``{tab id: work_views.ItemChange}`` — what this fire's writes change
+    #: on her panel's ``tabs.items[]`` (state, counts), written after the
+    #: persist in one transaction (:func:`_work_write_items`).
+    tab_items: dict = field(default_factory=dict)
 
     def out_of_time(self) -> bool:
         if time.monotonic() >= self.deadline:
@@ -1495,7 +1551,7 @@ def fire(
         report.skipped = SKIPPED_MODEL_BREAKER
         return report
     per_message_until = _per_message_until(breaker)
-    reserve = _reserve_seconds(doc, focus=bool(_focus_wanted(user_id, doc)))
+    reserve = _reserve_seconds(doc, focus=bool(_focus_wanted(user_id, doc)) or bool(_work_wanted(user_id, doc)))
     if budget_seconds - reserve < MIN_WORK_SECONDS:
         # Nothing taken, nothing asked of Google: a share smaller than what
         # the fire must keep back would run, do nothing, and call it ok.
@@ -1620,7 +1676,7 @@ def _fire_leased(
         return
     # The reserves for THIS fire, from the document the check just returned:
     # the Worktree's share is held back only when its pass will need it.
-    reserve = _reserve_seconds(doc, focus=bool(_focus_wanted(user_id, doc)))
+    reserve = _reserve_seconds(doc, focus=bool(_focus_wanted(user_id, doc)) or bool(_work_wanted(user_id, doc)))
     left = deadline - time.monotonic()
     if left - reserve < MIN_WORK_SECONDS:
         raise _Deferred(_deferral_reason(left, reserve))
@@ -1695,6 +1751,16 @@ def _fire_leased(
         if message_id in work.retry_docs:
             work.retry_docs[message_id]["sheet_row"] = row
 
+    # 5a. the work tabs she confirmed or renamed in Agent Hub since the last
+    # check, made now — after the mail is written, so nothing here can keep
+    # it off the sheet — so the build below fills them on this same fire.
+    # One read, only when a tab is wanted; the very document it was given
+    # for every user ``INBOX_WORK_TABS`` does not cover.
+    views_doc = _work_safely(
+        "making the work tabs", user_id, doc, _work_step, user_id, doc,
+        spreadsheet_id=spreadsheet_id, sheets=sheets, lease=lease, now=now,
+    )
+
     # 5b. the Worktree view, over the sheet the rows just landed in. Derived
     # data: it never fails the fire and never touches an Inbox cell. On the
     # fire today's plan is due it is rebuilt whatever changed, so the plan is
@@ -1702,7 +1768,7 @@ def _fire_leased(
     # run is due and has room for (never for a user ``INBOX_PROFILE`` does
     # not cover: the ``or`` is then one attribute read).
     thread_backfill, sent_backfill, worktree_state = _worktree_pass(
-        user_id, doc, work, spreadsheet_id=spreadsheet_id, sheets=sheets, now=now,
+        user_id, views_doc, work, spreadsheet_id=spreadsheet_id, sheets=sheets, now=now,
         deadline=deadline - WRITE_RESERVE_SECONDS, lease=lease,
         force=_plan_due_now(doc, now) or _profile_forces(user_id, doc, work, now=now, deadline=deadline),
     )
@@ -1790,6 +1856,8 @@ def _persist(
         patch["derived_calls"] = work.derived
     if work.profile:
         patch["profile"] = work.profile
+    if work.work_tabs:
+        patch["work_tabs"] = work.work_tabs
     breaker = doc.get("sheet_breaker") or {}
     if breaker.get("failures") or breaker.get("open_until"):
         # Sheets answered this whole fire: the consecutive count starts over,
@@ -1804,6 +1872,12 @@ def _persist(
         # A poll completed: the run of postponed ones is over.
         patch["deferred"] = {"at": None, "reason": None, "count": 0}
     firestore_repo.save_inbox_connection(user_id, patch)
+    if work.tab_items:
+        # Her panel's entries for the work tabs this fire's writes changed —
+        # filled (ours), gone (deleted), their counts — in their own
+        # transaction, never over a change the panel made meanwhile, and
+        # never able to undo the record just saved.
+        _work_write_items(user_id, dict(work.tab_items), now)
 
 
 def _fill_report(report: FireReport, work: _Work, backfill: dict) -> None:
@@ -1866,9 +1940,12 @@ def _ensure_sheet_checked(
     )
     if sheet.get("check") == CHECK_OK and not stale and same_caller and settled:
         return doc
+    # The work tabs ride in the check a fire makes (it holds the lease): the
+    # hourly look that makes, renames, adopts and notices them costs no read.
+    looked = {"work_from": (doc, now)} if hold is not None and _work_covers(user_id) else {}
     return _check_and_store(
         user_id, str(sheet["id"]), email=email, reorder=True, hold=hold,
-        ordering_known=ORDER_FILTERED if filtered_stands else "",
+        ordering_known=ORDER_FILTERED if filtered_stands else "", **looked,
     )
 
 
@@ -2293,6 +2370,7 @@ class _ReadingsUnread(RuntimeError):
 def _focus_build(
     user_id: str, doc: dict, work: _Work, tree: "worktree.Worktree", targets: dict[str, int], *,
     partial: bool, spreadsheet_id: str, now: datetime, sorting: "_Sorting | None" = None,
+    counts: bool = False,
 ) -> list[_FocusPlan]:
     """Each focus tab in ``targets``, from the build's open conversations
     (``tree.all_open`` — every one, not just the rows the Worktree tab has
@@ -2328,7 +2406,12 @@ def _focus_build(
 
     Nothing here may stop the mail: a defect costs that tab this build, is
     logged with its trace, and — once — turns the tab's stamp into "Not
-    updated since …", so rows that have stopped moving do not read as fresh."""
+    updated since …", so rows that have stopped moving do not read as fresh.
+
+    ``counts`` (a user ``INBOX_WORK_TABS`` covers) also stores the
+    Dashboard's four counts on each record — ``open``, ``your_move``,
+    ``new_24h``, ``overdue`` — the shapes file's definitions, the same as a
+    work tab's."""
     plans: list[_FocusPlan] = []
     if not targets:
         return plans
@@ -2384,6 +2467,8 @@ def _focus_build(
                 **previous, **standing, "tab": on_tab, "hash": digest, "rows": len(view.shown),
                 "total": view.total, "slipped": view.slipped, "partial": partial,
                 "at": _iso(now), "error": None,
+                **({"open": view.total, "your_move": view.your_move, "new_24h": view.new_24h,
+                    "overdue": view.overdue} if counts else {}),
             }
             written = {**built, "written_at": _iso(now), "stale_noted": False}
             written_at = _parse_iso(previous.get("written_at")) if same_tab else None
@@ -2517,6 +2602,467 @@ def _focus_status(user_id: str, doc: dict) -> dict:
                 "a12: the %s tab's status could not be read for user %s", tab.key, user_label(user_id))
         out[tab.key] = entry
     return out
+
+
+# --------------------------------------------------------------------------- #
+# The work tabs (S4) — the tabs she confirmed in Agent Hub, made and filled
+# --------------------------------------------------------------------------- #
+
+def _work_covers(user_id: str) -> bool:
+    """Does :data:`WORK_SWITCH` cover this user? Read on every call; a
+    defect here is "no" — a gate on a derived extra never stops the mail."""
+    try:
+        return _switch_covers(WORK_SWITCH, user_id)
+    except Exception:  # noqa: BLE001 — see above
+        logger.exception("a12: %s could not be read; the work tabs are off for this fire", WORK_SWITCH)
+        return False
+
+
+def _work_safely(what: str, user_id: str, default, call, *args, **kwargs):
+    """:func:`_focus_safely` for the work tabs: whatever a step of theirs
+    raises (but a lost lease, which is the fire's to hear) is logged with
+    its trace and answered with ``default``."""
+    try:
+        return call(*args, **kwargs)
+    except LeaseLost:
+        raise
+    except Exception:  # noqa: BLE001 — derived data: a defect here must not stop the mail
+        logger.exception(
+            "a12: %s failed with an internal error for user %s; the work tabs are left alone and "
+            "this fire goes on", what, user_label(user_id),
+        )
+        return default
+
+
+def _work_items(user_id: str, doc: dict) -> list["work_views.Item"]:
+    """Her work tabs (``tabs.items``), or none when the switch does not cover
+    her — in which case nothing else of the document is read."""
+    return work_views.items_of(doc) if _work_covers(user_id) else []
+
+
+def _work_on_sheet(record: dict, spreadsheet_id: str) -> bool:
+    """Is this record about a tab of THIS spreadsheet? Sheet ids are per
+    spreadsheet: a record kept from another sheet she set must never address
+    a tab of this one."""
+    sheet_id = record.get("sheet_id")
+    return isinstance(sheet_id, int) and not isinstance(sheet_id, bool) \
+        and record.get("tab") == f"{spreadsheet_id}:{sheet_id}"
+
+
+def _work_renamed(item: "work_views.Item", record: dict) -> bool:
+    """Her name for the tab in the panel is not the title the agent last
+    wrote (``work_tabs[id].title``): she renamed it in the panel, so the tab
+    the agent owns takes the new name. (A rename she makes in Sheets is
+    adopted as her panel name, so it never reads as one here.)"""
+    title = record.get("title")
+    return isinstance(title, str) and bool(title) and not focus_tabs.same_title(item.title, title) \
+        and record.get("state") in (work_views.OURS, work_views.FILLING, work_views.CLAIMED)
+
+
+def _work_needs_step(item: "work_views.Item", record: dict, *, spreadsheet_id: str, now: datetime) -> bool:
+    """Does this tab need set-up on this fire, before the hourly check? She
+    asked for it (``being_made`` — new, turned on again, or brought back),
+    renamed it in the panel, or it is wanted and is not on this sheet (she
+    set another one). A making that was refused, or a title she holds, waits
+    :data:`WORK_STEP_RETRY_SECONDS` — the hourly check retries it anyway."""
+    if _work_renamed(item, record):
+        return True
+    at = _parse_iso(record.get("at"))
+    held = record.get("state") in (work_views.CLAIMED, work_views.FAILED) and at is not None \
+        and abs((now - at).total_seconds()) < WORK_STEP_RETRY_SECONDS
+    if item.state == work_views.BEING_MADE:
+        return not held
+    if item.state in work_views.LIVE:
+        return not _work_on_sheet(record, spreadsheet_id) and not held
+    return False
+
+
+def _work_wanted_for(
+    items: list["work_views.Item"], doc: dict, *, spreadsheet_id: str, now: datetime, every: bool,
+) -> tuple[WorkWanted, ...]:
+    """What set-up is asked about: every tab (the hourly check, which also
+    adopts her renames and notices a deleted tab), or only those that need a
+    step now (a fire's own step)."""
+    out: list[WorkWanted] = []
+    for item in items:
+        record = work_views.record_of(doc, item.id)
+        if every or _work_needs_step(item, record, spreadsheet_id=spreadsheet_id, now=now):
+            recorded = record.get("title") if record.get("state") in (
+                work_views.OURS, work_views.FILLING, work_views.OFF) and _work_on_sheet(record, spreadsheet_id) else ""
+            out.append(WorkWanted(item.id, item.title, item.state, recorded=str(recorded or "")))
+    return tuple(out)
+
+
+def _work_record(item: "work_views.Item", previous: dict, *, now: datetime) -> dict:
+    """A ``work_tabs`` record with every key of the shapes file, from the one
+    stored. ``tab`` and ``hash`` are this module's own: which tab of which
+    sheet was last filled, and what it says. ``title`` is the title the
+    agent last wrote or saw on the sheet — what a rename is told apart by."""
+    base = {
+        "sheet_id": None, "title": item.title, "state": item.state or work_views.BEING_MADE,
+        "rows": 0, "open": 0, "your_move": 0, "new_24h": 0, "overdue": 0, "at": _iso(now),
+        "written_at": None, "error": None, "tab": None, "hash": None,
+    }
+    return {**base, **previous, "at": _iso(now)}
+
+
+def _work_write_items(user_id: str, changes: dict, now: datetime) -> dict | None:
+    """Her panel's ``tabs.items[]`` moved by ``changes`` (``{tab id:
+    work_views.ItemChange}``) in ONE transaction on the stored document
+    (``firestore_repo.change_inbox_connection``): only the named fields of
+    the named items, never an ``off`` one, never her list's ``version`` or
+    answers, and a state only while the item still holds the one this fire
+    read. Returns the document after, ``None`` when the write failed —
+    logged; the panel's word catches up at the next step or check."""
+    try:
+        return firestore_repo.change_inbox_connection(
+            user_id, lambda stored: work_views.items_patch(stored, changes, now=now))
+    except Exception:  # noqa: BLE001 — bookkeeping on a derived extra
+        logger.exception("a12: the work tabs' entries could not be updated for user %s", user_label(user_id))
+        return None
+
+
+def _work_apply(
+    user_id: str, doc: dict, results, items: list["work_views.Item"], *, spreadsheet_id: str, now: datetime,
+) -> dict[str, dict]:
+    """What set-up found or did about the work tabs, as the patch for
+    ``work_tabs`` — and her panel's entries moved to match
+    (:func:`_work_write_items`): ``sheet_id``, and the state with
+    ``state_at`` (``filling`` once made, ``claimed``, ``failed``,
+    ``deleted``).
+
+    A tab made, made again, brought back or turned on again is ``filling``
+    until a build lands in it (then ``ours``) and is written whole. A tab
+    the agent owns keeps its state; a rename she made in Sheets becomes her
+    name for it in the panel — and the record's ``title`` only once the
+    panel's entry says so, or the next look would read her old name as a
+    rename asked in the panel and put it back. An ``off`` tab is written
+    nowhere: not on her list, not in her sheet."""
+    by_id = {item.id: item for item in items}
+    patch: dict[str, dict] = {}
+    changes: dict[str, work_views.ItemChange] = {}
+    adopted: dict[str, tuple[str, str]] = {}
+    for result in results:
+        item = by_id.get(result.id)
+        if item is None:
+            continue
+        previous = work_views.record_of(doc, item.id)
+        record = _work_record(item, previous, now=now)
+        off = item.state == work_views.OFF
+        if result.state == work_views.OURS:
+            on_tab = f"{spreadsheet_id}:{result.sheet_id}"
+            moved = result.created or previous.get("tab") != on_tab
+            record.update(sheet_id=result.sheet_id, tab=on_tab, error=result.error or None)
+            if not off:
+                record["title"] = result.title or item.title
+            if moved:
+                record.update(written_at=None, rows=0, open=0, your_move=0, new_24h=0, overdue=0, hash=None)
+            fresh = moved or item.state not in (work_views.FILLING, work_views.OURS) \
+                or previous.get("state") not in (work_views.FILLING, work_views.OURS)
+            if not off:
+                if fresh:
+                    record.update(state=work_views.FILLING, hash=None)
+                if result.adopted:
+                    adopted[item.id] = (str(previous.get("title") or item.title), result.title)
+                changes[item.id] = work_views.ItemChange(
+                    state=work_views.FILLING if fresh else None, expect=item.state, sheet_id=result.sheet_id,
+                    name=result.title if result.adopted else None, expect_name=item.name,
+                )
+        elif result.state in (work_views.DELETED, work_views.CLAIMED, work_views.FAILED):
+            record.update(
+                state=result.state, sheet_id=None, tab=None, hash=None,
+                error=WORK_CREATE_FAILED if result.state == work_views.FAILED else None,
+            )
+            if result.state != work_views.DELETED:
+                record["title"] = item.title  # tried under this name: a new one is a reason to try again
+            if not off:
+                changes[item.id] = work_views.ItemChange(state=result.state, expect=item.state, sheet_id=None)
+        else:
+            continue  # off, or deleted, with nothing of it on the sheet: nothing to record
+        patch[item.id] = record
+    if changes:
+        after = _work_write_items(user_id, changes, now)
+        names = {entry.id: entry.name for entry in work_views.items_of(after or {})}
+        for tab_id, (before, taken) in adopted.items():
+            if names.get(tab_id) != taken:
+                patch[tab_id]["title"] = before
+    return patch
+
+
+def _work_step(
+    user_id: str, doc: dict, *, spreadsheet_id: str, sheets, lease: "_Lease", now: datetime,
+) -> dict:
+    """The fire's own work-tab step, after the mail is written and before the
+    build: for a tab she asked for (or renamed) since the last check, ONE
+    metadata read and whatever making or renaming it needs — so a tab she
+    confirmed is made and filled by the next fire, not the next hourly
+    check. Returns the document the rest of the fire builds from; the one it
+    was given whenever there was nothing to do — every fire of a user the
+    switch does not cover."""
+    items = _work_items(user_id, doc)
+    if not items:
+        return doc
+    wanted = _work_wanted_for(items, doc, spreadsheet_id=spreadsheet_id, now=now, every=False)
+    if not wanted:
+        return doc
+    try:
+        lease.cover(RETRIED_COVER_SECONDS)
+        results = sheet_writer.work_step(spreadsheet_id, wanted=wanted, svc=sheets)
+    except LeaseLost:
+        logger.warning("a12: the work tabs of user %s were not made: the fire's lease was taken over",
+                       user_label(user_id))
+        return doc
+    except SheetsUnavailable as exc:
+        logger.warning("a12: the work tabs of user %s were not looked at (%s); tried again next fire",
+                       user_label(user_id), _panel_reason(exc))
+        return doc
+    patch = _work_apply(user_id, doc, results, items, spreadsheet_id=spreadsheet_id, now=now)
+    logger.info(
+        "a12 work: user=%s step asked=%d made=%d renamed=%d claimed=%d failed=%d deleted=%d",
+        user_label(user_id), len(wanted), sum(r.created for r in results), sum(r.renamed for r in results),
+        *(sum(r.state == state for r in results) for state in (work_views.CLAIMED, work_views.FAILED, work_views.DELETED)),
+    )
+    if not patch:
+        return doc
+    fresh = firestore_repo.save_inbox_connection(user_id, {"work_tabs": patch}) or {}
+    return {**doc, "work_tabs": fresh.get("work_tabs") or patch, "tabs": fresh.get("tabs", doc.get("tabs"))}
+
+
+def _work_targets(user_id: str, doc: dict) -> dict[str, int]:
+    """``{tab id: sheet id}`` of the work tabs a build of this fire writes:
+    the switch covers her, the sheet's check is ``ok``, and the agent made
+    the tab on THIS sheet — every one she keeps (``being_made`` / ``filling``
+    / ``ours`` in the panel), and every one she turned off whose "Paused"
+    stamp is still owed. Nothing else is ever built for or written."""
+    sheet = doc.get("sheet") or {}
+    if sheet.get("check") != CHECK_OK:
+        return {}
+    items = _work_items(user_id, doc)
+    spreadsheet_id = str(sheet.get("id") or "")
+    targets: dict[str, int] = {}
+    for item in items:
+        record = work_views.record_of(doc, item.id)
+        if not _work_on_sheet(record, spreadsheet_id) or record.get("state") not in (work_views.FILLING, work_views.OURS):
+            continue
+        if item.state in work_views.LIVE or item.state == work_views.OFF:
+            targets[item.id] = int(record["sheet_id"])
+    return targets
+
+
+def _work_wanted(user_id: str, doc: dict) -> dict[str, int]:
+    """:func:`_work_targets` for the mail's own path: a defect is "none"."""
+    return _work_safely("deciding which work tabs to write", user_id, {}, _work_targets, user_id, doc)
+
+
+def _work_due(doc: dict, targets: dict[str, int], now: datetime) -> bool:
+    """Is a work tab owed a build of its own: never filled, its "Paused"
+    stamp owed, or last written (or last failed) an hour ago?"""
+    off = {item.id for item in work_views.items_of(doc) if item.state == work_views.OFF}
+    for tab_id in targets:
+        if tab_id in off:
+            return True
+        record = work_views.record_of(doc, tab_id)
+        last = _parse_iso(record.get("at") if record.get("error") else record.get("written_at"))
+        if last is None or (now - last).total_seconds() >= WORKTREE_REFRESH_SECONDS:
+            return True
+    return False
+
+
+def _work_store_routes(
+    user_id: str, doc: dict, routes: dict | None, routed: dict[str, str | None], conversations, *,
+    now: datetime,
+) -> int:
+    """The routing as the routes store's tab group — ``t`` the tab, ``tv``
+    :data:`work_views.ROUTING_VERSION`, ``ts`` ``rule`` — for the
+    conversations whose routing CHANGED; never one she routed herself
+    (``ts`` ``user``; the store refuses it too), and never when the stored
+    routes could not be read (what changed cannot be known then). One merge
+    write. Returns how many entries were sent."""
+    if routes is None:
+        logger.warning("a12 work: user=%s routes not stored: the stored ones could not be read",
+                       user_label(user_id))
+        return 0
+    processes = {process.thread_id: process for process in conversations}
+    entries: dict[str, dict] = {}
+    refused = 0
+    for thread_id, tab in routed.items():
+        stored = routes.get(thread_id) or {}
+        if stored.get("ts") == firestore_repo.ROUTE_BY_USER:
+            continue
+        before = stored.get("t") if stored.get("ts") else None
+        if tab == before and (tab is None or stored.get("tv") == work_views.ROUTING_VERSION):
+            continue
+        entry = {"t": tab, "tv": work_views.ROUTING_VERSION, "ts": work_views.ROUTED_BY_RULE,
+                 "seen": _sorter_seen(processes[thread_id], stored, now)}
+        if firestore_repo.inbox_route_problem(thread_id, entry):
+            refused += 1
+            continue
+        entries[thread_id] = entry
+    if entries:
+        epoch = str((doc.get("gmail") or {}).get("connected_at") or "")
+        firestore_repo.save_inbox_routes(user_id, entries, epoch=epoch, now=now)
+    logger.info("a12 work: user=%s routes changed=%d refused=%d", user_label(user_id), len(entries), refused)
+    return len(entries)
+
+
+def _work_plan(
+    user_id: str, tab_id: str, sheet_id: int, previous: dict, processes: list, *, by_words: bool,
+    local: datetime, zone, reading: bool, partial: bool, spreadsheet_id: str, now: datetime,
+) -> "_FocusPlan":
+    """One work tab's build: written whole when what it says changed, and
+    hourly whatever it says; a part never replaces a whole. A defect costs
+    this tab this build and — once — turns its stamp into "Not updated
+    since …"."""
+    on_tab = f"{spreadsheet_id}:{sheet_id}"
+    same_tab = previous.get("tab") == on_tab
+    try:
+        built_view = work_views.view(processes, local=local)
+        plan = _FocusPlan(tab_id, sheet_id, previous, record={}, total=built_view.total,
+                          shown=len(built_view.shown))
+        if partial and same_tab and previous.get("hash") and not previous.get("partial"):
+            plan.record = {**previous, "at": _iso(now), "error": None}
+            return plan
+        grid = work_views.content(built_view, local=local, reading=reading, by_words=by_words)
+        digest = focus_tabs.content_hash(grid)
+        built = {
+            **previous, "sheet_id": sheet_id, "tab": on_tab, "hash": digest, "rows": len(built_view.shown),
+            **built_view.counts(), "partial": partial, "at": _iso(now), "error": None,
+        }
+        written_at = _parse_iso(previous.get("written_at")) if same_tab else None
+        changed = not same_tab or digest != previous.get("hash")
+        hourly = written_at is None or previous.get("stale_noted") \
+            or (now - written_at).total_seconds() >= WORKTREE_REFRESH_SECONDS
+        if changed or hourly:
+            plan.requests = work_views.content_requests(sheet_id, grid, stamp=focus_tabs.stamp_text(local))
+            plan.record = {**built, "state": work_views.OURS, "written_at": _iso(now), "stale_noted": False}
+            plan.wrote = "rows" if changed else "stamp"
+        else:
+            plan.record = built
+        return plan
+    except Exception:  # noqa: BLE001 — derived data: a defect here must not stop the mail
+        logger.exception("a12: a work tab of user %s was not built: an internal error; this fire goes on",
+                         user_label(user_id))
+        plan = _FocusPlan(tab_id, sheet_id, previous, failed=FOCUS_INTERNAL_ERROR,
+                          record={**previous, "at": _iso(now), "error": FOCUS_INTERNAL_ERROR})
+        last_written = _parse_iso(previous.get("written_at")) if same_tab else None
+        if last_written is not None and not previous.get("stale_noted"):
+            try:
+                plan.requests = focus_tabs.stamp_requests(
+                    sheet_id, focus_tabs.stale_text(last_written.astimezone(zone)))
+                plan.record, plan.wrote = {**plan.record, "stale_noted": True}, "notice"
+            except Exception:  # noqa: BLE001 — the notice is a courtesy
+                plan.requests, plan.wrote = [], "none"
+        return plan
+
+
+def _work_build(
+    user_id: str, doc: dict, work: _Work, tree: "worktree.Worktree", targets: dict[str, int], *,
+    sorting: "_Sorting | None", routes: dict | None, partial: bool, spreadsheet_id: str, now: datetime,
+) -> list["_FocusPlan"]:
+    """Each work tab in ``targets``, from the build's open conversations and
+    the quiet ones S2 keeps on a focus tab: routed by code
+    (``work_views.route``; a route she chose stands), the changed routes
+    stored, each tab's rectangle built. A tab she turned off gets its one
+    "Paused" stamp and nothing else. No model and no read."""
+    items = {item.id: item for item in work_views.items_of(doc)}
+    zone = _focus_zone(doc.get("sheet") or {})
+    local = now.astimezone(zone)
+    reading = partial or not (
+        (doc.get("backfill") or {}).get("state") == BACKFILL_DONE or work.backfill_ended)
+    plans: list[_FocusPlan] = []
+    live = [tab_id for tab_id in targets if tab_id in items and items[tab_id].state in work_views.LIVE]
+    for tab_id, sheet_id in targets.items():
+        if tab_id in items and items[tab_id].state == work_views.OFF:
+            previous = work_views.record_of(doc, tab_id)
+            written = _parse_iso(previous.get("written_at"))
+            plans.append(_FocusPlan(
+                tab_id, sheet_id, previous, record={**previous, "state": work_views.OFF, "at": _iso(now), "error": None},
+                requests=focus_tabs.stamp_requests(
+                    sheet_id, work_views.paused_text(written.astimezone(zone) if written else None)),
+                wrote="notice",
+            ))
+    if not live:
+        return plans
+    readings = sorting.readings if sorting is not None and sorting.applied and sorting.readings is not None else {}
+    quiet = [
+        process for process in tree.dormant
+        if worktree.focus_place(process, local=local, when=readings.get(process.thread_id), dormant=True)
+        in (worktree.FOCUS_ACT, worktree.FOCUS_LONG)
+    ]
+    conversations = [*tree.all_open, *quiet]
+    rules = work_views.rules_for([items[tab_id] for tab_id in live])
+    routed = work_views.route(conversations, rules, own_domain=profiler.own_domain_of(work.address))
+    for thread_id, stored in (routes or {}).items():
+        if thread_id in routed and (stored or {}).get("ts") == firestore_repo.ROUTE_BY_USER:
+            routed[thread_id] = stored.get("t") if stored.get("t") in live else None
+    _work_safely("storing the work tabs' routes", user_id, 0, _work_store_routes,
+                 user_id, doc, routes, routed, conversations, now=now)
+    members: dict[str, list] = {tab_id: [] for tab_id in live}
+    for process in conversations:
+        tab = routed.get(process.thread_id)
+        if tab in members:
+            members[tab].append(process)
+    by_words = {rule.tab_id: rule.by_words for rule in rules}
+    for tab_id in live:
+        plans.append(_work_plan(
+            user_id, tab_id, targets[tab_id], work_views.record_of(doc, tab_id), members[tab_id],
+            by_words=by_words.get(tab_id, True), local=local, zone=zone, reading=reading,
+            partial=partial, spreadsheet_id=spreadsheet_id, now=now,
+        ))
+    return plans
+
+
+def _work_unbuilt(work: _Work, doc: dict, targets: dict[str, int], reason: str) -> None:
+    """A build that never reached the work tabs: their records say why, and
+    what the tabs hold is left exactly as it is."""
+    if work.work_tabs is None and targets:
+        work.work_tabs = {
+            tab_id: {**work_views.record_of(doc, tab_id), "error": reason} for tab_id in targets}
+
+
+def _work_settle(
+    user_id: str, work: _Work, plans: list["_FocusPlan"], *, doc: dict, now: datetime, failed: str = "",
+    gone: dict[str, dict] | None = None,
+) -> None:
+    """The work tabs' records once it is known what landed — and one log
+    line a tab, codes and counts only. Her panel's entry follows: a tab whose
+    build landed is ``ours`` with its ``open`` / ``your_move`` (written when
+    they changed); one found gone (she deleted it) is ``deleted``."""
+    if not plans:
+        return
+    items = {item.id: item for item in work_views.items_of(doc)}
+    records: dict[str, dict] = {}
+    for plan in plans:
+        item = items.get(plan.key)
+        if gone and plan.key in gone:
+            records[plan.key] = {**plan.previous, **gone[plan.key], "at": _iso(now), "error": None}
+            state = gone[plan.key].get("state")
+            if item is not None and item.state in work_views.LIVE and state != work_views.OURS:
+                work.tab_items[plan.key] = work_views.ItemChange(state=state, expect=item.state, sheet_id=None)
+            logger.info("a12 work: user=%s tab=%s open=%d shown=%d state=%s wrote=none",
+                        user_label(user_id), plan.key, plan.total, plan.shown, state)
+            continue
+        landed = not (failed and plan.requests)
+        if landed:
+            records[plan.key] = plan.record
+            record = plan.record
+            if item is not None and item.state in work_views.LIVE and record.get("state") == work_views.OURS:
+                counts = (_count(record.get("open")), _count(record.get("your_move")))
+                promote = item.state in (work_views.BEING_MADE, work_views.FILLING)
+                if promote or counts != (item.open, item.your_move):
+                    work.tab_items[plan.key] = work_views.ItemChange(
+                        state=work_views.OURS if promote else None, expect=item.state,
+                        open=counts[0], your_move=counts[1])
+        else:
+            records[plan.key] = {**plan.previous, "at": _iso(now), "error": failed}
+        record = records[plan.key]
+        logger.info(
+            "a12 work: user=%s tab=%s open=%d your_move=%d new_24h=%d overdue=%d shown=%d state=%s wrote=%s",
+            user_label(user_id), plan.key, int(record.get("open") or 0), int(record.get("your_move") or 0),
+            int(record.get("new_24h") or 0), int(record.get("overdue") or 0), plan.shown,
+            record.get("state"), plan.wrote if landed else "none",
+        )
+    work.work_tabs = {**(work.work_tabs or {}), **records}
 
 
 # --------------------------------------------------------------------------- #
@@ -3562,13 +4108,16 @@ def _worktree_pass(
     if not standing:
         return thread_backfill, sent_backfill, state  # set-up has not looked yet
     targets = _focus_wanted(user_id, doc)
+    # The work tabs (S4) are made from the same build: {} — and nothing else
+    # read — for every user ``INBOX_WORK_TABS`` does not cover.
+    work_targets = _work_wanted(user_id, doc)
     own = standing == WORKTREE_OURS
     # Hers. Said on the record, and the tab is never written to.
     hers = {
         "state": WORKTREE_CLAIMED, "at": _iso(now), "rows": 0, "total": 0,
         "untagged": 0, "hash": None, "error": None,
     }
-    if not own and not targets:
+    if not own and not targets and not work_targets:
         return thread_backfill, sent_backfill, hers
 
     backfilling = _worktree_backfilling(doc)
@@ -3577,6 +4126,8 @@ def _worktree_pass(
     stale = own and (built_at is None or (now - built_at).total_seconds() >= WORKTREE_REFRESH_SECONDS)
     remade = own and state.get("tab") != sheet.get("worktree_id")
     due = _focus_safely("deciding whether a focus tab is due", user_id, False, _focus_due, doc, targets, now)
+    if work_targets and not due:
+        due = _work_safely("deciding whether a work tab is due", user_id, False, _work_due, doc, work_targets, now)
     if not (backfilling or changed or stale or force or remade or work.backfill_ended or due):
         return thread_backfill, sent_backfill, (state if own else hers)
 
@@ -3586,6 +4137,7 @@ def _worktree_pass(
             sent_backfill=sent_backfill, previous=state,
             spreadsheet_id=spreadsheet_id, sheets=sheets, now=now, deadline=deadline,
             lease=lease, own=own, targets=targets,
+            **({"work_targets": work_targets} if work_targets else {}),
         )
     except LeaseLost:
         # The Inbox rows are written and are this fire's to record; only the
@@ -3603,6 +4155,9 @@ def _worktree_pass(
         )
         _focus_safely("recording why the focus tabs were not built", user_id, None,
                       _focus_unbuilt, work, doc, targets, reason)
+        if work_targets:
+            _work_safely("recording why the work tabs were not built", user_id, None,
+                         _work_unbuilt, work, doc, work_targets, reason)
         return thread_backfill, sent_backfill, ({**state, "error": reason} if own else hers)
 
 
@@ -3610,6 +4165,7 @@ def _build_worktree(
     user_id: str, doc: dict, work: _Work, *, thread_backfill: dict, sent_backfill: dict,
     previous: dict, spreadsheet_id: str, sheets, now: datetime, deadline: float,
     lease: _Lease, own: bool = True, targets: dict[str, int] | None = None,
+    work_targets: dict[str, int] | None = None,
 ) -> tuple[dict, dict, dict]:
     """One build: the thread ids and her replies caught up, the Inbox tab
     read once, every open conversation worked out — and then, separately,
@@ -3626,10 +4182,16 @@ def _build_worktree(
     Between the build and that write, for a user ``INBOX_SORTER`` covers, the
     Sorter stage (:func:`_sorter_pass`): its stored readings are read here,
     once, beside the thread index; with the switch off not one line of it
-    runs and the build is called exactly as it always was."""
+    runs and the build is called exactly as it always was.
+
+    ``work_targets`` (S4) are the work tabs this build writes: they need the
+    stored routes and the quiet conversations too, so those are read and
+    kept for them as for the Sorter. Empty — every build of a user
+    ``INBOX_WORK_TABS`` does not cover — and this function is what it was."""
     tracked = _tracked(user_id, doc, lease)
     mode = _sorter_mode(user_id)
-    routes = _sorter_routes(user_id, doc, now) if mode != SORTER_OFF else None
+    work_targets = work_targets or {}
+    routes = _sorter_routes(user_id, doc, now) if mode != SORTER_OFF or work_targets else None
     markers = {
         str(entry.get("message_id") or ""): dict(entry)
         for entry in tracked if entry.get("message_id") and worktree.is_sent_marker(entry)
@@ -3689,9 +4251,10 @@ def _build_worktree(
     ]
     today = now.astimezone(TEAM_TIMEZONE).date()
     tree = None
-    if mode != SORTER_OFF:
+    if mode != SORTER_OFF or work_targets:
         # Quiet plans are kept aside for the focus tabs only where the Sorter
-        # runs; the Worktree, the Dashboard and the plan never see them. A
+        # runs (and for the work tabs, which hold the ones the focus tabs
+        # keep); the Worktree, the Dashboard and the plan never see them. A
         # defect in picking them out costs the quiet plans this build, never
         # the build: it is made again exactly as it is with the switch off.
         try:
@@ -3724,15 +4287,29 @@ def _build_worktree(
         user_id, doc, work, tree, mode=mode, routes=routes, partial=partial, now=now,
         deadline=gmail_deadline,
     )
+    # The fixed tabs' records carry the Dashboard's four counts where the
+    # work tabs are on (S6 draws one table over every tab).
+    counted = {"counts": True} if _work_covers(user_id) else {}
     plans = _focus_safely(
         "building the focus tabs", user_id, None, _focus_build,
         user_id, doc, work, tree, targets or {}, partial=partial,
         spreadsheet_id=spreadsheet_id, now=now, **({"sorting": sorting} if sorting is not None else {}),
+        **counted,
     )
     if plans is None:
         plans = []
         _focus_safely("recording why the focus tabs were not built", user_id, None,
                       _focus_unbuilt, work, doc, targets or {}, FOCUS_INTERNAL_ERROR)
+    work_plans: list[_FocusPlan] = []
+    if work_targets:
+        work_plans = _work_safely(
+            "building the work tabs", user_id, None, _work_build, user_id, doc, work, tree, work_targets,
+            sorting=sorting, routes=routes, partial=partial, spreadsheet_id=spreadsheet_id, now=now,
+        )
+        if work_plans is None:
+            work_plans = []
+            _work_safely("recording why the work tabs were not built", user_id, None,
+                         _work_unbuilt, work, doc, work_targets, FOCUS_INTERNAL_ERROR)
 
     # The Worktree body to send; ``None`` when the tab is hers or needs nothing.
     values: list[list[str]] | None = None
@@ -3771,12 +4348,13 @@ def _build_worktree(
         return _focus_safely(
             "rebuilding the focus tabs without a missing one", user_id, None, _focus_build,
             user_id, doc, work, tree, kept, partial=partial, spreadsheet_id=spreadsheet_id, now=now,
-            **({"sorting": sorting} if sorting is not None else {}),
+            **({"sorting": sorting} if sorting is not None else {}), **counted,
         )
 
     _write_views(
         user_id, doc, work, plans, values=values, previous_rows=int(previous.get("rows") or 0),
         spreadsheet_id=spreadsheet_id, sheets=sheets, lease=lease, now=now, rebuilt=rebuilt,
+        **({"work_plans": work_plans} if work_plans else {}),
     )
     return thread_backfill, sent_backfill, result
 
@@ -3784,7 +4362,7 @@ def _build_worktree(
 def _write_views(
     user_id: str, doc: dict, work: _Work, plans: list["_FocusPlan"], *,
     values: list[list[str]] | None, previous_rows: int, spreadsheet_id: str, sheets,
-    lease: _Lease, now: datetime, rebuilt=None,
+    lease: _Lease, now: datetime, rebuilt=None, work_plans: list["_FocusPlan"] = (),
 ) -> None:
     """Send what a build changed: at most ONE Sheets write call — and, on the
     one fire a batch is refused because a tab of it has been deleted, one look
@@ -3804,12 +4382,19 @@ def _write_views(
     its own, the old way, and the focus tabs carry the reason until the next
     build; so is one that failed for a defect of ours, logged with its trace.
     A Sheets that cannot be reached at all is not asked a second time: that
-    is raised, and handled as the Worktree's failure always was."""
+    is raised, and handled as the Worktree's failure always was.
+
+    ``work_plans`` (S4) are her work tabs' rectangles: in the same batch,
+    under the same guards, settled the same way. None — every write of a
+    user ``INBOX_WORK_TABS`` does not cover — and this is what it was."""
     def settle(failed: str = "") -> None:
         # Bookkeeping for a derived tab: a defect in it must not undo a write
         # that landed, nor stop the mail from being recorded.
         _focus_safely("recording the focus tabs' build", user_id, None,
                       _focus_settle, user_id, work, plans, now=now, failed=failed)
+        if work_plans:
+            _work_safely("recording the work tabs' build", user_id, None,
+                         _work_settle, user_id, work, work_plans, doc=doc, now=now, failed=failed)
 
     def without_the_missing(refused: SheetsRefused) -> bool:
         """The batch was refused whole. Sheets refuses a batch that names a
@@ -3845,20 +4430,38 @@ def _write_views(
                     "state": state if state in (focus_tabs.DELETED, focus_tabs.CLAIMED) else focus_tabs.FAILED,
                     "sheet_id": None,
                 }
+        # The same look for her work tabs: the one she deleted is said to be
+        # deleted (never made again), and the others are written without it.
+        gone_work: dict[str, dict] = {}
+        for plan in work_plans:
+            if not plan.requests:
+                continue
+            state, sheet_id = getattr(found, "work", {}).get(plan.key, (work_views.FAILED, None))
+            if state == work_views.OURS and sheet_id == plan.sheet_id:
+                continue
+            if state == work_views.OURS:  # the marker names another tab now: written on the next build
+                gone_work[plan.key] = {"state": work_views.OURS, "sheet_id": sheet_id, "hash": None,
+                                       "tab": f"{spreadsheet_id}:{sheet_id}"}
+            else:
+                gone_work[plan.key] = {
+                    "state": work_views.DELETED if state == work_views.DELETED else work_views.FAILED,
+                    "sheet_id": None, "tab": None, "hash": None,
+                }
         worktree_there = together and worktree_id in found.present
-        if not gone and worktree_there == together:
+        if not gone and not gone_work and worktree_there == together:
             return False  # every tab of the batch is there: it was refused for another reason
         # What the tabs that ARE there say can depend on the one that is not
         # ("later" is on Act when there is no Long-term): plan them again.
         kept = {plan.key: plan.sheet_id for plan in plans if plan.key not in gone}
         fresh = rebuilt(kept) if rebuilt is not None and gone and kept else None
         live = fresh if fresh is not None else [plan for plan in plans if plan.key not in gone]
+        live_work = [plan for plan in work_plans if plan.key not in gone_work]
         requests: list[dict] = []
         sheet_ids: set[int] = set()
         if worktree_there:
             requests += worktree_requests(worktree_id, values, previous_rows=previous_rows)
             sheet_ids.add(worktree_id)
-        for plan in live:
+        for plan in [*live, *live_work]:
             if plan.requests:
                 requests += plan.requests
                 sheet_ids.add(plan.sheet_id)
@@ -3874,11 +4477,14 @@ def _write_views(
             return False
         logger.warning(
             "a12: %d view tab(s) of user %s were gone from the sheet; the others were written "
-            "without them in the same fire", len(gone) + (together and not worktree_there),
+            "without them in the same fire", len(gone) + len(gone_work) + (together and not worktree_there),
             user_label(user_id),
         )
         _focus_safely("recording the focus tabs' build", user_id, None, _focus_settle, user_id, work,
                       [*live, *(plan for plan in plans if plan.key in gone)], now=now, gone=gone)
+        if work_plans:
+            _work_safely("recording the work tabs' build", user_id, None, _work_settle, user_id, work,
+                         list(work_plans), doc=doc, now=now, gone=gone_work)
         if worktree_there:
             work.worktree_rows = len(values)
         elif together:
@@ -3907,7 +4513,7 @@ def _write_views(
             spreadsheet_id, values, previous_rows=previous_rows, svc=sheets
         )
 
-    if not any(plan.requests for plan in plans):
+    if not any(plan.requests for plan in [*plans, *work_plans]):
         settle()
         worktree_alone()
         return
@@ -3919,7 +4525,7 @@ def _write_views(
         if together:
             requests += worktree_requests(worktree_id, values, previous_rows=previous_rows)
             sheet_ids.add(worktree_id)
-        for plan in plans:
+        for plan in [*plans, *work_plans]:
             if plan.requests:
                 requests += plan.requests
                 sheet_ids.add(plan.sheet_id)

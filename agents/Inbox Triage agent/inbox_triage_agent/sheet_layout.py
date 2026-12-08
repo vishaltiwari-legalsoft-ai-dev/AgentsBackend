@@ -308,6 +308,74 @@ FOCUS_LONG_NO_DATE_NOTE = (
 )
 
 
+# --------------------------------------------------------------------------- #
+# The work tabs (v2, S4) — one per tab she confirmed in Agent Hub, named by
+# her. The same layout family as "Act within 3 days": story line and stamp,
+# how a row leaves, the header, the conversations. Rules and requests are
+# ``work_tabs``; the look is ``sheet_style``'s, never a colour of its own.
+# --------------------------------------------------------------------------- #
+
+#: Spreadsheet developer metadata ``<prefix><tab id>`` holds that work tab's
+#: sheet id; the tab id is the one Agent Hub gave it (``tabs.items[].id``).
+WORK_MARKER_PREFIX = "agentos.a12.work."
+#: Read left to right: when, what to do, about what, who, whose move, the
+#: real date, and the email. All seven are the agent's; her notes belong on
+#: Inbox. "Status" is the Worktree's own word for whose move it is.
+WORK_HEADERS: tuple[str, ...] = (
+    "When", "Next action", "Conversation", "From", "Status", "Due date", "Link",
+)
+#: Pixels, in :data:`WORK_HEADERS` order — the Act tab's widths.
+WORK_COLUMN_WIDTHS: tuple[int, ...] = FOCUS_COLUMN_WIDTHS
+#: ``wrapStrategy`` of each column from the first conversation row down:
+#: every column wraps but the link ("Open email") — and "When", whose words
+#: are at most "Overdue 14 days" (it never needs a second line, and a cell
+#: with a filled neighbour is clipped, not spilled) and which carries the
+#: footer lines, which must read across the empty row they sit on.
+WORK_COLUMN_WRAPS: tuple[str, ...] = (
+    "OVERFLOW_CELL", "WRAP", "WRAP", "WRAP", "WRAP", "WRAP", "CLIP",
+)
+#: The grid a work tab is created with: three head rows, the cap's worth of
+#: conversations (``work_tabs.WORK_MAX_ROWS``), a blank row and two footer
+#: lines fit in it with room over.
+WORK_GRID_ROWS = 212
+#: "When" for an undated row that is not hers to move, and for one that asks
+#: her nothing. Dated rows use the Act tab's words; undated ones that wait on
+#: her, its "Waiting N days".
+WORK_WHEN_THEIRS = "Waiting on them"
+WORK_WHEN_FYI = "FYI"
+#: "Next action" for those two kinds of row. Code's words, never model text.
+WORK_ACTION_THEIRS = "Nothing for you until they reply."
+WORK_ACTION_FYI = "Nothing is asked of you."
+#: Row 1. {count} carries thousands separators.
+WORK_STORY_ONE = "1 open conversation of this kind."
+WORK_STORY_MANY = "{count} open conversations of this kind."
+WORK_YOUR_MOVE_ONE = " 1 waits on you."
+WORK_YOUR_MOVE_MANY = " {count} wait on you."
+WORK_STORY_NONE = "No open conversations of this kind right now."
+WORK_STORY_NONE_READING = "None found yet."
+#: Row 2: how a row leaves. True for every row the tab holds: a conversation
+#: closes when every row of it is Done or Ignore, or when it goes quiet.
+WORK_HOW = (
+    "To clear a row, set its Status to Done or Ignore on the Inbox tab. Quiet conversations "
+    "drop off on their own. The agent rewrites this tab, so keep your notes on Inbox."
+)
+WORK_HOW_EMPTY = "Conversations of this kind appear here within a few minutes of the email arriving."
+#: The footer's last line: how rows are picked, by the kind of tab.
+WORK_PICKED_SUGGESTED = (
+    "Rows are picked by the subjects and senders the agent found for this kind of work. "
+    "It can be wrong, so check anything that matters."
+)
+WORK_PICKED_OWN = (
+    "Rows are picked by the words of this tab's name and description in email subjects. "
+    "It can be wrong, so check anything that matters."
+)
+#: The stamp of a tab she turned off in Agent Hub: written once, then the
+#: tab is left exactly as it is. {when} is ``focus_tabs.clock_text`` of the
+#: last good write.
+WORK_PAUSED = "Paused: not updated since {when}. Turn it back on in Inbox Triage in Agent Hub."
+WORK_PAUSED_NEVER = "Paused. Turn it back on in Inbox Triage in Agent Hub."
+
+
 def _whole(col: int) -> str:
     letter = column_letter(col)
     return f"{INBOX_TAB}!{letter}:{letter}"
