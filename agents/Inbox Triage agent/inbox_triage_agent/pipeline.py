@@ -74,8 +74,20 @@ opens the breaker.
    not end inside the fire is not made) and written by the lease's holder
    alone. An unavailable model changes only the notice cell; the last plan
    stays. Never fails the fire. ``INBOX_DAILY_PLAN`` switches it off.
+5d. The **Profiler** (``INBOX_PROFILE``), in SHADOW: for a user the switch
+   covers whose 90-day read and both walks are done and for whom a profile
+   is wanted, a fire with at least :data:`PROFILE_MIN_LEFT_SECONDS` of its
+   share left works out the kinds of work she does (``profile.py``) from the
+   rows, thread ids, sent markers and open conversations the build of this
+   fire already holds, and stores a PROPOSAL of work tabs under ``profile``
+   on the connection document. Nothing is shown to her and no tab is made.
+   At most one run a fire and :data:`PROFILE_RUNS_PER_DAY` a day; a refused
+   account starts the derived-calls cool-off like any derived call; any
+   other failure is recorded with its code and tried again by the same
+   rules. Derived data, and contained: nothing in it can stop the mail or
+   the views. With the switch off not one line of it runs.
 6. Only then persist: per-message tracking, the counters, ``last_poll`` and
-   the new checkpoint (and the ``plan`` sub-document).
+   the new checkpoint (and the ``plan`` and ``profile`` sub-documents).
 
 Write-then-persist is duplicate-over-drop: a fire that dies between 5 and 6
 re-reads the same mail next time and the sheet's id map skips it, so nothing
@@ -111,6 +123,7 @@ import hashlib
 import logging
 import os
 import time
+import traceback
 import uuid
 from collections import Counter
 from dataclasses import asdict, dataclass, field
@@ -125,6 +138,8 @@ from . import (
     ROLLOUT_PREFIX_CHARS, daily_plan, dashboard, focus_tabs, gmail_client, gmail_oauth, rollout,
     sheet_writer, sorter, summarise, user_label, worktree,
 )
+# As ``profiler``: ``connect`` has a local called ``profile`` (Gmail's).
+from . import profile as profiler
 from .gmail_client import GmailUnavailable, HistoryExpired, MessageGone
 from .gmail_oauth import (
     ExchangeFailed, RevokedGrant, SealedTokenUnreadable, TokenKeyMissing, TokenRefreshFailed,
@@ -310,6 +325,58 @@ _SORTER_COUNTS: tuple[str, ...] = (
     "candidates", "asked", "waiting", "calls", "sorted", "gated", "left", "deferred", "stored",
     "dropped", "act", "long", "optional", "unsorted", "would_leave_act",
 )
+#: The staged switch for the Profiler (S3), same values as :data:`FOCUS_SWITCH`.
+#: Covering a user makes a fire of theirs, when the rules below hold, work out
+#: a proposal of work tabs and STORE it — shadow mode: nothing is shown to the
+#: user, no tab is made, and no other stage reads the proposal.
+PROFILE_SWITCH = "INBOX_PROFILE"
+#: A run is started only with this much of the user's share left, measured
+#: after the views and the plan (the plan's step 7).
+PROFILE_MIN_LEFT_SECONDS = 90.0
+#: Kept back after the model for the run's own record and the persist — two
+#: or three Firestore writes; no Sheets write follows the Profiler.
+PROFILE_PERSIST_RESERVE_SECONDS = 15.0
+#: The most wall clock one fire gives the pass — its input and every call —
+#: counted from its start, whatever the share: a call is made only if it can
+#: END inside this and inside the share less the persist reserve. 75s is what
+#: a fire with exactly :data:`PROFILE_MIN_LEFT_SECONDS` left has, so every run
+#: is bounded alike: one call at its full 60s socket deadline, and a re-ask
+#: only when the first answer came back within ~27s (measured p95: 7.7s
+#: Sonnet 5.5, 17.3s Opus 5.5).
+PROFILE_STAGE_SECONDS = PROFILE_MIN_LEFT_SECONDS - PROFILE_PERSIST_RESERVE_SECONDS
+#: A build is FORCED for the Profiler (on a fire that would not otherwise
+#: read the Inbox tab) only with this much more than the minimum left, so the
+#: build — the thread index, one sheet read, at most one write — leaves the
+#: run its ninety seconds. For a user the Sorter runs for, its stage's share
+#: (:data:`SORTER_STAGE_SECONDS`) is added: a build sets that stage off too.
+PROFILE_FORCE_MARGIN_SECONDS = 30.0
+#: Runs one user gets in one (UTC) day, counted under ``profile.runs``. A run
+#: is a pass that asked the model or reached a verdict; a pass that could not
+#: ask (no time, no model, the breaker) is not one.
+PROFILE_RUNS_PER_DAY = 3
+#: A stored "not enough" is looked at again after this long.
+PROFILE_NOT_ENOUGH_RETRY_SECONDS = 7 * 86400
+#: A failure another fire could not do better on (the provider refused the
+#: request for its content, a defect of ours) waits this long.
+PROFILE_NO_RETRY_WAIT_SECONDS = 86400
+#: ``profile.state`` values that are the pipeline's, beside the three
+#: ``profile.py`` writes (ready / not_enough / unavailable). ``requested`` is
+#: STORED — by every connect (:func:`connect`), and by the next slice's
+#: "Suggest again" — and is also what the panel is told while a run is due.
+#: ``off`` and ``waiting`` are only ever told, never stored: the feature is
+#: not on for the caller / her mail is still being read. The names are the
+#: S5 API contract's (``s5-api-contract.md``); its ``reading`` — a run in
+#: flight — is not told by this slice: a run lasts seconds inside a fire.
+PROFILE_OFF, PROFILE_WAITING, PROFILE_REQUESTED = "off", "waiting", "requested"
+#: Why no run is due (:func:`_profile_hold`) or was made. Codes only.
+PROFILE_HOLD_READING, PROFILE_HOLD_NOT_WANTED = "reading", "not_wanted"
+PROFILE_HOLD_COOLING, PROFILE_HOLD_CAP = "cooling_off", "daily_cap"
+PROFILE_HOLD_NO_BUILD, PROFILE_HOLD_NO_TIME = "no_build", "no_time"
+#: ``profile.code`` for a defect of ours in the pass (never the model's), and
+#: the sentence stored with it. Our words: an exception's own could carry
+#: anything, a subject line included.
+PROFILE_INTERNAL_ERROR = "internal_error"
+PROFILE_INTERNAL_REASON = "The Profiler failed with an internal error (logged); no work tabs were suggested."
 #: A Gmail grant revoked for longer than this is said out loud by the cron,
 #: once an hour: such a connection is on no list the cron polls, so nothing
 #: else would ever mention it (2026-12-08: one sat revoked for eight days).
@@ -660,7 +727,7 @@ def connect(user_id: str, *, code: str, state: str, email: str) -> dict:
         )
     sealed = gmail_oauth.seal(tokens.refresh_token)
     now = _utcnow()
-    doc = firestore_repo.save_inbox_connection(user_id, {
+    patch: dict = {
         "gmail": {
             "connected": True,
             "address": profile["email"],
@@ -675,8 +742,41 @@ def connect(user_id: str, *, code: str, state: str, email: str) -> dict:
         "last_poll": None,
         "lease_until": None,
         "lease_owner": None,
-    })
+    }
+    asks = _profile_covers(user_id)
+    if asks:
+        # Every connect — the first, and each one after a disconnect or a
+        # revoked grant — asks "which tabs shall I make?" again (the owner,
+        # 2026-12-08). Merged: the proposal that stood and her confirmed
+        # ``tabs`` stay as they are until a new proposal is ready, and the
+        # Profiler runs by its own rules once this connection's 90-day read
+        # and walks are done. For a user ``INBOX_PROFILE`` does not cover,
+        # this write is exactly the one it always was.
+        patch["profile"] = {"state": PROFILE_REQUESTED, "build_forced_at": None}
+    doc = firestore_repo.save_inbox_connection(user_id, patch)
+    if asks:
+        doc = _note_reconnected(user_id, doc, now)
     return _activate_backfill(user_id, doc)
+
+
+def _note_reconnected(user_id: str, doc: dict, now: datetime) -> dict:
+    """She connected again and already has work tabs: say when
+    (``tabs.reconnected_at``), so the panel can ask "keep these tabs, or
+    change them?" for THIS connection instead of proposing as if she had
+    none. Nothing else under ``tabs`` is named, so the merge keeps her tabs
+    and her answers. With no tabs yet nothing is written.
+
+    Bookkeeping after the grant is sealed and stored: a failure here is
+    logged and never fails the connect."""
+    tabs = doc.get("tabs")
+    items = tabs.get("items") if isinstance(tabs, dict) else None
+    if not (isinstance(items, list) and items):
+        return doc
+    try:
+        return firestore_repo.save_inbox_connection(user_id, {"tabs": {"reconnected_at": _iso(now)}})
+    except Exception as exc:  # noqa: BLE001 — the connection itself is stored
+        _profile_trace("recording a reconnect beside her work tabs", user_id, exc)
+        return doc
 
 
 def set_sheet(user_id: str, ref: str, *, email: str) -> dict:
@@ -1015,6 +1115,12 @@ def status_payload(user_id: str, *, now: datetime | None = None) -> dict:
         # applied by the switches, ``outcome`` a code, the rest counts. Never
         # a subject, a name or a reading's words.
         "sorter": _sorter_status(user_id, doc),
+        # Added 2026-12-08 (S3), read with a default on the console: the
+        # Profiler's stored proposal as names and counts, in the S5 API
+        # contract's shape — ``state`` is off (whenever ``INBOX_PROFILE``
+        # does not cover the caller) / waiting / requested / ready /
+        # not_enough / unavailable. Never an example subject or a signal.
+        "profile": _profile_status(user_id, doc),
         "rows_24h": rows_in_window(doc.get("recent_fires") or [], now),
         "needs_review": int(doc.get("needs_review") or 0),
         "generated_at": _iso(now),
@@ -1140,6 +1246,19 @@ class _Work:
     #: (``derived_calls`` on the connection document); ``None`` otherwise.
     #: While set, no further Sorter or plan call is made on this fire.
     derived: dict | None = None
+    #: ``INBOX_PROFILE`` covers this user, read ONCE when the fire starts.
+    #: ``False`` — every fire of a user it does not cover — means nothing of
+    #: the Profiler runs on this fire: nothing is kept for it, asked or stored.
+    profiling: bool = False
+    #: ``(inbox rows, thread ids, sent markers, every open process)`` from this
+    #: fire's build, by reference — what a Profiler run is made from, so it
+    #: reads nothing the build did not. ``None`` when no build ran.
+    profile_inputs: tuple | None = None
+    #: This fire asked for its build on the Profiler's account.
+    profile_forced: bool = False
+    #: What to merge under ``profile`` on the connection document; ``None``
+    #: on the (common) fire with nothing to say.
+    profile: dict | None = None
 
     def out_of_time(self) -> bool:
         if time.monotonic() >= self.deadline:
@@ -1476,6 +1595,7 @@ def _fire_leased(
         address=str((doc.get("gmail") or {}).get("address") or ""),
         now=now, per_message_until=per_message_until,
     )
+    work.profiling = _profile_covers(user_id)
     id_map = _read_id_map(user_id, spreadsheet_id, sheets, email=email, hold=lease)
     if id_map is None:
         report.skipped = "sheet check: set-up did not pass"
@@ -1537,21 +1657,28 @@ def _fire_leased(
     # 5b. the Worktree view, over the sheet the rows just landed in. Derived
     # data: it never fails the fire and never touches an Inbox cell. On the
     # fire today's plan is due it is rebuilt whatever changed, so the plan is
-    # made from what the build just read.
+    # made from what the build just read — and likewise on a fire a Profiler
+    # run is due and has room for (never for a user ``INBOX_PROFILE`` does
+    # not cover: the ``or`` is then one attribute read).
     thread_backfill, sent_backfill, worktree_state = _worktree_pass(
         user_id, doc, work, spreadsheet_id=spreadsheet_id, sheets=sheets, now=now,
-        deadline=deadline - WRITE_RESERVE_SECONDS, lease=lease, force=_plan_due_now(doc, now),
+        deadline=deadline - WRITE_RESERVE_SECONDS, lease=lease,
+        force=_plan_due_now(doc, now) or _profile_forces(user_id, doc, work, now=now, deadline=deadline),
     )
 
     # 5c. today's plan on the Dashboard — after the mail and the Worktree,
     # with only the time this fire has left, so it can never starve either.
+    progress = {
+        **doc, "backfill": backfill, "thread_backfill": thread_backfill,
+        "sent_backfill": sent_backfill, "worktree": worktree_state,
+    }
     plan = _plan_pass(
-        user_id, doc, work, progress={
-            **doc, "backfill": backfill, "thread_backfill": thread_backfill,
-            "sent_backfill": sent_backfill, "worktree": worktree_state,
-        },
+        user_id, doc, work, progress=progress,
         spreadsheet_id=spreadsheet_id, sheets=sheets, now=now, deadline=deadline, lease=lease,
     )
+
+    # 5d. the Profiler, in shadow — last of all, with what this fire has left.
+    _profile_pass(user_id, doc, work, progress=progress, now=now, deadline=deadline)
 
     # 6. persist — tracking rows, counters, the poll, the checkpoint
     _persist(
@@ -1620,6 +1747,8 @@ def _persist(
         patch["sorter"] = work.sorter
     if work.derived:
         patch["derived_calls"] = work.derived
+    if work.profile:
+        patch["profile"] = work.profile
     breaker = doc.get("sheet_breaker") or {}
     if breaker.get("failures") or breaker.get("open_until"):
         # Sheets answered this whole fire: the consecutive count starts over,
@@ -2358,8 +2487,8 @@ def _account_refused(result) -> bool:
 
 
 def _start_derived_cooloff(user_id: str, work: _Work, now: datetime, *, by: str) -> None:
-    """The provider refused the account on a DERIVED call (``by``: ``sorter``
-    or ``plan``): no further derived call for this user on this fire
+    """The provider refused the account on a DERIVED call (``by``: ``sorter``,
+    ``plan`` or ``profile``): no further derived call for this user on this fire
     (``work.derived``) or for :data:`DERIVED_COOLOFF_SECONDS` after it. The
     global model breaker is not touched and ``work.model_refused`` is not
     set: other users' fires, and this user's mail, go on.
@@ -2800,6 +2929,343 @@ def _sorter_status(user_id: str, doc: dict) -> dict:
     return out
 
 
+# --------------------------------------------------------------------------- #
+# The Profiler (S3) — in SHADOW: a proposal of work tabs, stored, shown to no one
+# --------------------------------------------------------------------------- #
+
+def _profile_covers(user_id: str) -> bool:
+    """Does :data:`PROFILE_SWITCH` cover this user? Read from the environment
+    on every call. A defect here is "no": the switch is a gate on a derived
+    extra and must never be what stops the mail."""
+    try:
+        return _switch_covers(PROFILE_SWITCH, user_id)
+    except Exception:  # noqa: BLE001 — see above
+        logger.exception("a12: %s could not be read; the Profiler is off for this fire", PROFILE_SWITCH)
+        return False
+
+
+def _profile_seconds_left(deadline: float) -> float:
+    """What is left of this user's share (``deadline`` is its end, on the
+    monotonic clock)."""
+    return deadline - time.monotonic()
+
+
+def _profile_trace(what: str, user_id: str, exc: BaseException) -> None:
+    """Log a defect in the Profiler's path: the exception's TYPE and where it
+    was raised — never its words. A Profiler run handles subject lines, names
+    and summaries from third-party mail by the hundred, and an exception's
+    message is made of whatever was in hand (a key, a cell, a slice of text),
+    so ``logger.exception`` could put mail text in the log. The frames are
+    what a fix needs."""
+    frames = "".join(traceback.format_tb(exc.__traceback__)).rstrip()
+    logger.error(
+        "a12: %s for user %s failed with an internal error (%s); nothing else is affected. "
+        "Raised at:\n%s", what, user_label(user_id), type(exc).__name__, frames,
+    )
+
+
+def _profile_stored(doc: dict) -> dict:
+    """``profile`` of a connection document, read with a default: a document
+    from before the Profiler has none, and anything that is not a map is
+    "none stored"."""
+    record = doc.get("profile")
+    return dict(record) if isinstance(record, dict) else {}
+
+
+def _profile_day(now: datetime) -> str:
+    """The day the runs are counted in: UTC's, so it is the same day for the
+    fire that counts a run and the fire that reads the count."""
+    return now.astimezone(timezone.utc).date().isoformat()
+
+
+def _profile_runs(record: dict, now: datetime) -> int:
+    """Runs already counted today (``profile.runs``); 0 for another day's
+    count or one that cannot be read."""
+    runs = record.get("runs")
+    if not isinstance(runs, dict) or runs.get("day") != _profile_day(now):
+        return 0
+    return _count(runs.get("count")) or 0
+
+
+def _profile_wanted(record: dict, now: datetime) -> bool:
+    """Is a profile wanted for this record?
+
+    * none stored yet (no ``state``), or one asked for (``requested``);
+    * a stored ``not_enough`` older than
+      :data:`PROFILE_NOT_ENOUGH_RETRY_SECONDS` — more mail has come in;
+    * a failure (``unavailable``): at once when another fire could do better
+      (``retry``), after :data:`PROFILE_NO_RETRY_WAIT_SECONDS` when it could
+      not — a refused request, a defect of ours — so it fails once a day and
+      loudly, not on every fire.
+
+    A ``ready`` proposal stands until one is asked for. A state this code
+    does not know (a later slice's) is left alone."""
+    state = record.get("state")
+    if not state or state == PROFILE_REQUESTED:
+        return True
+    at = _parse_iso(record.get("at"))
+    age = None if at is None else (now - at).total_seconds()
+    if state == profiler.STATE_NOT_ENOUGH:
+        return age is None or age >= PROFILE_NOT_ENOUGH_RETRY_SECONDS
+    if state == profiler.STATE_UNAVAILABLE:
+        return record.get("retry") is True or age is None or age >= PROFILE_NO_RETRY_WAIT_SECONDS
+    return False
+
+
+def _profile_hold(doc: dict, now: datetime) -> str | None:
+    """Why no Profiler run is due for a connection as ``doc`` stands — a code
+    — or ``None`` when one is. The rules, in order:
+
+    * ``reading``: the 90-day mail read is not done, or thread ids or her
+      replies are still being found (:func:`_worktree_backfilling`) — which
+      conversation a mail belongs to and whether she answered cannot be
+      trusted yet, and both decide what a tab may be;
+    * ``not_wanted``: :func:`_profile_wanted`;
+    * ``cooling_off``: this user's derived calls are cooling off;
+    * ``daily_cap``: :data:`PROFILE_RUNS_PER_DAY` runs already today.
+
+    Pure: the document and the time, nothing else. Whether the fire has the
+    time, and whether it built, are the pass's to know."""
+    if (doc.get("backfill") or {}).get("state") != BACKFILL_DONE or _worktree_backfilling(doc):
+        return PROFILE_HOLD_READING
+    record = _profile_stored(doc)
+    if not _profile_wanted(record, now):
+        return PROFILE_HOLD_NOT_WANTED
+    if _derived_cooling(doc, now) is not None:
+        return PROFILE_HOLD_COOLING
+    if _profile_runs(record, now) >= PROFILE_RUNS_PER_DAY:
+        return PROFILE_HOLD_CAP
+    return None
+
+
+def _profile_force_needs(user_id: str) -> float:
+    """How much of the share must be left for a build to be forced: the run's
+    ninety seconds, the build's margin — and, where the Sorter runs for this
+    user, the most its stage can take, because a build sets that stage off
+    before the Profiler's turn comes. Without it a forced build on a
+    middling share would be read, sorted, and leave no room for the run it
+    was read for."""
+    sorting = SORTER_STAGE_SECONDS if _sorter_mode(user_id) != SORTER_OFF else 0.0
+    return PROFILE_MIN_LEFT_SECONDS + PROFILE_FORCE_MARGIN_SECONDS + sorting
+
+
+def _profile_forces(user_id: str, doc: dict, work: _Work, *, now: datetime, deadline: float) -> bool:
+    """Should this fire build — read the Inbox tab — on the Profiler's
+    account? Only when a run is due by the record (:func:`_profile_hold`), a
+    build can be made for this user at all (the Worktree is the agent's, or a
+    focus tab is written for her), the share has room for the build AND the
+    run (:func:`_profile_force_needs`) — and no build forced before is still
+    waiting for its run (``profile.build_forced_at``).
+
+    That last rule is the bound: **at most one read of the Inbox tab is ever
+    added per run.** A forced build whose run could not be made after all
+    (the build ate the share, Sheets failed) is recorded by the pass, and
+    from then on the Profiler waits for a fire that builds for its own
+    reasons — mail, or the hourly refresh — however many fires that takes.
+
+    Asked between the rows' write and their record, so a defect here is a
+    "no", never a failed fire."""
+    if not work.profiling:
+        return False
+    try:
+        if _profile_hold(doc, now) is not None or _profile_stored(doc).get("build_forced_at"):
+            return False
+        standing = str((doc.get("sheet") or {}).get("worktree") or "")
+        if standing != WORKTREE_OURS and not (standing and _focus_wanted(user_id, doc)):
+            return False
+        if _profile_seconds_left(deadline) < _profile_force_needs(user_id):
+            return False
+    except Exception as exc:  # noqa: BLE001 — derived data: a defect here must not stop the mail
+        _profile_trace("deciding whether to build for the Profiler", user_id, exc)
+        return False
+    work.profile_forced = True
+    return True
+
+
+def _profile_record(previous: dict, result, now: datetime, *, forced: bool) -> dict:
+    """What a run's result comes to under ``profile``: ``profiler.to_profile``
+    (the same keys for every result, so a merge leaves nothing stale), plus
+    the pipeline's two — today's ``runs`` and ``build_forced_at``.
+
+    * **A failed run never erases a proposal.** ``Unavailable`` writes the
+      state, its code and reason, and leaves ``items`` and ``dropped`` as they
+      stand — as a standing Sorter reading outlives a failed re-ask. A verdict
+      (ready, not enough, no clear groups) replaces them.
+    * **What counts as a run:** one that asked the model or reached a
+      verdict. A pass that could not ask at all (no time, no model, the
+      breaker) is recorded with its code and counted as nothing — and leaves
+      a forced build still waiting for its run.
+    * ``answered_at`` / ``dismissed_at`` / ``suggest_left`` are hers and the
+      panel's: never named here, so the merge never touches them."""
+    record = profiler.to_profile(result, at=now)
+    failed = isinstance(result, profiler.Unavailable)
+    counted = not failed or bool(result.calls)
+    if failed:
+        record.pop("items", None)
+        record.pop("dropped", None)
+    record["runs"] = {"day": _profile_day(now), "count": _profile_runs(previous, now) + (1 if counted else 0)}
+    if counted:
+        record["build_forced_at"] = None
+    else:
+        record["build_forced_at"] = _iso(now) if forced else (previous.get("build_forced_at") or None)
+    return record
+
+
+def _profile_outcome(record: dict) -> str:
+    """A record as one code for the log: ``ready``, ``not_enough:<reason
+    code>`` or ``unavailable:<code>``."""
+    state = str(record.get("state") or "")
+    detail = record.get("code") if state == profiler.STATE_UNAVAILABLE else record.get("reason_code")
+    return f"{state}:{detail}" if detail else state
+
+
+def _profile_pass(
+    user_id: str, doc: dict, work: _Work, *, progress: dict, now: datetime, deadline: float,
+) -> None:
+    """The Profiler's pass of one fire — after the views and the plan, before
+    the persist — for a user ``INBOX_PROFILE`` covers. At most one run.
+
+    **When.** All of: a run is due by the record as this fire leaves it
+    (:func:`_profile_hold` on ``progress``); no derived-calls cool-off
+    started on this very fire; this fire's build ran, so there is something
+    to profile from (``work.profile_inputs`` — nothing is read here); and at
+    least :data:`PROFILE_MIN_LEFT_SECONDS` of the user's share is left.
+
+    **Time.** The input is built and every call must END before the share's
+    end less :data:`PROFILE_PERSIST_RESERVE_SECONDS`, and within
+    :data:`PROFILE_STAGE_SECONDS` of the pass's start; a call that cannot is
+    not made (``profile.py``). So the pass can never run past this user's
+    share, and never takes more than the stage whatever the share.
+
+    **What it writes.** The result under ``profile`` (:func:`_profile_record`)
+    — at once, on its own, and again with the fire's record: an answer that
+    was paid for must be on the record even if the persist fails, or the next
+    fire would buy it again. A refused account also starts this user's
+    derived-calls cool-off, exactly as for the Sorter and the plan; the
+    global model breaker is never touched. Nothing else is written anywhere:
+    no sheet, no tab, no route.
+
+    **Containment.** A defect in DECIDING is logged and writes nothing — it
+    must never replace a proposal with an error. A defect in the run is
+    logged and recorded as ``unavailable`` / :data:`PROFILE_INTERNAL_ERROR`,
+    not worth retrying today, and counted as a run. Either way the fire goes
+    on to record the mail. Logs carry codes and counts only."""
+    if not work.profiling:
+        return
+    forced = work.profile_forced
+    try:
+        hold = _profile_hold(progress, now)
+        if hold is None and work.derived is not None:
+            hold = PROFILE_HOLD_COOLING
+        if hold is None and work.profile_inputs is None:
+            hold = PROFILE_HOLD_NO_BUILD
+        if hold is None and _profile_seconds_left(deadline) < PROFILE_MIN_LEFT_SECONDS:
+            hold = PROFILE_HOLD_NO_TIME
+        previous = _profile_stored(doc)
+    except Exception as exc:  # noqa: BLE001 — derived data: a defect here must not stop the mail
+        _profile_trace("deciding whether to run the Profiler", user_id, exc)
+        return
+    if hold is not None:
+        if forced:
+            # A read was added for a run that was not made: no other is
+            # forced until a run has been made (:func:`_profile_forces`).
+            work.profile = {"build_forced_at": _iso(now)}
+            logger.info(
+                "a12 profile: user=%s outcome=waiting:%s tabs=0 runs=%d forced=1",
+                user_label(user_id), hold, _profile_runs(previous, now),
+            )
+        return
+
+    started = time.monotonic()
+    result = None
+    try:
+        until = min(deadline - PROFILE_PERSIST_RESERVE_SECONDS, started + PROFILE_STAGE_SECONDS)
+        rows, thread_ids, markers, processes = work.profile_inputs
+        data = profiler.build_input(
+            rows, connected_address=work.address, thread_ids=thread_ids, sent_markers=markers,
+            open_processes=processes, now=now,
+        )
+        result = profiler.propose(data, until=until, now=now)
+        record = _profile_record(previous, result, now, forced=forced)
+    except Exception as exc:  # noqa: BLE001 — derived data: a defect here must not stop the mail
+        _profile_trace("the Profiler pass", user_id, exc)
+        # Made here, of constants: the defect may be in the very code that
+        # makes a record. It names no ``items``, so a proposal stands.
+        record = {
+            "state": profiler.STATE_UNAVAILABLE, "at": _iso(now), "code": PROFILE_INTERNAL_ERROR,
+            "reason_code": profiler.REASON_ERROR, "reason": PROFILE_INTERNAL_REASON, "retry": False,
+            "seen": None, "build_forced_at": None,
+            "runs": {"day": _profile_day(now), "count": _profile_runs(previous, now) + 1},
+        }
+    work.profile = record
+    if result is not None and _account_refused(result):
+        # Decision A: a refused account on the Profiler's call cools this
+        # user's derived calls off. It never opens the model breaker and
+        # never stops the cron for the users after this one.
+        _start_derived_cooloff(user_id, work, now, by="profile")
+    try:
+        firestore_repo.save_inbox_connection(user_id, {"profile": record})
+    except Exception as exc:  # noqa: BLE001 — bookkeeping; the fire's persist writes it again
+        _profile_trace("recording the Profiler's result at once", user_id, exc)
+    items = record.get("items")
+    logger.info(
+        "a12 profile: user=%s outcome=%s tabs=%d runs=%d forced=%d seconds=%.1f",
+        user_label(user_id), _profile_outcome(record), len(items) if isinstance(items, list) else 0,
+        record["runs"]["count"], int(forced), time.monotonic() - started,
+    )
+
+
+def _profile_status(user_id: str, doc: dict) -> dict:
+    """``profile`` for the panel, as the S5 API contract fixes it
+    (``s5-api-contract.md``): ``{state, reason_code, seen, need, at, tabs}``,
+    every key present for every caller, and nothing of a user the switch
+    does not cover.
+
+    ``state``: ``off`` (not on for the caller — also for a stored state this
+    code does not know: say nothing) · ``waiting`` (nothing to show yet and
+    her mail is still being read) · ``requested`` (a run is due; also after
+    every connect, once the read is done) · ``ready`` · ``not_enough`` ·
+    ``unavailable``. ``seen`` is ``{conversations, days}`` and ``need`` the
+    two minimums. ``tabs`` are the stored proposal reduced to ``key``,
+    ``name``, ``about`` and ``conversations``, and only while it is
+    ``ready``. The example subjects (third-party subject lines) and the
+    routing signals stay in the store: examples are served by their own
+    endpoint, with its own review."""
+    out: dict = {"state": PROFILE_OFF, "reason_code": None, "seen": None, "need": None, "at": None, "tabs": []}
+    try:
+        if not _profile_covers(user_id):
+            return out
+        record = _profile_stored(doc)
+        state = str(record.get("state") or "")
+        known = ("", PROFILE_REQUESTED, profiler.STATE_READY, profiler.STATE_NOT_ENOUGH, profiler.STATE_UNAVAILABLE)
+        if state not in known:
+            return out  # a later slice's state: this code says nothing about it
+        out["need"] = {"conversations": profiler.MIN_CONVERSATIONS, "days": profiler.MIN_ACTIVE_DAYS}
+        if state in ("", PROFILE_REQUESTED):
+            reading = (doc.get("backfill") or {}).get("state") != BACKFILL_DONE or _worktree_backfilling(doc)
+            out["state"] = PROFILE_WAITING if reading else PROFILE_REQUESTED
+            return out
+        out["state"] = state
+        out["reason_code"] = str(record.get("reason_code") or "") or None
+        at = record.get("at")
+        out["at"] = at if isinstance(at, str) and at else None
+        seen, need = record.get("seen"), record.get("need")
+        if isinstance(seen, dict):
+            out["seen"] = {name: _count(seen.get(name)) or 0 for name in ("conversations", "days")}
+        if isinstance(need, dict) and all(_count(need.get(name)) for name in ("conversations", "days")):
+            out["need"] = {name: need[name] for name in ("conversations", "days")}
+        items = record.get("items")
+        if state == profiler.STATE_READY and isinstance(items, list):
+            out["tabs"] = [
+                {"key": str(item.get("key") or ""), "name": str(item.get("name") or ""),
+                 "about": str(item.get("about") or ""), "conversations": _count(item.get("conversations")) or 0}
+                for item in items if isinstance(item, dict) and item.get("key") and item.get("name")
+            ]
+    except Exception as exc:  # noqa: BLE001 — the panel must render whatever a record holds
+        _profile_trace("reading the Profiler's status", user_id, exc)
+    return out
+
+
 def revoked_connections(now: datetime | None = None) -> tuple[int, int, list[str]]:
     """``(how many, whole hours the oldest has been revoked, their log
     labels oldest first)`` for connections whose Gmail grant has been revoked
@@ -3018,6 +3484,11 @@ def _build_worktree(
     # A Worktree of hers was never read for the plan, which stands on the mail
     # alone: it is handed exactly what it would have read for itself.
     work.plan_inputs = (list(tree.all_open), rows, dict(thread_ids)) if own else ([], rows, {})
+    if work.profiling:
+        # By reference, no copy and no call: the Profiler reads what this
+        # build read — whoever the Worktree tab belongs to, since no tab of
+        # hers is read for it — and nothing after this line changes them.
+        work.profile_inputs = (rows, thread_ids, list(markers.values()), tree.all_open)
     # Built while rows were still waiting for their thread id, or her replies
     # to be found and dated.
     partial = _worktree_backfilling(

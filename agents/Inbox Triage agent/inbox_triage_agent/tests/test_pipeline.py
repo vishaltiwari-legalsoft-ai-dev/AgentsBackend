@@ -1117,6 +1117,8 @@ def test_status_for_a_user_who_never_connected_is_enabled_with_nulls(store, shee
                    "waiting": 0, "calls": 0, "sorted": 0, "gated": 0, "left": 0, "deferred": 0,
                    "stored": 0, "dropped": 0, "act": 0, "long": 0, "optional": 0, "unsorted": 0,
                    "would_leave_act": 0},
+        # S3: the Profiler's stored proposal; off for everyone until INBOX_PROFILE.
+        "profile": {"state": "off", "reason_code": None, "seen": None, "need": None, "at": None, "tabs": []},
         "rows_24h": 0, "needs_review": 0, "generated_at": NOW.isoformat(),
     }
 
@@ -9124,3 +9126,794 @@ def test_a_damaged_route_shard_does_not_freeze_the_tabs(applied, focused, sheet)
     assert "Notary booking" in sheet.focus_column(FOCUS_ID, "Conversation")
     assert _routes(focused)["t-b"]["w"] == "later", "and what was on it is read again and stored as a map"
     assert "Q3 hiring plan" in sheet.focus_column(LONG_ID, "Conversation")
+
+
+# --------------------------------------------------------------------------- #
+# Slice S3 wired in — the Profiler, in SHADOW. One switch, off in code:
+# INBOX_PROFILE (off | users:<prefixes> | on). For a user it covers, once the
+# 90-day read and both walks are done, a fire with time to spare works out
+# the kinds of work she does from what its build already holds and stores a
+# proposal of work tabs under ``profile`` on her connection document. Nothing
+# is shown to her and no tab is made. The model here is a fake at
+# ``profile.build_llm`` — the real ``build_input`` / ``propose`` / ``validate``
+# run, so what leaves the pipeline is what the Profiler is really given.
+# --------------------------------------------------------------------------- #
+
+from inbox_triage_agent import profile  # noqa: E402
+
+VENDOR = '"Vik Patel" <vik@vendorx.example>'
+PROFILE_LOGS = "agentos.inbox"
+SEPT_18 = "2026-09-18"
+
+
+class FakeProfilerModel:
+    """The Profiler's model, scripted. It reads the lines it was sent and
+    proposes one tab per entry of ``kinds`` (name -> a word), citing every
+    listed conversation whose subject carries the word — or answers with
+    ``reply`` as it stands, or raises ``error``."""
+
+    def __init__(self):
+        self.prompts: list[str] = []
+        self.kinds: dict[str, str] = {"Zebra orders": "zebra"}
+        self.reply: str | None = None
+        self.error: Exception | None = None
+
+    def invoke(self, conversation, **_kwargs):
+        user = conversation[1].content
+        self.prompts.append(user)
+        if self.error is not None:
+            raise self.error
+        content = self.reply
+        if content is None:
+            lines = [line.split("|") for line in user.splitlines() if re.match(r"t\d{3}\|", line)]
+            content = json.dumps({"tabs": [
+                {"name": name, "about": f"Mail about {word}", "keywords": [word], "domains": [],
+                 "conversations": [fields[0] for fields in lines if word in fields[1].lower()]}
+                for name, word in self.kinds.items()
+            ]})
+        return type("R", (), {"content": content, "usage_metadata": {"input_tokens": 2100, "output_tokens": 90}})()
+
+
+def _work_mailbox(store: FakeStore, sheet: FakeSheet, *, zebra: int = 6, filler: int = 60) -> list[str]:
+    """A mailbox with one real kind of work in it — ``zebra`` orders from one
+    vendor over four weeks, the first two answered by her — among ``filler``
+    one-off requests from as many senders. Returns the zebra thread ids."""
+    threads = []
+    for i in range(zebra):
+        threads.append(_seed(store, sheet, f"z{i}", days_ago=2 + 5 * i, sender=VENDOR, subject=f"Zebra order {i}",
+                             summary="Vik asks her to confirm an order.", action="Confirm the order."))
+        if i < 2:
+            _she_replied(store, f"z{i}-sent", f"t-z{i}", days_ago=1.5 + 5 * i)
+    for i in range(filler):
+        _seed(store, sheet, f"k{i:02d}", days_ago=1 + i % 20, sender=f'"P{i}" <p{i}@one{i}.example>',
+              subject=f"Kx{i:03d} qv{i * 7 % 97:02d}", summary="A one-off question.", action="Answer it.")
+    return threads
+
+
+def _built_five_minutes_before(doc: dict, at: datetime = NOW) -> None:
+    """The record of a Worktree the last fire built: with no new mail the fire
+    at ``at`` builds — and reads the Inbox tab — only if something asks it to."""
+    doc["worktree"] = {"state": "ours", "at": (at - timedelta(minutes=5)).isoformat(), "hash": "-", "rows": 0,
+                       "total": 0, "untagged": 0, "tab": None, "partial": False, "error": None}
+
+
+@pytest.fixture()
+def profiling(connected, sheet, monkeypatch) -> FakeProfilerModel:
+    """INBOX_PROFILE on and every other new switch off; the 90-day read and
+    both walks done; a Worktree built five minutes ago; the Profiler's model
+    a fake."""
+    monkeypatch.setenv("INBOX_PROFILE", "on")
+    for name in ("INBOX_FOCUS_TABS", "INBOX_SORTER", "INBOX_SORTER_APPLY"):
+        monkeypatch.delenv(name, raising=False)
+    doc = connected.connections[UID]
+    doc["backfill"]["state"] = "done"
+    _done_backfills(doc)
+    _built_five_minutes_before(doc)
+    fake = FakeProfilerModel()
+    monkeypatch.setattr(profile, "build_llm", lambda **_kwargs: fake)
+    return fake
+
+
+def _reads(sheet: FakeSheet) -> int:
+    return sheet.events.count("read_inbox")
+
+
+def _idle_fire(store: FakeStore, at: datetime, **kwargs):
+    """A fire with no new mail, over a Worktree built five minutes before it."""
+    _built_five_minutes_before(store.connections[UID], at)
+    return pipeline.fire(UID, email=EMAIL, now=at, **kwargs)
+
+
+@pytest.mark.parametrize("value,covered", [
+    (None, ()), ("off", ()), ("", ()), ("on", ("aaaaaaaaaaaa-canary", "bbbbbbbbbbbb-other")),
+    ("users:aaaaaaaaaaaa", ("aaaaaaaaaaaa-canary",)), ("users:short", ()), ("yes", ()),
+    ("ON ", ("aaaaaaaaaaaa-canary", "bbbbbbbbbbbb-other")),
+])
+def test_inbox_profile_is_off_on_or_a_list_of_users_and_fails_closed(monkeypatch, value, covered):
+    monkeypatch.delenv("INBOX_PROFILE", raising=False)
+    if value is not None:
+        monkeypatch.setenv("INBOX_PROFILE", value)
+    users = ("aaaaaaaaaaaa-canary", "bbbbbbbbbbbb-other")
+    assert tuple(user for user in users if pipeline._profile_covers(user)) == covered
+    assert pipeline.PROFILE_SWITCH == "INBOX_PROFILE"
+
+
+def test_with_inbox_profile_off_nothing_of_the_profiler_runs_and_nothing_is_stored_or_deleted(
+    profiling, connected, mailbox, sheet, monkeypatch,
+):
+    monkeypatch.delenv("INBOX_PROFILE")
+    for name in ("build_input", "propose", "to_profile", "build_llm"):
+        monkeypatch.setattr(profile, name, lambda *a, _name=name, **k: pytest.fail(f"profile.{_name} with the switch off"))
+    monkeypatch.setattr(pipeline, "_profile_hold", lambda *a, **k: pytest.fail("the trigger rules were read"))
+    _work_mailbox(connected, sheet)
+    stood = {"state": "requested", "at": NOW.isoformat(), "items": [{"key": "k1", "name": "Old", "conversations": 9}],
+             "runs": {"day": SEPT_18, "count": 1}}     # it was on once, and a run is even asked for
+    connected.connections[UID]["profile"] = copy.deepcopy(stood)
+
+    idle = pipeline.fire(UID, email=EMAIL, now=NOW)
+    assert idle.ok and _reads(sheet) == 0, "no build is forced: an idle fire reads nothing of the sheet"
+    _asks(mailbox, "new")
+    busy = pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5))
+    assert busy.ok and busy.new_rows == 1 and _reads(sheet) == 1
+
+    assert connected.connections[UID]["profile"] == stood, "nothing written, nothing deleted"
+    assert not any("profile" in event for event in connected.events if event.startswith("save:"))
+    assert profiling.prompts == []
+    assert pipeline.status_payload(UID, now=NOW)["profile"] == {
+        "state": "off", "reason_code": None, "seen": None, "need": None, "at": None, "tabs": []}
+
+
+def test_shadow_a_covered_user_gets_a_proposal_stored_and_nothing_is_shown_or_made(
+    profiling, connected, sheet, caplog,
+):
+    threads = _work_mailbox(connected, sheet)
+    with caplog.at_level("INFO", logger=PROFILE_LOGS):
+        report = pipeline.fire(UID, email=EMAIL, now=NOW)
+
+    assert report.ok and report.error is None
+    (prompt,) = profiling.prompts
+    assert _reads(sheet) == 1, "the one read of the Inbox tab the build makes — none of the Profiler's own"
+    lines = [line for line in prompt.splitlines() if re.match(r"t\d{3}\|", line)]
+    assert len(lines) == 66 and sum("Zebra order" in line for line in lines) == 6
+    assert lines[0].split("|")[1].startswith("Zebra order") and lines[0].split("|")[6] == "y", \
+        "the conversations she answered come first: her sent markers reached the Profiler"
+    for private in (*threads, "vik@vendorx.example", "her@firm.com", "z0-sent"):
+        assert private not in prompt, "no thread id, message id or address leaves"
+
+    stored = connected.connections[UID]["profile"]
+    assert set(stored) == {"v", "at", "state", "reason_code", "reason", "code", "retry", "seen", "need", "items",
+                           "dropped", "runs", "build_forced_at"}
+    assert (stored["state"], stored["reason_code"], stored["code"], stored["at"]) == ("ready", None, None, NOW.isoformat())
+    assert stored["runs"] == {"day": SEPT_18, "count": 1} and stored["build_forced_at"] is None
+    assert stored["seen"]["conversations"] == 66 and stored["need"] == {"conversations": 60, "days": 14}
+    (tab,) = stored["items"]
+    assert set(tab) == {"key", "name", "about", "conversations", "sample_subjects", "evidence", "signals"}
+    assert (tab["name"], tab["about"], tab["conversations"]) == ("Zebra orders", "Mail about zebra", 6)
+    assert 1 <= len(tab["sample_subjects"]) <= 3 and all(s.startswith("Zebra order ") for s in tab["sample_subjects"])
+    assert tab["signals"] == [{"kind": "keyword", "value": "zebra", "hit": 1.0, "precision": 1.0}]
+    text = json.dumps(stored)
+    for private in (*threads, "@", "vendorx", "Vik asks her", "z0"):
+        assert private not in text, "no thread id, no address, no summary in the stored profile"
+
+    # Shadow: the sheet got the Worktree's own write and nothing else; no tab was asked for or made.
+    assert [e for e in sheet.events if e.startswith("write")] == ["write_worktree"]
+    assert sheet.view_writes == [] and sheet.plan_writes == [] and sheet.checks == 0
+    assert "tabs" not in connected.connections[UID] and "focus" not in connected.connections[UID]
+
+    # The panel's payload: names and counts — no example subject, no signal.
+    status = pipeline.status_payload(UID, now=NOW)["profile"]
+    assert status == {
+        "state": "ready", "reason_code": None,
+        "seen": {"conversations": 66, "days": stored["seen"]["days"]},
+        "need": {"conversations": 60, "days": 14}, "at": NOW.isoformat(),
+        "tabs": [{"key": tab["key"], "name": "Zebra orders", "about": "Mail about zebra", "conversations": 6}],
+    }
+    assert "Zebra order " not in json.dumps(status) and "signals" not in json.dumps(status)
+
+    # Logs: codes and counts only.
+    assert f"a12 profile: user={user_label(UID)} outcome=ready tabs=1 runs=1 forced=1" in caplog.text
+    assert "a12 profile: status=ready tabs=1 proposed=1" in caplog.text
+    for private in ("Zebra", "Kx0", "Vik", "vendorx", *threads):
+        assert private not in caplog.text, "never a subject, a name, a domain or a thread id in a log line"
+
+    # Once there is a proposal nothing more is asked, and no read is added to any later fire.
+    for minutes in (5, 10):
+        assert _idle_fire(connected, NOW + timedelta(minutes=minutes)).ok
+    assert len(profiling.prompts) == 1 and _reads(sheet) == 1
+    assert connected.connections[UID]["profile"] == stored
+
+
+def test_the_profiler_run_adds_no_read_of_any_kind_to_a_fire_that_builds_anyway(profiling, connected, mailbox, sheet):
+    """The read-count pin. Two fires that each bring one new email, so each
+    builds whatever the switch says: the first with a profile already stored
+    (no run), the second with one wanted (a run). Same Firestore reads, the
+    same one read of the Inbox tab, the same Gmail calls — the run costs one
+    model call and the write of its own record."""
+    _work_mailbox(connected, sheet)
+    connected.connections[UID]["profile"] = {"state": "ready", "at": NOW.isoformat(), "items": []}
+    _asks(mailbox, "n1")
+    assert pipeline.fire(UID, email=EMAIL, now=NOW).ok        # also builds the thread index, once
+    _asks(mailbox, "n2")
+    marks = (connected.reads, _reads(sheet), len(mailbox.events))
+    assert pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5)).ok
+    assert profiling.prompts == []
+    without = (connected.reads - marks[0], _reads(sheet) - marks[1], len(mailbox.events) - marks[2])
+
+    connected.connections[UID]["profile"] = {"state": "requested"}
+    _asks(mailbox, "n3")
+    marks = (connected.reads, _reads(sheet), len(mailbox.events))
+    mark = len(connected.events)
+    assert pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=10)).ok
+    assert len(profiling.prompts) == 1
+    with_run = (connected.reads - marks[0], _reads(sheet) - marks[1], len(mailbox.events) - marks[2])
+
+    assert with_run == without, "Firestore reads, reads of the Inbox tab and Gmail calls: the same"
+    assert with_run[:2] == (firestore_repo.INBOX_THREAD_INDEX_SHARDS + 1, 1), \
+        "the thread index and the retry query, and the build's one read of the Inbox tab"
+    assert connected.route_reads == 0, "the routes are the Sorter's: not read"
+    saves = [event for event in connected.events[mark:] if event.startswith("save:")]
+    assert saves[0] == "save:profile", "the run's record is written at once, on its own ..."
+    assert len(saves) == 2 and "profile" in saves[1].split(":", 1)[1].split(","), "... and with the fire's record"
+    assert connected.connections[UID]["profile"]["state"] == "ready"
+
+
+def _ready_doc(**profile_fields) -> dict:
+    doc = _connected_doc()
+    doc["backfill"]["state"] = "done"
+    _done_backfills(doc)
+    if profile_fields:
+        doc["profile"] = profile_fields
+    return doc
+
+
+def _ago(**delta) -> str:
+    return (NOW - timedelta(**delta)).isoformat()
+
+
+@pytest.mark.parametrize("stored,hold", [
+    (None, None),                                                             # none stored yet
+    ({"answered_at": "2026-09-01T00:00:00+00:00"}, None),                     # only her answer: still none
+    ({"state": "requested"}, None),
+    ({"state": "ready", "at": _ago(days=40)}, "not_wanted"),                  # a proposal stands until asked again
+    ({"state": "not_enough", "at": _ago(days=6, hours=23)}, "not_wanted"),
+    ({"state": "not_enough", "at": _ago(days=7)}, None),                      # looked at again after seven days
+    ({"state": "not_enough", "at": "not a time"}, None),
+    ({"state": "unavailable", "retry": True, "at": _ago(minutes=5)}, None),   # a failure worth retrying
+    ({"state": "unavailable", "retry": False, "at": _ago(hours=23)}, "not_wanted"),
+    ({"state": "unavailable", "retry": False, "at": _ago(hours=24)}, None),
+    ({"state": "unavailable", "at": _ago(hours=1)}, "not_wanted"),            # no word on retrying: wait the day
+    ({"state": "confirmed"}, "not_wanted"),                                   # a state this code does not know
+    ({"state": "requested", "runs": {"day": SEPT_18, "count": 2}}, None),
+    ({"state": "requested", "runs": {"day": SEPT_18, "count": 3}}, "daily_cap"),
+    ({"state": "requested", "runs": {"day": "2026-09-17", "count": 3}}, None),  # yesterday's runs
+    ({"state": "requested", "runs": "three"}, None),
+])
+def test_a_profile_is_wanted_when_none_is_stored_one_is_requested_or_a_not_enough_is_a_week_old(stored, hold):
+    doc = _ready_doc(**(stored or {}))
+    assert pipeline._profile_hold(doc, NOW) == hold
+    assert pipeline.PROFILE_RUNS_PER_DAY == 3 and pipeline.PROFILE_NOT_ENOUGH_RETRY_SECONDS == 7 * 86400
+
+
+@pytest.mark.parametrize("change,hold", [
+    (lambda d: None, None),
+    (lambda d: d["backfill"].update(state="running"), "reading"),             # the 90-day read
+    (lambda d: d["thread_backfill"].update(state="running"), "reading"),      # thread ids still being found
+    (lambda d: d["sent_backfill"].update(state="running"), "reading"),        # her replies still being found
+    (lambda d: d["sent_backfill"].update(unstamped=4), "reading"),
+    (lambda d: d["sent_backfill"].update(walk=1), "reading"),                 # a sent walk of before
+    (lambda d: d.update(derived_calls={"cooloff_until": _ago(minutes=-5)}), "cooling_off"),
+    (lambda d: d.update(derived_calls={"cooloff_until": _ago(minutes=1)}), None),
+    (lambda d: d.update(profile="a string"), None),                           # nothing readable: none stored
+])
+def test_no_run_while_the_mail_is_still_being_read_or_derived_calls_cool_off(change, hold):
+    doc = _ready_doc()
+    change(doc)
+    assert pipeline._profile_hold(doc, NOW) == hold
+
+
+def test_a_run_needs_ninety_seconds_of_the_users_share_and_no_read_is_forced_for_one_that_could_not_be_made(
+    profiling, connected, mailbox, sheet,
+):
+    _work_mailbox(connected, sheet)
+    # 100s of share: under ninety plus the margin a forced build is given — nothing is read for it.
+    assert pipeline.fire(UID, email=EMAIL, now=NOW, budget_seconds=100).ok
+    assert _reads(sheet) == 0 and profiling.prompts == [] and "profile" not in connected.connections[UID]
+    assert pipeline.status_payload(UID, now=NOW)["profile"]["state"] == "requested", \
+        "due, and waiting for a fire with room"
+    # A fire that builds anyway (mail) with under ninety seconds: the read is the build's own, and no call is made.
+    _asks(mailbox, "n1")
+    assert pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=5), budget_seconds=80).ok
+    assert _reads(sheet) == 1 and profiling.prompts == [] and "profile" not in connected.connections[UID]
+    # And one with room.
+    mailbox.history_added = []
+    assert _idle_fire(connected, NOW + timedelta(minutes=10), budget_seconds=125).ok
+    assert _reads(sheet) == 2 and len(profiling.prompts) == 1
+    assert connected.connections[UID]["profile"]["state"] == "ready"
+    assert pipeline.PROFILE_MIN_LEFT_SECONDS == 90.0 and pipeline.PROFILE_FORCE_MARGIN_SECONDS == 30.0
+
+
+def test_a_forced_build_also_leaves_room_for_the_sorter_stage_it_sets_off(
+    profiling, connected, sheet, monkeypatch,
+):
+    """A build runs the Sorter stage (up to 45s) before the Profiler's turn.
+    Where the Sorter is on for the user, a build is forced only on a share
+    that has room for it as well: 90 + 30 + 45."""
+    _work_mailbox(connected, sheet)
+    assert pipeline._profile_force_needs(UID) == 120.0
+    monkeypatch.setenv("INBOX_SORTER", "on")
+    monkeypatch.setattr(sorter, "sort", lambda *a, **k: pytest.fail("no build, so no Sorter stage"))
+    assert pipeline._profile_force_needs(UID) == 120.0 + pipeline.SORTER_STAGE_SECONDS == 165.0
+    assert pipeline.fire(UID, email=EMAIL, now=NOW, budget_seconds=150).ok
+    assert _reads(sheet) == 0 and profiling.prompts == [] and "profile" not in connected.connections[UID], \
+        "150s is room for the run alone, not for the stage before it: nothing is read"
+
+
+def test_a_forced_read_that_led_to_no_run_is_not_made_again_until_a_run_has_been_made(
+    profiling, connected, mailbox, sheet, monkeypatch, caplog,
+):
+    """At most one read of the Inbox tab is ever added per run. Here the
+    forced build eats the fire (scripted: 200s left when the build is asked
+    for, 50s after it), so no call can be made."""
+    _work_mailbox(connected, sheet)
+    real = pipeline._profile_seconds_left
+    script = iter([200.0, 50.0])
+    monkeypatch.setattr(pipeline, "_profile_seconds_left", lambda deadline: next(script))
+    with caplog.at_level("INFO", logger=PROFILE_LOGS):
+        assert pipeline.fire(UID, email=EMAIL, now=NOW).ok
+    assert _reads(sheet) == 1 and profiling.prompts == []
+    assert connected.connections[UID]["profile"] == {"build_forced_at": NOW.isoformat()}, \
+        "no state: a profile is still 'none stored'"
+    assert f"a12 profile: user={user_label(UID)} outcome=waiting:no_time tabs=0 runs=0 forced=1" in caplog.text
+
+    monkeypatch.setattr(pipeline, "_profile_seconds_left", real)
+    for minutes in (5, 10, 15):
+        assert _idle_fire(connected, NOW + timedelta(minutes=minutes)).ok
+    assert _reads(sheet) == 1 and profiling.prompts == [], "roomy fires, and still no second forced read"
+
+    _asks(mailbox, "n1")   # a fire that builds anyway
+    assert pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=20)).ok
+    assert _reads(sheet) == 2 and len(profiling.prompts) == 1
+    stored = connected.connections[UID]["profile"]
+    assert stored["state"] == "ready" and stored["build_forced_at"] is None and stored["runs"]["count"] == 1
+
+
+def test_every_profiler_call_must_end_inside_the_users_share_less_the_persist_reserve_and_inside_its_stage(
+    profiling, connected, sheet, monkeypatch,
+):
+    _work_mailbox(connected, sheet)
+    seen: dict = {}
+    real = profile.propose
+
+    def spy(data, *, until=None, **kwargs):
+        seen.update(until=until, at=_clock.monotonic(), kwargs=dict(kwargs))
+        return real(data, until=until, **kwargs)
+
+    monkeypatch.setattr(profile, "propose", spy)
+    started = _clock.monotonic()
+    assert pipeline.fire(UID, email=EMAIL, now=NOW, budget_seconds=200).ok
+    assert seen["until"] <= started + 200 - pipeline.PROFILE_PERSIST_RESERVE_SECONDS + 2
+    assert seen["until"] - seen["at"] <= pipeline.PROFILE_STAGE_SECONDS, \
+        "a roomy fire still gives the pass only its stage"
+    assert seen["kwargs"] == {"now": NOW}, "a12's own model slot: no model is named by the pipeline"
+    # The numbers hang together: with ninety seconds left the first call always fits, at its full deadline.
+    assert pipeline.PROFILE_STAGE_SECONDS == \
+        pipeline.PROFILE_MIN_LEFT_SECONDS - pipeline.PROFILE_PERSIST_RESERVE_SECONDS == 75.0
+    first_call = min(profile.PROFILE_TIMEOUT_SECONDS, pipeline.PROFILE_STAGE_SECONDS - profile.PROFILE_BACKOFF_SECONDS)
+    assert first_call == profile.PROFILE_TIMEOUT_SECONDS == 60.0 >= profile.PROFILE_MIN_TRY_SECONDS
+
+
+def test_too_little_mail_is_said_with_real_numbers_and_no_model_is_asked(profiling, connected, sheet):
+    _work_mailbox(connected, sheet, zebra=6, filler=17)
+    assert pipeline.fire(UID, email=EMAIL, now=NOW).ok
+    assert profiling.prompts == [], "the minimum is checked in code, before any call"
+    stored = connected.connections[UID]["profile"]
+    assert (stored["state"], stored["reason_code"], stored["items"]) == ("not_enough", "few_conversations", [])
+    assert stored["seen"]["conversations"] == 23 and stored["runs"] == {"day": SEPT_18, "count": 1}
+    status = pipeline.status_payload(UID, now=NOW)["profile"]
+    assert (status["state"], status["reason_code"], status["tabs"]) == ("not_enough", "few_conversations", [])
+    assert status["seen"]["conversations"] == 23 and status["need"] == {"conversations": 60, "days": 14}
+
+    # Not looked at again for a week — no read forced, nothing asked — and then it is.
+    for days in (1, 6):
+        assert _idle_fire(connected, NOW + timedelta(days=days)).ok
+    assert _reads(sheet) == 1
+    assert _idle_fire(connected, NOW + timedelta(days=7)).ok
+    assert _reads(sheet) == 2 and connected.connections[UID]["profile"]["at"] == (NOW + timedelta(days=7)).isoformat()
+
+
+def test_a_tab_the_mail_does_not_support_is_never_stored_and_no_clear_groups_is_its_own_reason(
+    profiling, connected, sheet,
+):
+    """The agent proposes; it never invents. The model names a kind for four
+    conversations and one for a word no subject carries: code drops both."""
+    _work_mailbox(connected, sheet, zebra=4)
+    profiling.kinds = {"Zebra orders": "zebra", "Unicorn deals": "unicorn"}
+    assert pipeline.fire(UID, email=EMAIL, now=NOW).ok
+    assert len(profiling.prompts) == 1
+    stored = connected.connections[UID]["profile"]
+    assert (stored["state"], stored["reason_code"], stored["items"]) == ("not_enough", "no_clear_groups", [])
+    assert stored["dropped"] == [{"code": "few_conversations", "n": 2}]
+    status = pipeline.status_payload(UID, now=NOW)["profile"]
+    assert (status["state"], status["reason_code"], status["tabs"]) == ("not_enough", "no_clear_groups", [])
+
+
+def test_a_refused_account_on_the_profilers_call_cools_this_users_derived_calls_off_and_pauses_nobodys_mail(
+    profiling, connected, mailbox, sheet,
+):
+    """Decision A. A Profiler call is the biggest request a12 makes; a
+    401/402/403 on it stops THIS user's derived calls for fifteen minutes.
+    The global breaker stays closed, the cron goes on, the mail is recorded."""
+    _work_mailbox(connected, sheet)
+    _asks(mailbox, "new")
+    profiling.error = _provider_error(402)
+
+    report = pipeline.fire(UID, email=EMAIL, now=NOW)
+
+    assert report.ok and report.model_refused is False and report.new_rows == 1
+    assert f"{UID}__new" in connected.messages and connected.connections[UID]["last_poll"]["ok"] is True
+    assert "breaker:open" not in connected.events and connected.model_breaker is None
+    assert pipeline.model_gate(NOW + timedelta(minutes=5)).open is False
+    assert connected.connections[UID]["derived_calls"] == {
+        "cooloff_until": (NOW + timedelta(minutes=15)).isoformat(), "since": NOW.isoformat(), "by": "profile"}
+    stored = connected.connections[UID]["profile"]
+    assert (stored["state"], stored["code"], stored["reason_code"], stored["retry"]) == (
+        "unavailable", "account_refused", "model_paused", True)
+    assert stored["runs"] == {"day": SEPT_18, "count": 1} and len(profiling.prompts) == 1
+    assert pipeline.status_payload(UID, now=NOW)["profile"]["state"] == "unavailable"
+
+    # While it runs nothing is asked and no read is forced.
+    profiling.error = None
+    mailbox.history_added = []
+    for minutes in (5, 10):
+        before = _reads(sheet)
+        assert _idle_fire(connected, NOW + timedelta(minutes=minutes)).ok
+        assert _reads(sheet) == before and len(profiling.prompts) == 1
+    assert pipeline._derived_cooling(connected.connections[UID], NOW + timedelta(minutes=14)) is not None
+    # Fifteen minutes on it is over: asked again, and this time answered.
+    assert _idle_fire(connected, NOW + timedelta(minutes=15)).ok
+    stored = connected.connections[UID]["profile"]
+    assert len(profiling.prompts) == 2 and stored["state"] == "ready" and stored["code"] is None
+    assert stored["runs"] == {"day": SEPT_18, "count": 2}
+
+
+def test_a_cool_off_another_derived_call_started_on_this_very_fire_stops_the_profiler_too(monkeypatch):
+    monkeypatch.setattr(profile, "propose", lambda *a, **k: pytest.fail("a Profiler call while derived calls cool off"))
+    monkeypatch.setattr(profile, "build_input", lambda *a, **k: pytest.fail("the input was built for a run not made"))
+    work = pipeline._Work(user_id=UID, gmail=None, llm=None, deadline=_clock.monotonic() + 500)
+    work.profiling, work.profile_inputs = True, ([], {}, [], [])
+    work.derived = {"cooloff_until": (NOW + timedelta(minutes=15)).isoformat(), "since": NOW.isoformat(), "by": "sorter"}
+    doc = _ready_doc()
+    assert pipeline._profile_hold(doc, NOW) is None, "by the record alone a run would be due"
+    pipeline._profile_pass(UID, doc, work, progress=doc, now=NOW, deadline=_clock.monotonic() + 500)
+    assert work.profile is None
+
+
+def test_three_runs_a_day_and_each_failure_is_recorded_with_its_code_and_tried_again(
+    profiling, connected, sheet,
+):
+    _work_mailbox(connected, sheet)
+    request = httpx2.Request("POST", "https://openrouter.ai/api/v1/chat/completions")
+    profiling.error = openai.APITimeoutError(request=request)
+    for run in (1, 2, 3):
+        at = NOW + timedelta(minutes=5 * (run - 1))
+        assert _idle_fire(connected, at).ok
+        stored = connected.connections[UID]["profile"]
+        assert (stored["state"], stored["code"], stored["reason_code"], stored["retry"]) == (
+            "unavailable", "timeout", "error", True)
+        assert stored["runs"] == {"day": SEPT_18, "count": run} and stored["at"] == at.isoformat()
+    assert len(profiling.prompts) == 3 and _reads(sheet) == 3, "one forced read for each run, never more"
+    assert "derived_calls" not in connected.connections[UID], "a timeout is not the account: no cool-off"
+
+    # The fourth today is not made, and nothing is read for it ...
+    profiling.error = None
+    assert _idle_fire(connected, NOW + timedelta(minutes=15)).ok
+    assert len(profiling.prompts) == 3 and _reads(sheet) == 3
+    # ... and tomorrow's first is.
+    assert _idle_fire(connected, NOW + timedelta(days=1)).ok
+    stored = connected.connections[UID]["profile"]
+    assert len(profiling.prompts) == 4 and stored["state"] == "ready"
+    assert stored["runs"] == {"day": "2026-09-19", "count": 1}
+
+
+def test_a_pass_that_could_not_ask_the_model_at_all_is_recorded_with_its_code_and_is_not_one_of_the_three(
+    profiling, connected, mailbox, sheet, monkeypatch,
+):
+    """No model could be built (the code is ``no_model``; the same goes for
+    no time left once the input was made, and for the breaker). Nothing was
+    asked, so nothing is counted against the day — and the build that was
+    forced for it is still waiting for its run, so no other is forced."""
+    _work_mailbox(connected, sheet)
+
+    def no_model(**_kwargs):
+        raise ModelUnavailable("OPENROUTER_API_KEY is not set")
+
+    monkeypatch.setattr(profile, "build_llm", no_model)
+    assert pipeline.fire(UID, email=EMAIL, now=NOW).ok
+    stored = connected.connections[UID]["profile"]
+    assert (stored["state"], stored["code"], stored["reason_code"], stored["retry"]) == (
+        "unavailable", "no_model", "error", True)
+    assert stored["runs"] == {"day": SEPT_18, "count": 0}, "nothing was asked: not a run"
+    assert stored["build_forced_at"] == NOW.isoformat() and _reads(sheet) == 1
+    for minutes in (5, 10, 15, 20):
+        assert _idle_fire(connected, NOW + timedelta(minutes=minutes)).ok
+    assert _reads(sheet) == 1, "four more fires, and no second forced read"
+    assert connected.connections[UID]["profile"]["runs"]["count"] == 0
+
+    # A fire that builds for its own reasons tries again; with a model, that is today's FIRST run.
+    monkeypatch.setattr(profile, "build_llm", lambda **_kwargs: profiling)
+    _asks(mailbox, "n1")
+    assert pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=25)).ok
+    stored = connected.connections[UID]["profile"]
+    assert stored["state"] == "ready" and stored["runs"] == {"day": SEPT_18, "count": 1}
+    assert stored["build_forced_at"] is None and _reads(sheet) == 2
+
+
+def test_a_failed_run_never_erases_the_proposal_that_stood_nor_what_she_answered(profiling, connected, sheet):
+    """Asked again (``requested`` — the next slice's button) while a proposal
+    stands: a run that fails changes the state and its reason, and nothing
+    else. A run that succeeds replaces the proposal; her answers are hers."""
+    _work_mailbox(connected, sheet)
+    stood = [{"key": "k1", "name": "Hiring", "about": "Candidates", "conversations": 42,
+              "sample_subjects": ["Interview on Friday"], "evidence": "signal", "signals": []}]
+    connected.connections[UID]["profile"] = {
+        "state": "requested", "at": _ago(days=30), "items": copy.deepcopy(stood),
+        "dropped": [{"code": "overlap", "n": 1}], "answered_at": "2026-08-20T10:00:00+00:00",
+        "dismissed_at": None, "suggest_left": 2,
+    }
+    profiling.error = _provider_error(503)
+    assert pipeline.fire(UID, email=EMAIL, now=NOW).ok
+    stored = connected.connections[UID]["profile"]
+    assert (stored["state"], stored["code"], stored["at"]) == ("unavailable", "provider_error", NOW.isoformat())
+    assert stored["items"] == stood and stored["dropped"] == [{"code": "overlap", "n": 1}]
+    assert (stored["answered_at"], stored["dismissed_at"], stored["suggest_left"]) == (
+        "2026-08-20T10:00:00+00:00", None, 2)
+    assert pipeline.status_payload(UID, now=NOW)["profile"]["tabs"] == [], "nothing is shown as ready while it is not"
+
+    profiling.error = None
+    assert _idle_fire(connected, NOW + timedelta(minutes=5)).ok
+    stored = connected.connections[UID]["profile"]
+    assert stored["state"] == "ready" and [item["name"] for item in stored["items"]] == ["Zebra orders"]
+    assert stored["dropped"] == [] and stored["code"] is None
+    assert (stored["answered_at"], stored["dismissed_at"], stored["suggest_left"]) == (
+        "2026-08-20T10:00:00+00:00", None, 2)
+
+
+#: Mail text, as a defect's exception might carry it. Raised from a variable:
+#: a trace shows the SOURCE line of each frame, which must not hold it either.
+_LEAK = "Zebra order 3 from vik@vendorx.example could not be read"
+
+
+def _leaky(*_args, **_kwargs):
+    raise RuntimeError(_LEAK)
+
+
+@pytest.mark.parametrize("target,name,recorded", [
+    ("profile", "build_input", True), ("profile", "propose", True), ("profile", "to_profile", True),
+    ("pipeline", "_profile_record", True),
+    ("pipeline", "_profile_hold", False), ("pipeline", "_profile_seconds_left", False),
+    ("pipeline", "_profile_stored", False),
+])
+def test_no_defect_anywhere_in_the_profiler_pass_can_stop_the_mail_or_the_views_and_none_leaks_a_subject(
+    profiling, connected, mailbox, sheet, monkeypatch, caplog, target, name, recorded,
+):
+    _work_mailbox(connected, sheet)
+    _asks(mailbox, "new")
+    monkeypatch.setattr({"profile": profile, "pipeline": pipeline}[target], name, _leaky)
+
+    with caplog.at_level("INFO", logger=PROFILE_LOGS):
+        report = pipeline.fire(UID, email=EMAIL, now=NOW)
+
+    assert report.ok and report.new_rows == 1 and report.error is None
+    assert f"{UID}__new" in connected.messages and connected.connections[UID]["last_poll"]["ok"] is True
+    assert len(sheet.worktree) == 67 and "Zebra order 0" in sheet.worktree_column("Process"), \
+        "the Worktree is written whatever the Profiler pass did"
+    stored = connected.connections[UID].get("profile")
+    if recorded:
+        assert (stored["state"], stored["code"], stored["reason_code"], stored["retry"]) == (
+            "unavailable", "internal_error", "error", False)
+        assert stored["runs"] == {"day": SEPT_18, "count": 1}, "a run that broke is a run: three a day, no more"
+        assert pipeline._profile_hold(connected.connections[UID], NOW + timedelta(hours=23)) == "not_wanted"
+        assert pipeline._profile_hold(connected.connections[UID], NOW + timedelta(hours=24)) is None, \
+            "it breaks once a day, loudly — not on every fire"
+    else:
+        assert stored is None, "a defect in DECIDING writes nothing: it must never replace a proposal"
+    assert "RuntimeError" in caplog.text and "internal error" in caplog.text
+    for private in ("Zebra", "vik@", "vendorx"):
+        assert private not in caplog.text, "an exception's words can carry mail text: the trace is logged without them"
+
+
+def test_a_worktree_of_hers_with_no_focus_tab_is_never_read_for_the_profiler(profiling, connected, sheet):
+    """No build is made for such a user today (nothing of hers is read), so
+    there is nothing to profile from and nothing is forced."""
+    _work_mailbox(connected, sheet)
+    connected.connections[UID]["sheet"]["worktree"] = "claimed"
+    for minutes in (0, 5):
+        assert pipeline.fire(UID, email=EMAIL, now=NOW + timedelta(minutes=minutes)).ok
+    assert _reads(sheet) == 0 and profiling.prompts == []
+    assert "profile" not in connected.connections[UID]
+
+
+def test_status_carries_profile_for_every_caller_and_says_what_a_covered_user_is_waiting_for(profiling, connected):
+    """The S5 API contract's ``profile`` block (s5-api-contract.md): the same
+    six keys for every caller, ``state`` one of its words, ``seen`` and
+    ``need`` as ``{conversations, days}``, ``tabs`` as key/name/about/count."""
+    doc = connected.connections[UID]
+    doc["backfill"]["state"] = "running"
+    waiting = pipeline.status_payload(UID, now=NOW)["profile"]
+    assert waiting == {"state": "waiting", "reason_code": None, "seen": None,
+                       "need": {"conversations": 60, "days": 14}, "at": None, "tabs": []}
+    doc["backfill"]["state"] = "done"
+    assert pipeline.status_payload(UID, now=NOW)["profile"]["state"] == "requested"
+    never = pipeline.status_payload("nobody-yet-000000", now=NOW)["profile"]
+    assert never["state"] == "waiting" and never["tabs"] == []
+    contract_states = {"off", "waiting", "requested", "reading", "ready", "not_enough", "unavailable"}
+    for stored in (None, {"state": "requested"}, {"state": "ready", "at": NOW.isoformat(), "items": []},
+                   {"state": "not_enough", "reason_code": "few_conversations",
+                    "seen": {"conversations": 23, "days": 9, "span_days": 30, "newsletters": 4, "shown": 23, "gated": 0}},
+                   {"state": "unavailable", "reason_code": "model_paused", "code": "account_refused"},
+                   {"state": "confirmed"}, {"state": 7}):
+        doc.pop("profile", None)
+        if stored is not None:
+            doc["profile"] = stored
+        told = pipeline.status_payload(UID, now=NOW)["profile"]
+        assert set(told) == {"state", "reason_code", "seen", "need", "at", "tabs"}
+        assert told["state"] in contract_states, told["state"]
+        assert told["seen"] is None or set(told["seen"]) == {"conversations", "days"}
+    assert told["state"] == "off", "a state this code does not know: the panel is told to show nothing"
+    # Whatever a record holds, the panel renders: a damaged one never fails the status.
+    doc["profile"] = {"state": "ready", "items": "not a list", "seen": 7, "at": 3}
+    damaged = pipeline.status_payload(UID, now=NOW)["profile"]
+    assert damaged["tabs"] == [] and damaged["seen"] is None and damaged["state"] == "ready"
+    doc["profile"] = {"state": "ready", "at": NOW.isoformat(), "items": [
+        {"key": "k1", "name": "Hiring", "about": "Candidates", "conversations": 42,
+         "sample_subjects": ["Interview on Friday"], "signals": [{"kind": "domain", "value": "acme.example"}]},
+        "junk"]}
+    shown = pipeline.status_payload(UID, now=NOW)["profile"]
+    assert shown["tabs"] == [{"key": "k1", "name": "Hiring", "about": "Candidates", "conversations": 42}]
+    assert "Interview" not in json.dumps(shown) and "acme" not in json.dumps(shown)
+    doc["profile"] = {"state": "confirmed"}   # a state of a later slice: say nothing about it
+    assert pipeline.status_payload(UID, now=NOW)["profile"] == {
+        "state": "off", "reason_code": None, "seen": None, "need": None, "at": None, "tabs": []}
+
+
+# -- every connect asks the question again (the owner, 2026-12-08) ------------- #
+
+HER_TABS = {
+    "items": [{"id": "t_ab12", "name": "Hiring", "about": "Candidates and interviews", "source": "suggested",
+               "state": "ours", "sheet_id": 712400}],
+    "answered_at": "2026-09-10T08:00:00+00:00", "dismissed_at": None, "version": 3,
+}
+
+
+@pytest.fixture()
+def reconnecting(profiling, connected, consent, monkeypatch) -> FakeStore:
+    """A covered user about to connect: the consent completes, and connect's
+    clock is the test's."""
+    monkeypatch.setattr(gmail_oauth, "revoke", lambda plain: True)
+    monkeypatch.setattr(pipeline, "_utcnow", lambda: NOW)
+    return connected
+
+
+def test_the_first_connect_asks_for_a_profile_and_it_is_made_once_the_mail_has_been_read(
+    reconnecting, store, sheet, profiling,
+):
+    store.connections.clear()
+    doc = pipeline.connect(UID, code="c", state="s", email=EMAIL)
+    assert doc["profile"] == {"state": "requested", "build_forced_at": None}
+    assert "tabs" not in doc, "no tabs yet: nothing is said about a reconnect"
+    assert [event for event in store.events if event.startswith("save:")] == [
+        "save:backfill,checkpoint,gmail,last_poll,lease_owner,lease_until,needs_review,profile,recent_fires,"
+        "refresh_token_enc"], "one write, the connect's own"
+    assert pipeline.status_payload(UID, now=NOW)["profile"]["state"] == "waiting", "nothing is read yet"
+
+    # The trigger rules are the same as ever: nothing runs until the 90-day read and both walks are done ...
+    _work_mailbox(store, sheet)
+    store.connections[UID]["sheet"] = _connected_doc()["sheet"]
+    store.connections[UID]["backfill"]["state"] = "running"
+    assert pipeline._profile_hold(store.connections[UID], NOW) == "reading"
+    # ... and then it does, on the first fire with room.
+    store.connections[UID]["backfill"]["state"] = "done"
+    _done_backfills(store.connections[UID])
+    assert pipeline.status_payload(UID, now=NOW)["profile"]["state"] == "requested"
+    assert _idle_fire(store, NOW + timedelta(minutes=5)).ok
+    assert len(profiling.prompts) == 1 and store.connections[UID]["profile"]["state"] == "ready"
+
+
+def test_a_reconnect_asks_again_and_keeps_the_old_proposal_until_the_new_one_is_ready(
+    reconnecting, sheet, profiling,
+):
+    _work_mailbox(reconnecting, sheet)
+    assert pipeline.fire(UID, email=EMAIL, now=NOW).ok
+    before = copy.deepcopy(reconnecting.connections[UID]["profile"])
+    assert before["state"] == "ready" and len(profiling.prompts) == 1
+
+    pipeline.disconnect(UID)
+    assert reconnecting.connections[UID]["profile"] == before, "a disconnect deletes nothing of the proposal"
+    assert "gmail" not in reconnecting.connections[UID]
+
+    mark = len(reconnecting.events)
+    doc = pipeline.connect(UID, code="c", state="s", email=EMAIL)
+    assert doc["profile"] == {**before, "state": "requested", "build_forced_at": None}, \
+        "asked again; the items, the counts and today's runs stay"
+    assert "tabs" not in doc, "she had no work tabs: no reconnect is recorded beside them"
+    assert len([e for e in reconnecting.events[mark:] if e.startswith("save:")]) == 2, \
+        "the connect's write and the backfill's start: none added"
+    told = pipeline.status_payload(UID, now=NOW)["profile"]
+    assert (told["state"], told["tabs"]) == ("waiting", []), "the old proposal is not shown as this connection's"
+
+    # The disconnect deleted the tracking rows and started the walks over: no run until they are done again.
+    assert pipeline._profile_hold(reconnecting.connections[UID], NOW) == "reading"
+    assert not pipeline._profile_forces(
+        UID, reconnecting.connections[UID], pipeline._Work(user_id=UID, gmail=None, llm=None, deadline=0.0, profiling=True),
+        now=NOW, deadline=_clock.monotonic() + 500), "and no read is forced for it meanwhile"
+
+    # Read again (the tracking rows a disconnect deletes are the test's to put back), a run is made.
+    reconnecting.messages.clear()
+    reconnecting.thread_index.clear()
+    sheet.grid.clear()
+    sheet.rows.clear()
+    _work_mailbox(reconnecting, sheet)
+    reconnecting.connections[UID]["backfill"]["state"] = "done"
+    _done_backfills(reconnecting.connections[UID])
+    assert _idle_fire(reconnecting, NOW + timedelta(minutes=10)).ok
+    after = reconnecting.connections[UID]["profile"]
+    assert len(profiling.prompts) == 2 and after["state"] == "ready"
+    assert after["at"] == (NOW + timedelta(minutes=10)).isoformat() and after["runs"] == {"day": SEPT_18, "count": 2}
+
+
+def test_a_reconnect_with_work_tabs_keeps_them_and_her_answers_and_says_when_she_reconnected(
+    reconnecting, sheet, profiling, monkeypatch,
+):
+    doc = reconnecting.connections[UID]
+    doc["profile"] = {"state": "ready", "at": _ago(days=20), "items": [{"key": "k1", "name": "Hiring"}]}
+    doc["tabs"] = copy.deepcopy(HER_TABS)
+
+    pipeline.disconnect(UID)
+    kept = reconnecting.connections[UID]
+    assert kept["tabs"] == HER_TABS and kept["profile"]["items"] == [{"key": "k1", "name": "Hiring"}], \
+        "a disconnect deletes neither her tabs nor the proposal"
+
+    doc = pipeline.connect(UID, code="c", state="s", email=EMAIL)
+    assert doc["tabs"] == {**HER_TABS, "reconnected_at": NOW.isoformat()}, \
+        "her tabs and her answer as they were, and when she connected again"
+    assert doc["profile"]["state"] == "requested" and doc["profile"]["items"] == [{"key": "k1", "name": "Hiring"}]
+
+    # And again: each connect is its own.
+    later = NOW + timedelta(hours=3)
+    pipeline.disconnect(UID)
+    monkeypatch.setattr(pipeline, "_utcnow", lambda: later)
+    doc = pipeline.connect(UID, code="c", state="s", email=EMAIL)
+    assert doc["tabs"]["reconnected_at"] == later.isoformat() and doc["tabs"]["items"] == HER_TABS["items"]
+
+
+def test_a_reconnect_record_that_cannot_be_written_never_fails_the_connect(reconnecting, monkeypatch):
+    reconnecting.connections[UID]["tabs"] = copy.deepcopy(HER_TABS)
+    real = firestore_repo.save_inbox_connection
+
+    def save(user_id, patch, **kwargs):
+        if "tabs" in patch:
+            raise RuntimeError(_LEAK)
+        return real(user_id, patch, **kwargs)
+
+    monkeypatch.setattr(firestore_repo, "save_inbox_connection", save)
+    doc = pipeline.connect(UID, code="c", state="s", email=EMAIL)
+    assert doc["gmail"]["connected"] is True and doc["profile"]["state"] == "requested"
+    assert reconnecting.connections[UID]["tabs"] == HER_TABS
+
+
+def test_with_inbox_profile_off_a_connect_writes_what_it_always_wrote(reconnecting, monkeypatch):
+    """Off means nothing new is written and nothing is deleted: no request
+    for a profile, no word beside her tabs — and both survive the round."""
+    monkeypatch.delenv("INBOX_PROFILE")
+    doc = reconnecting.connections[UID]
+    doc["profile"] = {"state": "ready", "at": _ago(days=20), "items": [{"key": "k1", "name": "Hiring"}]}
+    doc["tabs"] = copy.deepcopy(HER_TABS)
+    stood = copy.deepcopy(doc["profile"])
+
+    pipeline.disconnect(UID)
+    mark = len(reconnecting.events)
+    doc = pipeline.connect(UID, code="c", state="s", email=EMAIL)
+    assert doc["profile"] == stood and doc["tabs"] == HER_TABS
+    assert [event for event in reconnecting.events[mark:] if event.startswith("save:")] == [
+        "save:backfill,checkpoint,gmail,last_poll,lease_owner,lease_until,needs_review,recent_fires,refresh_token_enc",
+        "save:backfill"], "the two writes a connect always made, key for key"

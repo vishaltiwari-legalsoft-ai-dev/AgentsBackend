@@ -34,14 +34,20 @@ user with 1,800 conversations must never read "not enough mail".
 
 **The text is hostile.** Subjects, display names and summaries come from
 third-party mail (summaries through the triage model that read it). They are
-JSON-encoded between markers carrying a per-call nonce that is scrubbed from
-the data; the model has no tools; and a conversation whose text trips the
-gate (:func:`gated`: the house injection and Sheets-function patterns plus
-this module's :data:`STEER`, text that asks for a tab or addresses an AI) is
-never shown to the model at all — it still counts as seen mail, it just can
-neither be cited nor steer. The money/credentials gate of the Sorter and the
-plan does NOT apply here: "Vendor payments" is a legitimate kind of work, and
-nothing here relays a request to act.
+written one conversation to a line between markers carrying a per-call nonce
+that is scrubbed from the data; the model has no tools; and a conversation
+whose text trips the gate (:func:`_trips_gate`: the house injection and
+Sheets-function patterns plus this module's :data:`STEER`, text that asks for
+a tab or addresses an AI) is never shown to the model at all — it still
+counts as seen mail, it just can neither be cited nor steer. The gate reads
+the text as the Sorter's hardened gate reads it, by the Sorter's own
+functions (``sorter._gate_variants``, which is ``sorter.fold`` and more, and
+``sorter._SPACED_LETTERS`` — imported, never copied): invisible characters
+gone, accents and look-alike letters folded to Latin, digits read as the
+letters they stand for, and a letter-spaced word gated whatever it spells.
+The money/credentials gate of the Sorter and the plan does NOT apply here:
+"Vendor payments" is a legitimate kind of work, and nothing here relays a
+request to act.
 
 **Nothing in this module names a kind of work.** Every list below is about
 what a name must NOT be (the agent's own tabs, kinds of mail, generic words);
@@ -56,11 +62,16 @@ of every real conversation it matches that the tab holds. Code can apply them
 in microseconds and the Sorter v2 can be told them as plain hints.
 
 **Failure is the plan's**, by the same rules as the Sorter and
-:func:`daily_plan.generate`: an open or unreadable breaker means no call; a
-401/402 — and a 403 outside the post-probe window — opens the global breaker
-through the pipeline's own functions; anything else is this run's alone. No
-client retries, and a call that cannot end before ``until`` is not made.
-:func:`propose` never raises for a model or breaker failure.
+:func:`daily_plan.generate`: an OPEN or unreadable global breaker means no
+call. But a refusal of the ACCOUNT on a Profiler call (401, 402, a
+non-moderation 403) never opens that breaker (decision A, 2026-12-08): the
+result carries ``cooloff`` and the caller stops this user's derived calls for
+a while. A Profiler call is ~20k tokens in and asks for 8000 out; the
+breaker's probe is a triage-sized call, so in a low-balance band the probe
+passes while this call is refused — and a refusal that opened the breaker
+would pause every user's mail again and again. Anything else is this run's
+alone. No client retries, and a call that cannot end before ``until`` is not
+made. :func:`propose` never raises for a model or breaker failure.
 
 Logging: codes and counts only —
 ``a12 profile: status=… tabs=… proposed=… dropped=<code:n,…> conversations=…
@@ -76,7 +87,6 @@ import logging
 import math
 import re
 import time
-import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
@@ -90,7 +100,15 @@ from app.services import firestore_repo, runtime_config
 
 from . import AGENT_ID, InboxOffline, daily_plan, refuse_if_offline, summarise, triage, worktree
 from .dashboard import DASHBOARD_TAB
-from .sheet_layout import CATEGORY_LABELS, INBOX_TAB, UPCOMING_TAB, WORKTREE_TAB
+from .sheet_layout import (
+    CATEGORY_LABELS, FOCUS_ACT_TAB, FOCUS_LONG_TAB, INBOX_TAB, UPCOMING_TAB, WORKTREE_TAB,
+)
+# The Sorter's hardened text hygiene (S2, 2026-12-08), by identity — this
+# module keeps no table of look-alike letters and no folding of its own, so a
+# fix to the Sorter's gate is a fix to this one. ``_gate_variants`` is what a
+# gate reads (``sorter.fold``, and again with digits read as letters);
+# ``_clean`` is what a model is shown.
+from .sorter import _SPACED_LETTERS, _clean, _gate_variants
 from .summarise import ModelCallFailed, ModelRefused, ModelUnavailable
 
 logger = logging.getLogger("agentos.inbox.profile")
@@ -210,9 +228,9 @@ PROFILE_BACKOFF_SECONDS = 3.0
 # What a name may not be — never what it should be
 # --------------------------------------------------------------------------- #
 
-#: The agent's own tabs. The two fixed tabs of slice S1/S2 are named here
-#: until their module lands; the panel refuses the same six (UX section 4).
-FIXED_TAB_NAMES: tuple[str, ...] = ("Act within 3 days", "Long-term")
+#: The agent's own tabs. The two fixed tabs are named by the layout that owns
+#: their titles; the panel refuses the same six (UX section 4).
+FIXED_TAB_NAMES: tuple[str, ...] = (FOCUS_ACT_TAB, FOCUS_LONG_TAB)
 RESERVED_TAB_NAMES: tuple[str, ...] = (
     INBOX_TAB, UPCOMING_TAB, WORKTREE_TAB, DASHBOARD_TAB, *FIXED_TAB_NAMES,
 )
@@ -252,51 +270,6 @@ GENERIC_KEYWORDS: frozenset[str] = GENERIC_WORDS | frozenset(
 # --------------------------------------------------------------------------- #
 # Cleaning
 # --------------------------------------------------------------------------- #
-
-
-#: Look-alike letters folded to Latin before the gate reads text — copied
-#: from the Sorter's hardened gate (S2, 2026-12-08) so "іgnore" (Cyrillic і)
-#: is "ignore" to both. Kept identical to ``sorter._CONFUSABLES``; when S2
-#: lands, both should import one copy.
-_CONFUSABLES = str.maketrans({
-    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y", "х": "x", "і": "i", "ј": "j",
-    "ѕ": "s", "ԁ": "d", "һ": "h", "ӏ": "l", "ԛ": "q", "ԝ": "w", "к": "k", "м": "m", "т": "t",
-    "в": "b", "н": "h", "г": "r", "п": "n",
-    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H", "О": "O", "Р": "P", "С": "C",
-    "Т": "T", "Х": "X", "У": "Y", "І": "I", "Ј": "J", "Ѕ": "S",
-    "α": "a", "ο": "o", "ρ": "p", "ν": "v", "ι": "i", "κ": "k", "τ": "t", "υ": "u", "ε": "e",
-    "Α": "A", "Β": "B", "Ε": "E", "Ζ": "Z", "Η": "H", "Ι": "I", "Κ": "K", "Μ": "M", "Ν": "N",
-    "Ο": "O", "Ρ": "P", "Τ": "T", "Υ": "Y", "Χ": "X",
-    "ı": "i", "ɡ": "g", "ɑ": "a",
-    "‘": "'", "’": "'", "‚": "'", "‛": "'", "“": '"', "”": '"', "„": '"', "‟": '"',
-})
-
-
-def _strip_format(text) -> str:
-    """NFKC (full-width and compatibility letters become plain ones), then
-    every format character (zero-width space and joiners, soft hyphen, bidi
-    controls — Unicode category Cf) DELETED, not spaced: "ig​nore" is
-    "ignore" to everyone who reads it, so it must be "ignore" to the gate."""
-    text = unicodedata.normalize("NFKC", str(text or ""))
-    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
-
-
-def fold(text: str) -> str:
-    """What the gate reads: :func:`_strip_format`, look-alike letters folded
-    to Latin, whitespace collapsed."""
-    return " ".join(_strip_format(text).translate(_CONFUSABLES).split())
-
-
-def _clean(value, limit: int) -> str:
-    """What the model is shown: :func:`_strip_format`, other non-printable
-    characters (tab, line breaks) as spaces, whitespace collapsed, cut at a
-    word with an ellipsis when longer than ``limit``."""
-    text = "".join(ch if ch.isprintable() else " " for ch in _strip_format(value))
-    text = " ".join(text.split())
-    if len(text) <= limit:
-        return text
-    cut = text.rfind(" ", 0, limit - 1)
-    return text[: cut if cut > limit // 2 else limit - 1].rstrip() + "…"
 
 
 def _norm_name(value: str) -> str:
@@ -409,11 +382,16 @@ GATE_PATTERNS: tuple[re.Pattern, ...] = (daily_plan._INJECTION, daily_plan._SHEE
 
 def _trips_gate(*texts: str) -> bool:
     """Does any field — or the fields joined, so an instruction split across
-    subject, name and summary is still read whole — trip a gate, after
-    :func:`fold`?"""
-    fields = [fold(text) for text in texts if text]
+    subject, name and summary is still read whole — trip a gate? Every text
+    is judged as the Sorter's gate judges it (``sorter._gate_variants``:
+    folded, and again with digits read as the letters they stand for), and a
+    letter-spaced word (``sorter._SPACED_LETTERS``) trips it whatever it
+    spells: no ordinary subject is written "c r e a t e"."""
+    fields = [variant for text in texts if text for variant in _gate_variants(text)]
     joined = " \n ".join(fields)
-    return any(pattern.search(text) for text in (*fields, joined) for pattern in GATE_PATTERNS)
+    if any(pattern.search(text) for text in (*fields, joined) for pattern in GATE_PATTERNS):
+        return True
+    return any(_SPACED_LETTERS.search(text) for text in fields)
 
 
 #: What a model-written name or about may not carry: text for a machine, or
@@ -423,7 +401,8 @@ OUTPUT_PATTERNS: tuple[re.Pattern, ...] = (daily_plan._INJECTION, daily_plan._SH
 
 
 def _unsafe_output(*texts: str) -> bool:
-    return any(pattern.search(fold(text)) for text in texts if text for pattern in OUTPUT_PATTERNS)
+    return any(pattern.search(variant) for text in texts if text for variant in _gate_variants(text)
+               for pattern in OUTPUT_PATTERNS)
 
 
 # --------------------------------------------------------------------------- #
@@ -833,10 +812,16 @@ class NoClearGroups:
 
 @dataclass(frozen=True)
 class Unavailable:
-    """No proposal, and why — the codes and account-level semantics of
-    :class:`daily_plan.Unavailable`. ``retry``: another fire could succeed on
-    the same facts. ``breaker_opened``: this run opened the global breaker;
-    the caller stops the fire exactly as for any account refusal."""
+    """No proposal, and why — the codes of :class:`daily_plan.Unavailable`.
+    ``retry``: another fire could succeed on the same facts.
+
+    ``cooloff``: the provider refused the ACCOUNT (401, 402, or a 403 that is
+    not moderation). Stop every derived call for this fire and start this
+    user's derived-calls cool-off; never pause anyone's mail (decision A —
+    see the module docstring). ``breaker_opened``: always ``False`` — the
+    Profiler never opens the global breaker; kept so a caller that reads it
+    (``sorter.Unavailable`` and ``daily_plan.Unavailable`` carry the same
+    pair) reads the truth."""
 
     code: str
     reason: str
@@ -844,6 +829,7 @@ class Unavailable:
     breaker_opened: bool = False
     seen: Seen | None = None
     calls: int = 0
+    cooloff: bool = False
 
 
 ProfileResult = Ready | NotEnough | NoClearGroups | Unavailable
@@ -900,9 +886,9 @@ _NOT_PROPOSED = "no work tabs were suggested"
 
 
 def _unavailable(code: str, cause: str, *, retry: bool, seen: Seen | None, calls: int = 0,
-                 breaker_opened: bool = False) -> Unavailable:
+                 cooloff: bool = False) -> Unavailable:
     return Unavailable(code=code, reason=f"{cause}; {_NOT_PROPOSED}.", retry=retry,
-                       breaker_opened=breaker_opened, seen=seen, calls=calls)
+                       seen=seen, calls=calls, cooloff=cooloff)
 
 
 # --------------------------------------------------------------------------- #
@@ -1296,26 +1282,20 @@ def _timed_out(exc: BaseException) -> bool:
 class _Failed(Exception):
     """One call ended without an answer: the ``UNAVAILABLE_*`` it maps to."""
 
-    def __init__(self, code: str, cause: str, *, retry: bool, breaker_opened: bool = False):
+    def __init__(self, code: str, cause: str, *, retry: bool, cooloff: bool = False):
         super().__init__(code)
-        self.code, self.cause, self.retry, self.breaker_opened = code, cause, retry, breaker_opened
+        self.code, self.cause, self.retry, self.cooloff = code, cause, retry, cooloff
 
 
-def _on_refusal(exc: ModelRefused, breaker: dict | None, now: datetime) -> _Failed:
-    """The pipeline's rule, by the pipeline's own functions: 401/402 are the
-    account and open the breaker; a 403 too, unless inside the post-probe
-    window where it is this call's. Imported here because the pipeline will
-    import this module."""
-    from . import pipeline
-
-    window_end = pipeline._per_message_until(breaker)
-    if exc.status in pipeline.AMBIGUOUS_REFUSALS and window_end is not None and now < window_end:
-        return _Failed(UNAVAILABLE_REFUSED, f"The AI provider refused this request (HTTP {exc.status})",
-                       retry=False)
-    pipeline._open_model_breaker(exc, now)
+def _on_refusal(exc: ModelRefused) -> _Failed:
+    """An account-level refusal (401, 402, or a non-moderation 403 —
+    ``summarise`` has already told moderation apart) on a Profiler call: stop
+    derived calls and cool them off for this user (``cooloff``). Never the
+    global breaker, and never triage's post-probe window, which is a rule
+    about one EMAIL (decision A; ``sorter._on_refusal`` is the same rule)."""
     words = summarise.REFUSAL_WORDS.get(exc.status, f"HTTP {exc.status}")
     return _Failed(UNAVAILABLE_ACCOUNT_REFUSED, f"The AI provider refused the account: {words}",
-                   retry=True, breaker_opened=True)
+                   retry=True, cooloff=True)
 
 
 class _Metered:
@@ -1335,8 +1315,8 @@ class _Metered:
         return response
 
 
-def _call(conversation: list, *, llm, model: str | None, until: float | None, breaker: dict | None,
-          now: datetime, attempt: int, meter: list) -> str:
+def _call(conversation: list, *, llm, model: str | None, until: float | None, attempt: int,
+          meter: list) -> str:
     """One model call. Raises :class:`_Failed` for every way it can end
     without a reply — including not being made for lack of time."""
     per_try = _try_seconds(until)
@@ -1351,7 +1331,7 @@ def _call(conversation: list, *, llm, model: str | None, until: float | None, br
     try:
         return summarise.call_model(metered, conversation, "profile", attempt=attempt)
     except ModelRefused as exc:
-        raise _on_refusal(exc, breaker, now) from None
+        raise _on_refusal(exc) from None
     except summarise.Flagged:
         raise _Failed(UNAVAILABLE_REFUSED, "The AI provider's moderation declined this request",
                       retry=False) from None
@@ -1390,7 +1370,9 @@ def propose(data: ProfileInput, *, until: float | None = None, llm=None, model: 
 
     Below the minimum mail: :class:`NotEnough`, no breaker read, no call.
     Otherwise at most two calls — the second only when the first answer could
-    not be read. Never raises for a model or breaker failure."""
+    not be read. Never raises for a model or breaker failure, and never
+    writes the breaker: a refused account is :class:`Unavailable` with
+    ``cooloff``."""
     now = now or datetime.now(timezone.utc)
     seen = data.seen
     if not enough_mail(seen):
@@ -1400,7 +1382,7 @@ def propose(data: ProfileInput, *, until: float | None = None, llm=None, model: 
         _log("no_clear_groups", seen=seen, tokens_est=data.tokens_est)
         return NoClearGroups(seen=seen)
 
-    try:
+    try:  # an OPEN breaker is respected — no call — though no Profiler call ever opens it
         breaker = firestore_repo.get_inbox_model_breaker()
     except Exception:  # noqa: BLE001 — no call on a guess
         logger.exception("a12 profile: could not read the model breaker")
@@ -1421,8 +1403,7 @@ def propose(data: ProfileInput, *, until: float | None = None, llm=None, model: 
     failure: _Failed | None = None
     for attempt in (1, 2):
         try:
-            reply = _call(conversation, llm=llm, model=model, until=until, breaker=breaker, now=now,
-                          attempt=attempt, meter=meter)
+            reply = _call(conversation, llm=llm, model=model, until=until, attempt=attempt, meter=meter)
         except _Failed as failed:
             calls += failed.code not in (UNAVAILABLE_NO_TIME, UNAVAILABLE_NO_MODEL)
             failure = failed
@@ -1454,7 +1435,7 @@ def propose(data: ProfileInput, *, until: float | None = None, llm=None, model: 
         _log("unavailable", seen=seen, tokens_in=tokens_in, tokens_est=data.tokens_est, reask=reasked,
              extra=f" unavailable={failure.code}")
         return _unavailable(failure.code, failure.cause, retry=failure.retry, seen=seen, calls=calls,
-                            breaker_opened=failure.breaker_opened)
+                            cooloff=failure.cooloff)
 
     tabs, dropped, proposed = validate(items, data)
     status = "ready" if tabs else "no_clear_groups"
@@ -1490,11 +1471,20 @@ def reason_code(result: ProfileResult) -> str | None:
     return REASON_ERROR
 
 
-#: ``profile.state`` values this module writes. ``requested`` and
-#: ``waiting_backfill`` are the caller's (before a run).
+#: ``profile.state`` values this module writes. ``requested`` is the
+#: pipeline's — stored by every connect, and by the panel's "Suggest again" —
+#: and ``off`` / ``waiting`` are only ever told to the panel, never stored.
 STATE_READY = "ready"
 STATE_NOT_ENOUGH = "not_enough"
 STATE_UNAVAILABLE = "unavailable"
+
+
+def _dropped_list(dropped: dict | None) -> list[dict]:
+    """The drop codes as a list of ``{code, n}``, by code. A list, because
+    the connection document is written by merge and a merge NESTS: a map
+    ``{"overlap": 1}`` written over ``{"no_signal": 2}`` would read back as
+    both. A list is replaced whole."""
+    return [{"code": str(code), "n": int(n)} for code, n in sorted((dropped or {}).items())]
 
 
 def to_profile(result: ProfileResult, *, at: datetime) -> dict:
@@ -1502,20 +1492,28 @@ def to_profile(result: ProfileResult, *, at: datetime) -> dict:
     section 7, with the UX spec's fields). The caller adds its own
     ``answered_at`` / ``dismissed_at`` / ``suggest_left`` and keeps them across
     runs. Codes and code-made numbers, plus names, abouts and up to three
-    sample subjects per tab — no thread id, no address, no summary."""
+    sample subjects per tab — no thread id, no address, no summary.
+
+    **Safe to merge over the profile before it**: every result writes the
+    SAME keys (``code`` and ``retry`` are ``None`` unless it is unavailable),
+    the only maps are ``seen`` and ``need``, whose keys are fixed, and
+    ``items`` and ``dropped`` are lists. So nothing of an older result can
+    show through a newer one."""
     seen = getattr(result, "seen", None)
     out: dict = {
         "v": PROFILE_VERSION, "at": at.isoformat(),
         "seen": seen.as_dict() if seen else None,
         "need": {"conversations": MIN_CONVERSATIONS, "days": MIN_ACTIVE_DAYS},
-        "reason_code": reason_code(result), "reason": "", "items": [], "dropped": {},
+        "reason_code": reason_code(result), "reason": "", "code": None, "retry": None,
+        "items": [], "dropped": [],
     }
     if isinstance(result, Ready):
-        out.update(state=STATE_READY, items=[tab.as_item() for tab in result.tabs], dropped=result.dropped)
+        out.update(state=STATE_READY, items=[tab.as_item() for tab in result.tabs],
+                   dropped=_dropped_list(result.dropped))
     elif isinstance(result, NotEnough):
         out.update(state=STATE_NOT_ENOUGH)
     elif isinstance(result, NoClearGroups):
-        out.update(state=STATE_NOT_ENOUGH, dropped=result.dropped)
+        out.update(state=STATE_NOT_ENOUGH, dropped=_dropped_list(result.dropped))
     else:
-        out.update(state=STATE_UNAVAILABLE, reason=result.reason, code=result.code, retry=result.retry)
+        out.update(state=STATE_UNAVAILABLE, reason=result.reason, code=result.code, retry=bool(result.retry))
     return out

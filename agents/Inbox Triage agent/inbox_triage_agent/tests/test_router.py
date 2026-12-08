@@ -32,8 +32,8 @@ COLLEAGUE = {"id": "user-bbbb", "email": "him@legalsoft.com",
              "session_id": "s", "timezone": "UTC"}
 STATUS_KEYS = {
     "enabled", "service_account_email", "gmail", "sheet", "backfill", "last_poll",
-    "next_poll_at", "sheet_breaker", "model_breaker", "deferred", "focus", "sorter", "rows_24h",
-    "needs_review", "generated_at",
+    "next_poll_at", "sheet_breaker", "model_breaker", "deferred", "focus", "sorter", "profile",
+    "rows_24h", "needs_review", "generated_at",
 }
 
 
