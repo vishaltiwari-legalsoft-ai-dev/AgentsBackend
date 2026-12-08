@@ -2415,8 +2415,13 @@ def test_the_panel_entries_move_by_id_only_where_the_panel_has_not_moved_them_si
 
 
 def test_a_name_she_gives_a_tab_in_sheets_must_pass_the_panels_own_rules_to_become_her_name():
-    """S5's rules, word for word (``work_tabs._name_rule`` on 4bc7eb8), then
-    the agent's own tabs, then another of her tabs — on or off."""
+    """S5's rules — ``work_tabs._name_rule`` itself, never a copy that could
+    drift from the panel's PUT — then the agent's own tabs, then another of
+    her tabs, on or off."""
+    from inbox_triage_agent import work_tabs
+    assert not hasattr(wk, "name_rule") and not hasattr(wk, "MSG_RESERVED"), "S5's rule and words, not a copy"
+    for name in ("H", "x" * 31, "Q3: hiring", "=Hiring", "Hiring (Pune)"):
+        assert wk.sheet_name_problem(name, _item("t_q", "Quiet"), []) == work_tabs._name_rule(name)
     item, other = _item("t_a", "Hiring"), _item("t_b", "Client billing", state="off")
     items = [item, other]
     assert wk.sheet_name_problem("Hiring (Pune)", item, items) is None

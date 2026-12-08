@@ -49,10 +49,10 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 
-from . import focus_tabs, worktree
+from . import focus_tabs, work_tabs, worktree
 from .focus_tabs import WIDTH, _line, dated_when, due_text, same_title, waited_when
 from .profile import (
-    GENERIC_KEYWORDS, NAME_FORBIDDEN, NAME_LEADS, NAME_MAX_CHARS, NAME_MIN_CHARS, SIGNAL_DOMAIN, SIGNAL_KEYWORD,
+    GENERIC_KEYWORDS, SIGNAL_DOMAIN, SIGNAL_KEYWORD,
     keyword_matches, sender_domain,
 )
 from .sheet_layout import (
@@ -117,42 +117,6 @@ PREFERRED_SHEET_ID = 712500
 #: Titles a work tab may never take: the agent's six own tabs. One of them
 #: asked for is ``claimed`` — the panel refuses them too.
 FIXED_TITLES: tuple[str, ...] = (*focus_tabs.RESERVED_TITLES, FOCUS_ACT_TAB, FOCUS_LONG_TAB)
-
-# --------------------------------------------------------------------------- #
-# S5's name rules — what a title she gives a tab in Sheets must pass before
-# it becomes her name in the panel. Codes, sentences and :func:`name_rule`
-# are S5's ``work_tabs`` ones (feat/a12-v2-tabs-api 4bc7eb8) word for word,
-# so a rename made in Sheets can never put a name on her list that the
-# panel's own PUT would refuse. When the branches meet, ``name_rule`` is
-# ``work_tabs._name_rule`` and these lines go.
-# --------------------------------------------------------------------------- #
-
-TOO_SHORT, TOO_LONG, BAD_CHARACTER, LEADING_SYMBOL = "too_short", "too_long", "bad_character", "leading_symbol"
-DUPLICATE, RESERVED_NAME = "duplicate", "reserved"
-MSG_EMPTY = "Give this tab a name."
-MSG_SHORT = f"Use at least {NAME_MIN_CHARS} characters."
-MSG_LONG = f"Keep the name to {NAME_MAX_CHARS} characters. This one has {{n}}."
-MSG_CHARS = "A tab name can't use \\ / ? * [ ] or a colon."
-MSG_LEADING = "Start the name with a letter or a number."
-MSG_DUPLICATE = "Two tabs can't share a name. “{name}” is already in this list."
-MSG_RESERVED = "“{name}” is one of the agent's own tabs. Choose another name."
-
-
-def name_rule(name: str) -> tuple[str, str] | None:
-    """``(code, message)`` for the first per-row rule ``name`` breaks, in the
-    spec's order; ``None`` when it breaks none of them. The rules that look
-    at other names (duplicate, reserved) are :func:`sheet_name_problem`'s."""
-    if not name:
-        return TOO_SHORT, MSG_EMPTY
-    if len(name) < NAME_MIN_CHARS:
-        return TOO_SHORT, MSG_SHORT
-    if len(name) > NAME_MAX_CHARS:
-        return TOO_LONG, MSG_LONG.format(n=len(name))
-    if any(ch in NAME_FORBIDDEN for ch in name):
-        return BAD_CHARACTER, MSG_CHARS
-    if name[0] in NAME_LEADS:
-        return LEADING_SYMBOL, MSG_LEADING
-    return None
 
 # --------------------------------------------------------------------------- #
 # Routing constants
@@ -669,14 +633,16 @@ def paused_text(last_written: datetime | None) -> str:
 
 def sheet_name_problem(title: str, item: Item, items: list[Item]) -> tuple[str, str] | None:
     """Would the panel refuse ``title`` — the name she gave ``item``'s tab in
-    Sheets — as her name for it? S5's per-row rules (:func:`name_rule`),
+    Sheets — as her name for it? S5's own per-row rules
+    (``work_tabs._name_rule``, the very function the panel's PUT runs),
     then the agent's own tab names, then another of her tabs (on or off) by
-    that name. ``None``: it may become her name in the panel."""
-    problem = name_rule(title)
+    that name, in S5's codes and words. ``None``: it may become her name in
+    the panel."""
+    problem = work_tabs._name_rule(title)
     if problem is None and any(same_title(title, fixed) for fixed in FIXED_TITLES):
-        problem = RESERVED_NAME, MSG_RESERVED.format(name=title)
+        problem = work_tabs.RESERVED_NAME, work_tabs.MSG_RESERVED.format(name=title)
     if problem is None and any(other.id != item.id and same_title(title, other.name) for other in items):
-        problem = DUPLICATE, MSG_DUPLICATE.format(name=title)
+        problem = work_tabs.DUPLICATE, work_tabs.MSG_DUPLICATE.format(name=title)
     return problem
 
 
