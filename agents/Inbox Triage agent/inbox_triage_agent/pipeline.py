@@ -3289,6 +3289,11 @@ def _profile_status(user_id: str, doc: dict, *, now: datetime | None = None) -> 
             return out  # a later slice's state: this code says nothing about it
         out["need"] = {"conversations": profiler.MIN_CONVERSATIONS, "days": profiler.MIN_ACTIVE_DAYS}
         out["suggest_left"] = _suggests_left(record, now)
+        if state == profiler.STATE_READY and record.get("v") != profiler.PROFILE_VERSION:
+            # A proposal made by an older Profiler (before the 2026-12-08
+            # hardening) is never shown: it is re-made on her next fire
+            # (``_profile_wanted``), so the card says the agent is working on it.
+            state = PROFILE_REQUESTED
         if state in ("", PROFILE_REQUESTED):
             reading = (doc.get("backfill") or {}).get("state") != BACKFILL_DONE or _worktree_backfilling(doc)
             out["state"] = PROFILE_WAITING if reading else PROFILE_REQUESTED

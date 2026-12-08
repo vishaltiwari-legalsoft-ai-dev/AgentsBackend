@@ -9773,7 +9773,7 @@ def test_status_carries_profile_for_every_caller_and_says_what_a_covered_user_is
     never = pipeline.status_payload("nobody-yet-000000", now=NOW)["profile"]
     assert never["state"] == "waiting" and never["tabs"] == []
     contract_states = {"off", "waiting", "requested", "reading", "ready", "not_enough", "unavailable"}
-    for stored in (None, {"state": "requested"}, {"state": "ready", "at": NOW.isoformat(), "items": []},
+    for stored in (None, {"state": "requested"}, {"state": "ready", "v": profile.PROFILE_VERSION, "at": NOW.isoformat(), "items": []},
                    {"state": "not_enough", "reason_code": "few_conversations",
                     "seen": {"conversations": 23, "days": 9, "span_days": 30, "newsletters": 4, "shown": 23, "gated": 0}},
                    {"state": "unavailable", "reason_code": "model_paused", "code": "account_refused"},
@@ -9800,23 +9800,29 @@ def test_status_carries_profile_for_every_caller_and_says_what_a_covered_user_is
     doc["profile"] = {"state": "not_enough", "reason_code": "no_clear_groups", "reason": "stale words"}
     assert pipeline.status_payload(UID, now=NOW)["profile"]["reason"] is None
     # ``suggest_left``: three a (UTC) day, counted under ``profile.asks``.
-    doc["profile"] = {"state": "ready", "at": NOW.isoformat(), "items": [], "asks": {"day": SEPT_18, "count": 2}}
+    doc["profile"] = {"state": "ready", "v": profile.PROFILE_VERSION, "at": NOW.isoformat(), "items": [], "asks": {"day": SEPT_18, "count": 2}}
     assert pipeline.status_payload(UID, now=NOW)["profile"]["suggest_left"] == 1
     doc["profile"]["asks"] = {"day": "2026-09-17", "count": 3}
     assert pipeline.status_payload(UID, now=NOW)["profile"]["suggest_left"] == 3, "yesterday's asks do not count"
     doc["profile"]["asks"] = {"day": SEPT_18, "count": 9}
     assert pipeline.status_payload(UID, now=NOW)["profile"]["suggest_left"] == 0
     # Whatever a record holds, the panel renders: a damaged one never fails the status.
-    doc["profile"] = {"state": "ready", "items": "not a list", "seen": 7, "at": 3}
+    doc["profile"] = {"state": "ready", "v": profile.PROFILE_VERSION, "items": "not a list", "seen": 7, "at": 3}
     damaged = pipeline.status_payload(UID, now=NOW)["profile"]
     assert damaged["tabs"] == [] and damaged["seen"] is None and damaged["state"] == "ready"
-    doc["profile"] = {"state": "ready", "at": NOW.isoformat(), "items": [
+    doc["profile"] = {"state": "ready", "v": profile.PROFILE_VERSION, "at": NOW.isoformat(), "items": [
         {"key": "k1", "name": "Hiring", "about": "Candidates", "conversations": 42,
          "sample_subjects": ["Interview on Friday"], "signals": [{"kind": "domain", "value": "acme.example"}]},
         "junk"]}
     shown = pipeline.status_payload(UID, now=NOW)["profile"]
     assert shown["tabs"] == [{"key": "k1", "name": "Hiring", "about": "Candidates", "conversations": 42}]
     assert "Interview" not in json.dumps(shown) and "acme" not in json.dumps(shown)
+    # A proposal made by an older Profiler is never shown: the card waits for the re-made one.
+    doc["profile"]["v"] = profile.PROFILE_VERSION - 1
+    older = pipeline.status_payload(UID, now=NOW)["profile"]
+    assert older["state"] == "requested" and older["tabs"] == [], older
+    doc["profile"].pop("v")
+    assert pipeline.status_payload(UID, now=NOW)["profile"]["tabs"] == [], "no version: not shown either"
     doc["profile"] = {"state": "confirmed"}   # a state of a later slice: say nothing about it
     assert pipeline.status_payload(UID, now=NOW)["profile"] == PROFILE_OFF_BLOCK
 
@@ -9910,7 +9916,7 @@ def test_a_reconnect_with_work_tabs_keeps_them_and_her_answers_and_says_when_she
     reconnecting, sheet, profiling, monkeypatch,
 ):
     doc = reconnecting.connections[UID]
-    doc["profile"] = {"state": "ready", "at": _ago(days=20), "items": [{"key": "k1", "name": "Hiring"}]}
+    doc["profile"] = {"state": "ready", "v": profile.PROFILE_VERSION, "at": _ago(days=20), "items": [{"key": "k1", "name": "Hiring"}]}
     doc["tabs"] = copy.deepcopy(HER_TABS)
 
     pipeline.disconnect(UID)
@@ -9951,7 +9957,7 @@ def test_with_inbox_profile_off_a_connect_writes_what_it_always_wrote(reconnecti
     for a profile, no word beside her tabs — and both survive the round."""
     monkeypatch.delenv("INBOX_PROFILE")
     doc = reconnecting.connections[UID]
-    doc["profile"] = {"state": "ready", "at": _ago(days=20), "items": [{"key": "k1", "name": "Hiring"}]}
+    doc["profile"] = {"state": "ready", "v": profile.PROFILE_VERSION, "at": _ago(days=20), "items": [{"key": "k1", "name": "Hiring"}]}
     doc["tabs"] = copy.deepcopy(HER_TABS)
     stood = copy.deepcopy(doc["profile"])
 
@@ -10007,7 +10013,7 @@ def tabbing(connected, monkeypatch) -> FakeStore:
         monkeypatch.setattr(sheet_writer, name, lambda *a, _n=name, **k: pytest.fail(f"sheet_writer.{_n} from the panel"))
     doc = connected.connections[UID]
     doc["backfill"]["state"] = "done"
-    doc["profile"] = {"state": "ready", "at": NOW.isoformat(),
+    doc["profile"] = {"state": "ready", "v": profile.PROFILE_VERSION, "at": NOW.isoformat(),
                       "items": _proposal("Interview scheduling", "Client billing", "Vendor contracts")}
     return connected
 
@@ -10142,7 +10148,7 @@ def test_matching_without_an_id_goes_by_key_then_by_name_and_states_move_only_wh
 
 def test_a_list_that_moved_or_a_key_or_id_that_is_not_hers_is_refused_and_nothing_is_written(tabbing):
     other = "user-zzzz"
-    tabbing.connections[other] = {**_connected_doc(), "profile": {"state": "ready", "items": _proposal("Payroll runs")},
+    tabbing.connections[other] = {**_connected_doc(), "profile": {"state": "ready", "v": profile.PROFILE_VERSION, "items": _proposal("Payroll runs")},
                                   "tabs": {"items": [_tab("t_0000ffff", "Payroll")], "version": 1}}
     tabbing.connections[UID]["tabs"] = {"items": [_tab("t_00000001", "Hiring")], "version": 2}
     mine, theirs = copy.deepcopy(tabbing.connections[UID]), copy.deepcopy(tabbing.connections[other])
