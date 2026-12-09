@@ -72,7 +72,7 @@ from .sheet_layout import COL_NOTES, COL_STATUS, message_link
 from .summarise import ModelCallFailed, ModelRefused, ModelUnavailable
 from .triage import TEAM_TIMEZONE
 from .worktree import (
-    NOISE_CATEGORIES, STATUS_CHASING, STATUS_OVERDUE_REPLY, WAITING_TODAY,
+    NOISE_CATEGORIES, STATUS_CHASING, STATUS_OVERDUE_REPLY, STATUS_WAITING_ON_US, WAITING_TODAY,
 )
 
 logger = logging.getLogger("agentos.inbox.chat")
@@ -140,6 +140,10 @@ SECTION_PLAN = "plan"
 SECTION_ALARM = "alarm"
 SECTION_MATCH = "match"
 SECTION_RECENT = "recent"
+#: A broad question's ranked items ("what should I do today"), in order.
+SECTION_PRIORITY = "priority"
+#: How many ranked items a broad question carries (it answers with 3-5).
+MAX_PRIORITY_FACTS = 10
 
 SCRIPT_DEVANAGARI = "devanagari"
 SCRIPT_LATIN = "latin"
@@ -605,6 +609,7 @@ class Selection:
     matched: int
     general: bool
     trimmed: dict = field(default_factory=dict)
+    broad: bool = False  # "what should I do today": answered with the top items, never a clarify
 
     @property
     def by_id(self) -> dict[str, Fact]:
@@ -721,6 +726,87 @@ def _newest_key(r: MailFact) -> tuple:
     return (-stamp, r.message_id)
 
 
+#: Words a broad question is made of ("aaj kya karna chahiye", "what's
+#: pending", "what needs my attention", "आज क्या करना है"), as tokens()
+#: gives them (stemmed: "focu", "need").
+_BROAD_WORDS = frozenset((
+    "aaj aj today tonight kal tomorrow hafte hafta week abhi now din day mujhe mere mera meri mai main me my mine "
+    "i paas pas kya kia kaun kaunse konse kis which what whats should shall can could would will karna karu karun "
+    "karoon karni karne kare karein kar chahiye chaiye focu focus attention need pending baaki baki bakaya bacha "
+    "kaam kam task todo to do work priority prioritie priorit important zaroori zaruri jaroori urgent dhyan dena "
+    "cheez cheeze chiz par on list plan left remaining open koi any hai hain ha is are there thing s first pehle "
+    "sabse most top look at handle deal with get done next ab let up ye yeh ka ke ki ko se mein me batao bataiye "
+    "bata tell show have got plate"
+).split()) | frozenset(
+    "आज कल अभी दिन मुझे मेरे मेरा मेरी मैं पास क्या कौन किस कौनसे करना करूँ करूं करनी करने करें चाहिए बाकी बचा "
+    "काम ज़रूरी जरूरी ध्यान देना चीज़ चीज पर लिस्ट प्लान कोई है हैं सबसे पहले पेंडिंग".split()
+)
+#: At least one of these makes it a question about what to do.
+_BROAD_ANCHORS = frozenset((
+    "karna karu karun karoon karni karne chahiye chaiye focu focus attention need pending baaki baki bakaya bacha "
+    "kaam task todo do priority prioritie priorit important zaroori zaruri jaroori urgent dhyan plan left "
+    "remaining handle plate"
+).split()) | frozenset("करना करूँ करूं करनी चाहिए बाकी बचा काम ज़रूरी जरूरी ध्यान प्लान पेंडिंग".split())
+
+
+def is_broad(question: str) -> bool:
+    """"What should I do today", "kya pending hai", "what needs my
+    attention", "आज क्या करना है": every word is about her day, none names a
+    thing. "Rahul wala kaam" or "kya invoice pending hai" is specific."""
+    words = {t for t in tokens(question) if not t.isdigit()}
+    if not words or not words & _BROAD_ANCHORS:
+        return False
+    return not {w for w in words if w not in _BROAD_WORDS and w not in STOP_WORDS}
+
+
+def _priority_items(inputs: ChatInputs, opens: list, today: date) -> list[tuple[str, str, object]]:
+    """A broad question's items in the order she should look at them:
+    today's plan, overdue deadlines (most overdue first), due today or
+    tomorrow, the longest-waiting conversations she owes a move on, then
+    what is due within :data:`ALARM_AHEAD_DAYS` and what she is chasing. One
+    email appears once."""
+    ranked: list[tuple[tuple, str, str, object]] = []  # (key, section, source, item)
+    for n, p in enumerate(inputs.plan[:MAX_PLAN_FACTS]):
+        ranked.append(((0, n), SECTION_PLAN, SOURCE_PLAN, p))
+    for o in opens:
+        due_in = _days(o.due, today)
+        waited = _waiting_days(o.waiting) or 0
+        if due_in is not None and -ALARM_LOOKBACK_DAYS <= due_in < 0:
+            key = (1, due_in, waited * -1)
+        elif due_in is not None and 0 <= due_in <= 1:
+            key = (2, due_in, -waited)
+        elif o.status in (STATUS_OVERDUE_REPLY, STATUS_WAITING_ON_US):
+            key = (3, -waited, 0 if o.status == STATUS_OVERDUE_REPLY else 1)
+        elif due_in is not None and 0 <= due_in <= ALARM_AHEAD_DAYS:
+            key = (4, due_in, -waited)
+        elif o.status == STATUS_CHASING:
+            key = (5, -waited, 0)
+        else:
+            continue
+        ranked.append((key, SECTION_PRIORITY, SOURCE_OPEN, o))
+    for r in inputs.recent:
+        if r.deadline is None or r.closed or r.from_me or getattr(r, "looks_done", False):
+            continue
+        due_in = _days(r.deadline, today)
+        if -ALARM_LOOKBACK_DAYS <= due_in < 0:
+            key = (1, due_in, 0)
+        elif 0 <= due_in <= 1:
+            key = (2, due_in, 0)
+        elif due_in <= ALARM_AHEAD_DAYS:
+            key = (4, due_in, 0)
+        else:
+            continue
+        ranked.append((key, SECTION_PRIORITY, SOURCE_INBOX, r))
+    out: list[tuple[str, str, object]] = []
+    emails: set[str] = set()
+    for _key, section, source, item in sorted(ranked, key=lambda e: (e[0], str(e[3].message_id))):
+        if not item.message_id or (section != SECTION_PLAN and item.message_id in emails):
+            continue
+        emails.add(item.message_id)
+        out.append((section, source, item))
+    return out
+
+
 def select_facts(question: str, inputs: ChatInputs, *, history_chars: int = 0) -> Selection:
     """The bounded fact set for ``question``. Order of selection: today's
     plan (<= :data:`MAX_PLAN_FACTS`), keyword matches (<= :data:`MAX_MATCH_OPEN`
@@ -734,6 +820,9 @@ def select_facts(question: str, inputs: ChatInputs, *, history_chars: int = 0) -
     query = _query(question)
     terms = [term for _, term in query]
     phrase = " ".join(t for t in tokens(question) if t not in STOP_WORDS and (len(t) >= 3 or t.isdigit()))
+    broad = is_broad(question)
+    if broad:  # "kya pending hai": the words name no thing, so they match nothing
+        query, terms, phrase = [], [], ""
     general = not terms
 
     picked: list[tuple[str, str, object, int]] = []  # (section, source, item, score)
@@ -747,11 +836,20 @@ def select_facts(question: str, inputs: ChatInputs, *, history_chars: int = 0) -
         seen.add(key)
         picked.append((section, source, item, score))
 
-    for p in inputs.plan[:MAX_PLAN_FACTS]:
-        take(SECTION_PLAN, SOURCE_PLAN, p)
-
     worktree_ok = inputs.scope.worktree_state == "ours"
     opens = list(inputs.open) if worktree_ok else []
+
+    rank_of: dict[tuple[str, str], int] = {}
+    if broad:
+        for section, source, item in _priority_items(inputs, opens, today):
+            if len(rank_of) >= MAX_PRIORITY_FACTS:
+                break
+            before = len(picked)
+            take(section, source, item)
+            if len(picked) > before:
+                rank_of[(source, item.message_id)] = len(rank_of) + 1
+    for p in inputs.plan[:MAX_PLAN_FACTS]:
+        take(SECTION_PLAN, SOURCE_PLAN, p)
     if terms:
         scored_open = []
         for index, o in enumerate(opens):
@@ -809,7 +907,7 @@ def select_facts(question: str, inputs: ChatInputs, *, history_chars: int = 0) -
                    for s, src, it, _ in entries)
 
     while picked and size(picked) > budget_chars:
-        for section in (SECTION_RECENT, SECTION_MATCH, SECTION_ALARM, SECTION_PLAN):
+        for section in (SECTION_RECENT, SECTION_MATCH, SECTION_ALARM, SECTION_PRIORITY, SECTION_PLAN):
             candidates = [i for i, e in enumerate(picked) if e[0] == section]
             if candidates:
                 if section == SECTION_MATCH:
@@ -824,6 +922,8 @@ def select_facts(question: str, inputs: ChatInputs, *, history_chars: int = 0) -
     for n, (section, source, item, _score_) in enumerate(picked, start=1):
         alias = f"f{n:02d}"
         payload = {"id": alias, "section": section, **_strip_none(_payload(section, source, item, today))}
+        if (source, item.message_id) in rank_of:
+            payload["priority"] = rank_of[(source, item.message_id)]
         if section == SECTION_MATCH and found_words.get((source, item.message_id)):
             payload["matched_words"] = list(found_words[(source, item.message_id)])
         if source == SOURCE_PLAN:
@@ -845,7 +945,7 @@ def select_facts(question: str, inputs: ChatInputs, *, history_chars: int = 0) -
         ))
     matched_kept = sum(1 for f in facts if f.section == SECTION_MATCH)
     return Selection(facts=tuple(facts), matched=matched_kept if terms else 0, general=general,
-                     trimmed=dict(trimmed))
+                     trimmed=dict(trimmed), broad=broad)
 
 
 def _payload(section: str, source: str, item, today: date) -> dict:
@@ -870,13 +970,13 @@ FACTS is a JSON list. Each fact has an "id" (f01, f02, …), a "type" and a "sec
   plan — a line of today's plan (chip, text, why), chosen for today.
   open — an open conversation: title, kind_of_mail, status ("Overdue reply" = the reader owes a reply and has been quiet; "Waiting on us" = the reader owes the next move; "Chasing" = the other side owes the reader and is quiet; "Waiting on them" = the other side has the move), next_action, waiting_days, due and due_in_days (0 = today, 1 = tomorrow, negative = overdue), mails.
   mail — one email: date, days_ago, from ("the reader" = they sent it), subject, category, summary, action (what it asks of the reader), deadline and due_in_days, her_status ("Done", "Ignore", "" = not marked), looks_done (true = the agent noted a later email suggests it is done; they has not confirmed it), note (their Notes cell).
-  section: "plan"; "match" (shares words with the question, listed in "matched_words"); "alarm" (overdue or due soon); "recent" (newest mail). A match on only part of their question (just a name they gave with other words) is usually not the one they mean.
-SCOPE says what was searched: the newest emails_searched emails from window_from to window_to, the open_shown open conversations shown out of open_total, whether older mail is still being read, and keyword_matches (how many facts share words with the question).
+  section: "plan"; "match" (shares words with the question, listed in "matched_words"); "alarm" (overdue or due soon); "priority" (a broad question: what most needs their attention); "recent" (newest mail). For a broad question, facts that matter carry "priority" (1 = first): today's plan, then overdue deadlines, then due today or tomorrow, then the conversations they have owed a move on longest. A match on only part of their question (just a name they gave with other words) is usually not the one they mean.
+SCOPE says what was searched: the newest emails_searched emails from window_from to window_to, the open_shown open conversations shown out of open_total, whether older mail is still being read, keyword_matches (how many facts share words with the question), and broad_question (true = they asked what to do or what is pending, not about one thing).
 
 Choose exactly one kind:
-  answer — the facts answer the question. End every sentence that states something from their mail with the id of each fact it rests on, like [f03] or [f03][f07]. Cite only ids from FACTS. Do not cite facts that are not relevant.
+  answer — the facts answer the question. End every sentence that states something from their mail with the id of each fact it rests on, like [f03] or [f03][f07]. Cite only ids from FACTS. Do not cite facts that are not relevant. For a broad question (broad_question true: "what should I do today", "kya pending hai", "what needs my attention") always answer: one short first sentence, then the top 3 to 5 items in "priority" order, one "- " line each ending with its id, then one short line inviting them to ask about any one of them. No plan for today is never a reason not to answer; mention it in a few words at most, or not at all.
   not_found — the facts do not show what they asked about (keyword_matches 0 and nothing else fits is the usual sign). One or two sentences: say you did not find it, and name what was searched using SCOPE numbers (the newest emails_searched emails since window_from, and the open_shown open conversations shown). Nothing else: no guesses, no "maybe", no advice. No citations.
-  clarify — the question could mean two or more different things in the facts (two different invoices, two people with that name) or is too vague to answer. Ask exactly ONE short question back, ending with "?". No citations. If the rest of their question already picks one, answer instead: "Rahul ka quote" when only one Rahul has a quote, "invoice 4471" when there is one invoice 4471.
+  clarify — the question points at ONE specific thing and two or more different facts fit it (two different invoices, two people with that name), or it cannot be understood at all. A broad question is never a clarify. Ask exactly ONE short question back, ending with "?". No citations. If the rest of their question already picks one, answer instead: "Rahul ka quote" when only one Rahul has a quote, "invoice 4471" when there is one invoice 4471.
   out_of_scope — not about their mail or work (general knowledge, chit-chat, a poem, code, the weather). One polite sentence saying you can only answer questions about their mail. No citations.
   ticket_offer — they report something wrong with the agent or their sheet, or ask you to change, fix, mark, move, delete or update anything. Say plainly that you cannot change their sheet in this version, and that they can send it to the team with "Report this to the team". No citations. Fill ticket_summary.
 
@@ -918,7 +1018,7 @@ def _date_label(day: date | None) -> str | None:
     return f"{day.day} {day.strftime('%b')}" if day else None
 
 
-def scope_payload(scope: Scope, matched: int) -> dict:
+def scope_payload(scope: Scope, matched: int, broad: bool = False) -> dict:
     shown = scope.open_shown if scope.worktree_state == "ours" else 0
     return {
         "as_of": scope.as_of.astimezone(TEAM_TIMEZONE).strftime("%Y-%m-%d %H:%M") if scope.as_of else None,
@@ -930,6 +1030,7 @@ def scope_payload(scope: Scope, matched: int) -> dict:
         "open_total": scope.open_total,
         "older_mail_still_being_read": bool(scope.reading_history),
         "keyword_matches": matched,
+        "broad_question": bool(broad),
     }
 
 
@@ -968,7 +1069,7 @@ def build_prompt(question: str, inputs: ChatInputs, selection: Selection, histor
     facts = "[\n" + ",\n".join(
         json.dumps(daily_plan._scrub(f.payload, nonce), ensure_ascii=False) for f in selection.facts
     ) + "\n]"
-    scope = json.dumps(daily_plan._scrub(scope_payload(inputs.scope, selection.matched), nonce),
+    scope = json.dumps(daily_plan._scrub(scope_payload(inputs.scope, selection.matched, selection.broad), nonce),
                        ensure_ascii=False)
     hist = json.dumps(daily_plan._scrub(history_payload(history), nonce), ensure_ascii=False)
     user = USER_TEMPLATE.format(
@@ -1261,6 +1362,17 @@ _INTERNALS = re.compile(
     re.IGNORECASE,
 )
 
+#: The closing line of a broad answer, inviting a follow-up: it states nothing
+#: from her mail, so it carries no id.
+_INVITE = re.compile(
+    r"\b(?:poochh?(?:iye|iyega|ein|en|e|o)|puchh?(?:iye|iyega|ein|en|e)|poochh?\s+(?:sakte|sakti)|"
+    r"puchh?\s+(?:sakte|sakti)|bataa?(?:iye|iyega|yein|ein|en)|ask\s+(?:me\s+)?(?:about|for)|let\s+me\s+know|"
+    r"(?:want|like)\s+(?:more\s+)?details?|(?:more|aur)\s+(?:details?|jaankari|jaanna)|"
+    r"(?:jaanna|poochh?na|puchh?na)\s+(?:ho|chahein|chahte)|(?:bata|batla)\s*(?:dijiye|dijiyega|dein|dena)|"
+    r"(?:details?|jaankari)\s+chahiye)\b"
+    r"|पूछ(?:िए|िये|ें|िएगा|\s*सकते|ना\s*हो)|बताइए|बताइएगा|बताएं|बताएँ|बता\s*दीजिए|जानना\s*(?:हो|चाहते)",
+    re.IGNORECASE,
+)
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?।])\s+(?=\S)")
 _LIST_LEAD = re.compile(r"^\s*(?:[-•*]|\d{1,2}[.)])\s+")
 _WORD = re.compile(r"[\wऀ-ॿ]+")
@@ -1564,6 +1676,9 @@ def check(data: dict, selection: Selection, question: str, scope: Scope, *, nonc
             if following and _LIST_LEAD.match(following[0]) and _ALIAS.search(following[0]) \
                     and not _LIST_LEAD.match(s):
                 continue
+            if i == len(sentences) - 1 and i > 0 and later_cited is False and _INVITE.search(body) \
+                    and not _NUMBER.search(body) and any(_ALIAS.search(t) for t in sentences[:i]):
+                continue  # "kisi ke baare mein aur jaanna ho to poochiye": an invitation, not a fact
             return "uncited_sentence"
 
     # A status claim rests on a fact cited in its own sentence (or its own
@@ -1857,6 +1972,12 @@ def answer(question: str, inputs: ChatInputs, history: list[dict] | None, *, unt
             if named:
                 fallback, code = result, "clarify_one_match"
                 result = code
+        if not isinstance(result, str) and selection.broad and attempt == 1 \
+                and result.kind in (KIND_CLARIFY, KIND_NOT_FOUND) \
+                and any(f.section in (SECTION_PRIORITY, SECTION_PLAN, SECTION_ALARM) for f in selection.facts) \
+                and until - time.monotonic() >= REASK_MIN_SECONDS:
+            fallback, code = result, "broad_not_answered"
+            result = code
         if isinstance(result, str) and fallback is not None and attempt == 2:
             result = fallback  # the honest clarify stands
         if not isinstance(result, str):
@@ -1881,6 +2002,13 @@ def answer(question: str, inputs: ChatInputs, history: list[dict] | None, *, unt
             break
         if isinstance(parsed, str):
             correction = summarise.RE_ASK.format(reason=parsed)
+        elif code == "broad_not_answered":
+            correction = (
+                "They asked a broad question about what needs their attention, so it is not ambiguous and the "
+                'facts do answer it: answer (kind answer) with the top 3 to 5 items in "priority" order, one "- " '
+                "line each ending with its id, then one short line inviting them to ask about any one. Return the "
+                "whole JSON object and nothing else."
+            )
         elif code == "clarify_one_match":
             correction = (
                 f"Every word of their question matches one email, fact {single_full_match(question, selection)}, "

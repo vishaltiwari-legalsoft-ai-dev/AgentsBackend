@@ -1068,3 +1068,175 @@ def test_a_real_ambiguity_is_answered_with_one_call(breaker):
     clarify = _reply("clarify", "Kaunsa Rahul — Rahul Mehta ya Rahul Khanna?")
     result, llm = _ask("Rahul wala kaam ho gaya?", clarify, inputs=_two_rahuls())
     assert isinstance(result, Answered) and result.kind == "clarify" and len(llm.conversations) == 1
+
+
+# --------------------------------------------------------------------------- #
+# Broad questions ("what should I do today") are answered, never clarified
+# --------------------------------------------------------------------------- #
+
+BROAD_QUESTIONS = [
+    "Aaj mujhe kya karna chahiye?", "Aaj kya karna chahiye?", "Kya pending hai mere paas?", "Kya baaki hai?",
+    "Kya koi kaam pending hai?", "Aaj ka plan kya hai?", "Sabse zaroori kaam kya hai?",
+    "आज मुझे क्या करना चाहिए?", "मेरे पास क्या बाकी है?", "क्या पेंडिंग है?",
+    "What should I focus on today?", "What needs my attention?", "What's pending?", "What do I need to do today?",
+    "What are my priorities?", "What's on my plate today?",
+]
+SPECIFIC_QUESTIONS = [
+    "What about that one?", "Rahul wala kaam ho gaya?", "Kya invoice pending hai?", "Kya GST ka kaam baaki hai?",
+    "Rahul ko kya reply karna hai?", "Is hafte kaun se kaam overdue hain?", "वो मेल कहाँ है?", "Invoice ka kya hua?",
+    "What do I need to send Vikram?", "Mere liye ek shayari likho",
+]
+
+
+@pytest.mark.parametrize("question", BROAD_QUESTIONS)
+def test_a_question_about_her_day_is_broad(question):
+    assert chat.is_broad(question)
+
+
+@pytest.mark.parametrize("question", SPECIFIC_QUESTIONS)
+def test_a_question_that_names_a_thing_or_names_nothing_is_not_broad(question):
+    assert not chat.is_broad(question)
+
+
+def _busy(plan=True) -> ChatInputs:
+    """No plan (past midnight) or a plan, many open conversations, one row
+    overdue: the owner's shape."""
+    rows = [
+        _row("m-late", day=6, sender="Accounts <accounts@acme.example>", subject="Reminder: invoice #4398",
+             category="finance", summary="Invoice #4398 is pending and unpaid.", action="Pay invoice #4398",
+             deadline=date(2026, 12, 2)),
+        _row("m-news", day=8, sender="Pending Digest <news@digest.example>", subject="Pending items digest",
+             category="newsletter_promo", summary="Pending offers newsletter."),
+        _row("m-fyi", day=8, subject="Pending approvals report", summary="A report on pending approvals."),
+    ]
+    opens = [
+        _open("Vendor onboarding - Initech", "m-chase", status="Chasing", waiting="9 days"),
+        _open("Office lease - Kavita", "m-them", status="Waiting on them", waiting="12 days"),
+        _open("Interview panel - Ananya", "m-tmrw", next_action="Confirm the panel", waiting="1 day",
+              due=date(2026, 12, 10)),
+        _open("Globex renewal", "m-reply", status="Overdue reply", next_action="Propose a call", waiting="4 days"),
+        _open("Payroll sheet", "m-us7", next_action="Send the attendance sheet", waiting="7 days"),
+        _open("Q1 quote - Rahul", "m-soon", status="Waiting on them", waiting="2 days", due=date(2026, 12, 12)),
+        _open("Laptop request", "m-us2", next_action="Approve the laptop", waiting="2 days"),
+    ]
+    plans = [PlanFact("Reply", "Propose a call time to Amit.", "overdue reply", "m-reply"),
+             PlanFact("Deadline", "Confirm the interview panel.", "due tomorrow", "m-tmrw")] if plan else []
+    return _inputs(recent=rows, open_=opens, plan=plans)
+
+
+def _ranked(sel) -> list[str]:
+    return [f.message_id for f in sorted((f for f in sel.facts if "priority" in f.payload),
+                                         key=lambda f: f.payload["priority"])]
+
+
+def test_a_broad_question_ranks_overdue_then_due_soon_then_the_longest_wait():
+    sel = select_facts("Aaj mujhe kya karna chahiye?", _busy(plan=False))
+    assert sel.broad and sel.matched == 0
+    assert _ranked(sel)[:5] == ["m-late", "m-tmrw", "m-us7", "m-reply", "m-us2"]
+    ranked = _ranked(sel)
+    assert ranked.index("m-soon") > ranked.index("m-us2") and ranked.index("m-chase") > ranked.index("m-soon")
+    assert "m-them" not in ranked  # the other side has the move
+
+
+def test_with_a_plan_the_plan_comes_first_and_an_email_is_listed_once():
+    sel = select_facts("What should I focus on today?", _busy(plan=True))
+    ranked = _ranked(sel)
+    assert ranked[:3] == ["m-reply", "m-tmrw", "m-late"]
+    plan_sources = [f.source for f in sel.facts if f.message_id in ("m-reply", "m-tmrw") and "priority" in f.payload]
+    assert plan_sources == [chat.SOURCE_PLAN, chat.SOURCE_PLAN]
+
+
+def test_a_broad_question_matches_none_of_its_own_words():
+    sel = select_facts("Kya pending hai mere paas?", _busy(plan=False))
+    assert not [f for f in sel.facts if f.section == chat.SECTION_MATCH]
+    assert "m-news" not in [f.message_id for f in sel.facts]  # noise, even though it says "pending"
+    specific = select_facts("Kya invoice pending hai?", _busy(plan=False))
+    assert not specific.broad and specific.matched >= 1
+
+
+def test_the_model_is_told_the_question_is_broad():
+    inputs = _busy(plan=False)
+    for question, flag in (("आज मुझे क्या करना चाहिए?", True), ("Rahul wala kaam ho gaya?", False)):
+        sel = select_facts(question, inputs)
+        _, user = chat.build_prompt(question, inputs, sel, [], nonce="n0nce")
+        assert f'"broad_question": {"true" if flag else "false"}' in user
+    assert "A broad question is never a clarify" in chat.SYSTEM_PROMPT
+
+
+def _broad_answer(sel, lang="hinglish") -> str:
+    a, b, c = (next(f.id for f in sel.facts if f.message_id == m) for m in ("m-late", "m-tmrw", "m-us7"))
+    if lang == "hindi":
+        return (f"आज के लिए ये काम सबसे ज़रूरी हैं:\n- इनवॉइस #4398 का भुगतान बाकी है [{a}]\n"
+                f"- इंटरव्यू पैनल कन्फ़र्म करना है [{b}]\n- पेरोल शीट भेजनी है [{c}]\n"
+                "किसी के बारे में और जानना हो तो पूछिए।")
+    if lang == "english":
+        return (f"Here is what needs your attention first:\n- Invoice #4398 is overdue [{a}]\n"
+                f"- Confirm the interview panel [{b}]\n- Send the payroll attendance sheet [{c}]\n"
+                "Ask me about any one of them for details.")
+    return (f"Aaj ke liye ye kaam sabse zaroori hain:\n- Invoice #4398 ka payment baaki hai [{a}]\n"
+            f"- Interview panel confirm karna hai [{b}]\n- Payroll sheet bhejni hai [{c}]\n"
+            "Kisi ke baare mein aur jaanna ho to poochiye.")
+
+
+@pytest.mark.parametrize("lang,question", [("hinglish", "Aaj mujhe kya karna chahiye?"),
+                                           ("hindi", "आज मुझे क्या करना चाहिए?"),
+                                           ("english", "What should I focus on today?")])
+def test_a_broad_answer_may_close_with_an_uncited_invitation(lang, question):
+    inputs = _busy(plan=False)
+    result = _check("answer", lambda s: _broad_answer(s, lang), question=question, inputs=inputs)[0]
+    assert isinstance(result, chat.Checked), result
+
+
+@pytest.mark.parametrize("invite", [
+    "Kisi ek ke baare mein poochna ho to bata dijiye.",   # the live reply that was refused (B02)
+    "Kisi par detail chahiye to bataiye.",
+    "किसी के बारे में पूछना हो तो बता दीजिए।",
+])
+def test_other_invitation_forms_close_a_broad_answer(invite):
+    inputs = _busy(plan=False)
+    q = "आज मुझे क्या करना चाहिए?" if "किसी" in invite else "Aaj mujhe kya karna chahiye?"
+    lang = "hindi" if "किसी" in invite else "hinglish"
+    text = lambda s: _broad_answer(s, lang).rsplit("\n", 1)[0] + "\n" + invite  # noqa: E731
+    result = _check("answer", text, question=q, inputs=inputs)[0]
+    assert isinstance(result, chat.Checked), result
+
+
+def test_an_uncited_closing_line_that_states_something_is_still_rejected():
+    inputs = _busy(plan=False)
+    text = lambda s: _broad_answer(s).rsplit("\n", 1)[0] + "\nGlobex wale Amit ne bhi call karne ko kaha hai."  # noqa: E731
+    assert _check("answer", text, question="Aaj mujhe kya karna chahiye?", inputs=inputs)[0] == "uncited_sentence"
+
+
+def test_a_clarify_on_a_broad_question_gets_one_ask_to_answer(breaker):
+    clarify = _reply("clarify", "Aaj ke liye aapki plan mein koi line nahi dikh rahi, to kis cheez ke baare mein "
+                                "dekhna chahte hain: meetings, pending replies ya deadline wale kaam?")
+
+    def grounded(user):
+        facts = json.loads(user.split("FACTS:\n", 1)[1].split("\nEARLIER CHAT", 1)[0])
+        ids = {f.get("title") or f.get("subject"): f["id"] for f in facts}
+        a, b = ids["Reminder: invoice #4398"], ids["Interview panel - Ananya"]
+        return _reply("answer", f"Aaj ke liye ye sabse zaroori hain:\n- Invoice #4398 ka payment baaki hai [{a}]\n"
+                                f"- Interview panel confirm karna hai [{b}]\nKisi ke baare mein aur poochiye.", [a, b])
+
+    result, llm = _ask("Aaj mujhe kya karna chahiye?", clarify, grounded, inputs=_busy(plan=False))
+    assert isinstance(result, Answered) and result.kind == "answer"
+    assert result.cites == ["m-late", "m-tmrw"] and result.dropped == {"broad_not_answered": 1}
+    assert "broad question" in llm.conversations[1][-1].content and "priority" in llm.conversations[1][-1].content
+
+
+def test_a_genuine_ambiguity_still_clarifies_with_one_call(breaker):
+    clarify = _reply("clarify", "Kaunsa Rahul — Rahul Mehta ya Rahul Khanna?")
+    result, llm = _ask("Rahul wala mail?", clarify, inputs=_two_rahuls())
+    assert isinstance(result, Answered) and result.kind == "clarify" and len(llm.conversations) == 1
+
+
+@pytest.mark.parametrize("closing", [
+    "Invoice wala payment ho gaya hai, aur jaanna ho to poochiye.",
+    "Vivek ko reply bhej diya gaya hai, let me know if you want more details.",
+    "Interview panel confirm ho chuka hai, kuch aur poochna ho to bata dijiye.",
+])
+def test_an_invitation_cannot_carry_an_uncited_status_claim(closing):
+    inputs = _busy(plan=False)
+    text = lambda s: _broad_answer(s).rsplit("\n", 1)[0] + "\n" + closing  # noqa: E731
+    result = _check("answer", text, question="Aaj mujhe kya karna chahiye?", inputs=inputs)[0]
+    assert isinstance(result, str), result

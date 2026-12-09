@@ -11723,6 +11723,7 @@ def test_chat_an_answer_whose_citations_do_not_match_what_was_read_is_not_shown(
 def test_chat_hands_the_model_her_last_three_turns_and_the_ops_line_carries_no_words(chatting, chat_core, caplog):
     for n in range(4):
         pipeline.chat_send(UID, f"question {n}", f"cid-0000-000{n}", now=NOW + timedelta(minutes=n))
+    caplog.clear()  # at INFO in some test orders the four earlier questions' ops lines are already here
     with caplog.at_level(_logging.INFO, logger="agentos.inbox.pipeline"):
         pipeline.chat_send(UID, "the fifth", "cid-0000-0005", now=NOW + timedelta(minutes=9))
     assert [t["question"]["text"] for t in chat_core.asked[-1]["history"]] == ["question 1", "question 2", "question 3"]
