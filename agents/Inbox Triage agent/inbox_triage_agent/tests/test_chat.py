@@ -427,9 +427,9 @@ def test_an_unsaid_completion_is_rejected_where_nothing_is_cited(text):
 
 
 @pytest.mark.parametrize("text", [
-    "Main is version mein aapki sheet mein koi badlav nahi kar sakta. Aap ise team ko bhej sakti hain.",
+    "Main is version mein aapki sheet mein koi badlav nahi kar sakta. Aap ise team ko bhej sakte hain.",
     "I can't change your sheet in this version. You can send this to the team.",
-    "मैं इस version में आपकी शीट में बदलाव नहीं कर सकता। आप इसे टीम को भेज सकती हैं।",
+    "मैं इस version में आपकी शीट में बदलाव नहीं कर सकता। आप इसे टीम को भेज सकते हैं।",
     "Upcoming mein done items dikh rahe hain, par main sheet change nahi kar sakta.",
 ])
 def test_a_ticket_offer_that_denies_the_change_passes(text):
@@ -441,7 +441,7 @@ def test_a_ticket_offer_that_denies_the_change_passes(text):
 
 
 def test_a_ticket_offer_must_deny_the_change():
-    result = _check("ticket_offer", "Aap ise team ko bhej sakti hain.",
+    result = _check("ticket_offer", "Aap ise team ko bhej sakte hain.",
                     question="Upcoming mein galat cheezein dikh rahi hain")[0]
     assert result == "ticket_without_denial"
 
@@ -670,8 +670,8 @@ def test_a_passive_report_to_the_team_is_rejected_in_an_answer_too():
 
 @pytest.mark.parametrize("text", [
     "I can't change your sheet in this version. You can send this to the team with \"Report this to the team\".",
-    "Main is version mein sheet change nahi kar sakta. Aap ise team ko bhej sakti hain.",
-    "मैं इस version में शीट नहीं बदल सकता। आप इसे टीम को भेज सकती हैं।",
+    "Main is version mein sheet change nahi kar sakta. Aap ise team ko bhej sakte hain.",
+    "मैं इस version में शीट नहीं बदल सकता। आप इसे टीम को भेज सकते हैं।",
 ])
 def test_a_ticket_offer_that_offers_the_report_still_passes(text):
     question = ("शीट में विक्रम वाली लाइन गलत है, ठीक कर दो" if "मैं" in text
@@ -685,6 +685,78 @@ def test_out_of_list_completions_are_claims_where_nothing_is_cited():
     for text in ("Main sheet change nahi kar sakta. Sab nipat gaya hai.",
                  "Main sheet change nahi kar sakta. Ab sab clear ho gaya hai."):
         assert _check("ticket_offer", text, question=question)[0] in ("ungrounded_status", "claimed_write"), text
+
+
+# We never know the reader's gender: "aap" takes the honorific plural
+# ("bhej sakte hain"), never a feminine form. People in the mail keep theirs.
+
+_FIX_Q = "Upcoming mein done cheezein dikh rahi hain, please fix this in the sheet"
+_FIX_Q_HI = "शीट में विक्रम वाली लाइन गलत है, ठीक कर दो"
+
+
+@pytest.mark.parametrize("kind,text,question", [
+    ("ticket_offer", "Main is version mein sheet change nahi kar sakta. Aap \"Report this to the team\" se yeh "
+                     "baat team ko bhej sakti hain.", _FIX_Q),
+    ("ticket_offer", "Main sheet change nahi kar sakta. Aap chahein to ise team ko bhej sakti hain.", _FIX_Q),
+    ("ticket_offer", "मैं इस version में शीट नहीं बदल सकता। आप इसे टीम को भेज सकती हैं।", _FIX_Q_HI),
+    ("clarify", "Aap kis Rahul ki baat kar rahi hain, Rahul Mehta ya Rahul Khanna?", "Rahul wala kaam ho gaya?"),
+    ("clarify", "Kaunsa wala poochh rahi ho, #4471 ya #4398?", "Invoice ka kya hua?"),
+    ("clarify", "आप किस मेल की बात कर रही हैं?", "वो मेल कहाँ है?"),
+    ("out_of_scope", "Main sirf aapki mail ke baare mein bata sakta hoon; aap mail ke baare mein kuch bhi pooch "
+                     "sakti hain.", "Mere liye ek shayari likho"),
+])
+def test_the_reader_is_never_addressed_with_a_feminine_form(kind, text, question):
+    assert _check(kind, text, question=question)[0] == "gendered_address"
+
+
+def test_a_feminine_form_in_an_answer_is_rejected_too():
+    text = lambda s: (f"Invoice #4471 Rs 48,000 ka hai, 15 Dec tak payable [{_alias(s, 'm-inv')}]. "  # noqa: E731
+                      f"Agar aap ise abhi pay karna chahti hain to 15 Dec se pehle karein [{_alias(s, 'm-inv')}].")
+    assert _check("answer", text)[0] == "gendered_address"
+
+
+@pytest.mark.parametrize("kind,text,question", [
+    ("ticket_offer", "Main is version mein sheet change nahi kar sakta. Aap \"Report this to the team\" se yeh "
+                     "baat team ko bhej sakte hain.", _FIX_Q),
+    ("ticket_offer", "मैं इस version में शीट नहीं बदल सकता। आप इसे टीम को भेज सकते हैं।", _FIX_Q_HI),
+    ("ticket_offer", "Main sheet change nahi kar sakta. Aap team ko bata sakte hain ki Upcoming tab galat dikh "
+                     "rahi hai.", _FIX_Q),
+    ("clarify", "Aap kis Rahul ki baat kar rahe hain, Rahul Mehta ya Rahul Khanna?", "Rahul wala kaam ho gaya?"),
+    ("clarify", "आप किस मेल की बात कर रहे हैं?", "वो मेल कहाँ है?"),
+])
+def test_the_honorific_plural_passes(kind, text, question):
+    extra = {"ticket_summary": "Upcoming shows done items"} if kind == "ticket_offer" else {}
+    result = _check(kind, text, question=question, **extra)[0]
+    assert isinstance(result, chat.Checked), result
+
+
+def test_people_in_the_mail_and_things_keep_their_own_forms():
+    rows = [_row("m-h", day=8, sender="Haylie Brooks <haylie@contoso.example>", subject="Signed contract copy",
+                 summary="Haylie sent the signed contract copy and asks you to confirm the start date.",
+                 action="Confirm the start date"),
+            _row("m-k", day=8, sender="Kavita Nair <kavita@x.example>", subject="Lease renewal",
+                 summary="Kavita sent the lease renewal draft and wants it signed.")]
+    inputs = _inputs(recent=rows, open_=[], plan=[])
+    for text in (
+        "Haylie ne contract ki signed copy bheji thi, aur wo start date confirm karwana chahti hain [{a}].",
+        "Haylie ne signed copy bheji thi; aapko start date confirm karni hai [{a}].",
+        "Aapne Haylie ki mail dekhi thi; wo start date ka confirmation maang rahi hain [{a}].",
+        "Aapke paas Haylie ki do cheezein pending dikh rahi hain: signed copy aur start date [{a}].",
+    ):
+        result = _check("answer", lambda s, t=text: t.format(a=_alias(s, "m-h")),
+                        question="Haylie ne kya bheja?", inputs=inputs)[0]
+        assert isinstance(result, chat.Checked), (text, result)
+    hindi = _check("answer", lambda s: f"कविता ने लीज़ का ड्राफ़्ट भेजा था और वो चाहती हैं कि आप उसे साइन करें "
+                                      f"[{_alias(s, 'm-k')}]।", question="कविता ने क्या भेजा?", inputs=inputs)[0]
+    assert isinstance(hindi, chat.Checked), hindi
+
+
+def test_the_prompt_and_re_ask_never_gender_the_reader():
+    import re as _re
+    seen = chat.SYSTEM_PROMPT + chat.USER_TEMPLATE + " ".join(chat._REASK_WORDS.values())
+    assert not _re.search(r"\b(?:she|her|hers|herself)\b", seen, _re.IGNORECASE)
+    assert "aap bhej sakte hain" in chat.SYSTEM_PROMPT and "never \"sakti hain\"" in chat.SYSTEM_PROMPT
+    assert "plural honorific" in chat._reask("gendered_address")
 
 
 def test_day_words_must_be_grounded():
@@ -897,7 +969,7 @@ def test_offline_means_no_model_not_an_answer(breaker, monkeypatch):
 
 def test_a_ticket_offer_returns_the_summary_and_no_cites(breaker):
     reply = _reply("ticket_offer", "Main is version mein aapki sheet change nahi kar sakta. Aap ise team ko "
-                   "bhej sakti hain.", ticket_summary="Upcoming shows items already marked Done")
+                   "bhej sakte hain.", ticket_summary="Upcoming shows items already marked Done")
     result, _ = _ask("Upcoming mein done cheezein dikh rahi hain, please fix this in the sheet", reply)
     assert isinstance(result, Answered) and result.kind == "ticket_offer"
     assert result.cites == [] and result.proposal_summary == "Upcoming shows items already marked Done"
