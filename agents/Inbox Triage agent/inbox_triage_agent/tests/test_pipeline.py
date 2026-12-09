@@ -11726,6 +11726,63 @@ def test_chat_report_files_one_ask_with_her_words_verbatim_and_no_mail_words_in_
         ("WARNING", f"a12 chat ticket filed: ask={ask_id} user={user_label(UID)}")]
 
 
+import importlib.util as _importlib_util  # noqa: E402
+import re as _re  # noqa: E402
+from pathlib import Path as _Path  # noqa: E402
+
+_MONITORING_SCRIPT = _Path(__file__).resolve().parents[4] / "scripts" / "provision_a12_monitoring.py"
+
+
+def _a12_monitoring():
+    spec = _importlib_util.spec_from_file_location("provision_a12_monitoring_under_test", _MONITORING_SCRIPT)
+    module = _importlib_util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_chat_ticket_alert_matches_the_line_a_report_really_logs_and_no_near_miss(chatting, caplog):
+    """F2 (security review 2026-12-09): the "[a12] Problem reported" policy's
+    patterns, run against the record the code emits, formatted as
+    ``app/main.py``'s ``logging.basicConfig`` writes it to stderr — which is
+    the ``textPayload`` Cloud Run stores (read from live entries). The first
+    filter was a bare substring: any signed-in user's ``POST /api/asks``
+    with that text in ``page`` mailed the team a ticket that did not exist."""
+    mon = _a12_monitoring()
+    text_re, message_re = _re.compile(mon.TICKET_TEXT_RE), _re.compile(mon.TICKET_MESSAGE_RE)
+    with caplog.at_level(_logging.INFO):
+        pipeline.chat_report(UID, REPORT, CHAT_CID, sender=_sender, now=NOW)
+    as_stderr = _logging.Formatter(_logging.BASIC_FORMAT)
+    ask_id = pipeline._chat_ask_id(UID, CHAT_CID)
+    assert [as_stderr.format(r) for r in caplog.records if text_re.search(as_stderr.format(r))] == [
+        f"WARNING:agentos.inbox.pipeline:a12 chat ticket filed: ask={ask_id} user={user_label(UID)}"]
+    [record] = [r for r in caplog.records if message_re.search(r.getMessage())]
+    assert (record.name, record.levelname) == (mon.TICKET_LOGGER, "WARNING"), "the structured arm's logger and level"
+
+    ask, who = "0123456789abcdef" * 2, "0123456789ab"
+    for forged in (
+        "INFO:agentos.admin:asks: u@x filed feedback ask 1 from 'a12 chat ticket filed: ask=0'",
+        f"INFO:agentos.admin:asks: u@x filed issue ask 1 from 'a12 chat ticket filed: ask={ask} user={who}'",
+        f"INFO:agentos.inbox.pipeline:a12 chat ticket filed: ask={ask} user={who}",
+        f"WARNING:agentos.inbox.chat:a12 chat ticket filed: ask={ask} user={who}",
+        f"WARNING:agentosXinboxXpipeline:a12 chat ticket filed: ask={ask} user={who}",
+        f"WARNING:agentos.inbox.pipeline:a12 chat ticket filed: ask=0 user={who}",
+        f"WARNING:agentos.inbox.pipeline:a12 chat ticket filed: ask={ask.upper()} user={who}",
+        f"WARNING:agentos.inbox.pipeline:a12 chat ticket filed: ask={ask} user={who} and more",
+        f" WARNING:agentos.inbox.pipeline:a12 chat ticket filed: ask={ask} user={who}",
+    ):
+        assert not text_re.search(forged), forged
+    assert text_re.search(f"WARNING:agentos.inbox.pipeline:a12 chat ticket filed: ask={ask} user={who}")
+
+    flt = mon.TICKET_LOG
+    assert f'textPayload=~"{mon.TICKET_TEXT_RE}"' in flt and f'jsonPayload.message=~"{mon.TICKET_MESSAGE_RE}"' in flt
+    assert 'logName="projects/' + mon.PROJECT + '/logs/run.googleapis.com%2Fstderr"' in flt
+    assert "severity=WARNING" in flt and f'labels.python_logger="{mon.TICKET_LOGGER}"' in flt
+    assert not _re.search(r'[\w.]:"', flt), "no substring (field:\"...\") arm is left"
+    assert "\\" not in flt, "no escapes for the filter language to reinterpret"
+    policy = mon.desired_policies({mon.CHANNEL_ALERTS: "c1", mon.CHANNEL_ONCALL: "c2"})[mon.TICKET_POLICY]
+    assert policy["conditions"][0]["conditionMatchedLog"]["filter"] == flt
+
+
 def test_chat_report_twice_with_the_same_message_files_one_ask_and_says_so_once(chatting, caplog):
     with caplog.at_level(_logging.INFO):
         first = pipeline.chat_report(UID, REPORT, CHAT_CID, sender=_sender, now=NOW)

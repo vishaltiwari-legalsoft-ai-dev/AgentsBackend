@@ -36,7 +36,9 @@ And a third a12 policy, which is not about the cron at all:
   how the team hears. Filtered to ``service_name="agentsbackend"`` exactly, so
   staging stays quiet; at most one e-mail per 5 minutes (two reports in that
   window are one e-mail; the Asks badge shows both). The line carries no words
-  of hers and no subject - the report itself is in Admin -> Asks.
+  of hers and no subject - the report itself is in Admin -> Asks. The filter
+  is anchored to that logger, level and exact shape (see ``TICKET_LOG``): an
+  unanchored substring let any signed-in user fake it (security review F2).
 
 And one shared policy, folded in because the same incident exposed it:
 
@@ -95,11 +97,39 @@ SCHED_POLICY = "AgentOS cron - a scheduled job logged an error"
 TICKET_POLICY = "a12 chat ticket filed"
 
 #: ``pipeline.chat_report`` logs exactly ``a12 chat ticket filed: ask=<id> user=<hash>``
-#: at WARNING; Cloud Run carries a stdlib log line as textPayload. The
-#: jsonPayload arm keeps the policy right if logging ever becomes structured.
+#: at WARNING on the ``agentos.inbox.pipeline`` logger: the ask id is
+#: sha256(...)[:32] and the user a 12-hex ``user_label``.
+#:
+#: The filter matches THAT line and nothing else (security review F2,
+#: 2026-12-09): the first version matched the bare substring anywhere, so a
+#: ``POST /api/asks`` whose ``page`` carried the words - logged at INFO by
+#: another logger - mailed the team a ticket that did not exist.
+#:
+#: What Cloud Logging receives, read from live entries on 2026-12-09
+#: (``WARNING:agentos.inbox:a12 revoked connections: n=1 ...``): ``app/main.py``'s
+#: ``logging.basicConfig`` writes ``LEVEL:logger:message`` to stderr; Cloud Run
+#: stores each line as ``textPayload`` under ``run.googleapis.com/stderr`` with
+#: NO severity (DEFAULT). The level and logger can therefore only be pinned in
+#: the text, from its first character to its last.
+#:
+#: The jsonPayload arm keeps the policy right if logging becomes structured:
+#: then the entry's own severity is real, google-cloud-logging's handlers put
+#: the logger in ``labels.python_logger`` (a hand-rolled JSON formatter usually
+#: in ``jsonPayload.logger``), and the message is pinned the same way.
+#:
+#: ``[.]`` rather than ``\.``: no backslash escaping inside the filter string.
+#: These patterns read the same in RE2 (Cloud Logging) and Python ``re`` (the
+#: tests pin them against the line the code really emits).
+TICKET_LOGGER = "agentos.inbox.pipeline"
+TICKET_MESSAGE_RE = "^a12 chat ticket filed: ask=[0-9a-f]{32} user=[0-9a-f]{12}$"
+TICKET_TEXT_RE = "^WARNING:" + TICKET_LOGGER.replace(".", "[.]") + ":" + TICKET_MESSAGE_RE[1:]
 TICKET_LOG = (
     f'resource.type="cloud_run_revision" AND resource.labels.service_name="{SERVICE}" '
-    'AND (textPayload:"a12 chat ticket filed: ask=" OR jsonPayload.message:"a12 chat ticket filed: ask=")'
+    f'AND ((logName="projects/{PROJECT}/logs/run.googleapis.com%2Fstderr" '
+    f'AND textPayload=~"{TICKET_TEXT_RE}") '
+    f'OR (severity=WARNING '
+    f'AND (labels.python_logger="{TICKET_LOGGER}" OR jsonPayload.logger="{TICKET_LOGGER}") '
+    f'AND jsonPayload.message=~"{TICKET_MESSAGE_RE}"))'
 )
 
 REQUEST_LOG = (
