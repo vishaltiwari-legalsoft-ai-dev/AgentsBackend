@@ -11400,12 +11400,18 @@ def chatting(connected, sheet, chat_core, monkeypatch) -> FakeStore:
     sheet.worktree = [_worktree_row("18c2aaaa0001")]
     doc = connected.connections[UID]
     doc["worktree"] = {"state": "ours", "total": 7, "rows": 1}
-    doc["plan"] = {"date": "2026-09-18", "state": dashboard.PLAN_OK, "rows": [
-        {"chip": dashboard.CHIP_REPLY, "text": "Reply on the NDA", "why": "They asked twice",
-         "link": message_link("18c2aaaa0001"), "caution": False},
-        {"chip": dashboard.CHIP_REPLY, "text": "Not one of ours", "why": "x",
-         "link": "https://evil.example/#inbox/18c2aaaa0001", "caution": False},
-    ]}
+    # The ``plan`` record as the owner's live connection document carries it
+    # (2026-12-09): exactly these keys, ``outcome`` and NO ``state`` — the
+    # chat once read ``state`` and never saw a plan.
+    doc["plan"] = {
+        "attempt_hour": 8, "attempts": 1, "code": "", "date": "2026-09-18", "day": "2026-09-18",
+        "headline": "1 thing to do today", "notice": "", "on_sheet": "board-1",
+        "outcome": dashboard.OUTCOME_OK, "reason": "", "retry": False, "rows": [
+            {"chip": dashboard.CHIP_REPLY, "text": "Reply on the NDA", "why": "They asked twice",
+             "link": message_link("18c2aaaa0001"), "caution": False},
+            {"chip": dashboard.CHIP_REPLY, "text": "Not one of ours", "why": "x",
+             "link": "https://evil.example/#inbox/18c2aaaa0001", "caution": False},
+        ]}
     return connected
 
 
@@ -11744,6 +11750,50 @@ def test_chat_leaves_out_yesterdays_plan_and_rows_whose_message_id_is_not_a_mail
     assert inputs.plan == [] and len(inputs.open) == 1
     assert [r.message_id for r in inputs.recent] == ["18c2aaaa0001", "18c2aaaa0002"]
 
+
+@pytest.mark.parametrize("change", [
+    {"outcome": dashboard.OUTCOME_UNAVAILABLE},   # today's attempt failed: the rows are an older plan's
+    {"outcome": dashboard.OUTCOME_EMPTY, "rows": []},
+    {"outcome": None},
+    {"state": dashboard.PLAN_OK, "outcome": dashboard.OUTCOME_UNAVAILABLE},  # outcome decides, not state
+])
+def test_chat_reads_todays_plan_only_when_todays_attempt_made_one(chatting, chat_core, change):
+    chatting.connections[UID]["plan"].update(change)
+    pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    assert chat_core.asked[0]["inputs"].plan == []
+
+
+#: A Worktree row as the owner's sheet holds one (shape of her row 2 on
+#: 2026-12-09: no next action, no due date, one mail), Latest left to the case.
+def _real_worktree_row(latest: str) -> list[str]:
+    return ["Updated invitation: weekly sync", "Meeting", "Overdue reply", "", "29 days", "", "1", latest]
+
+
+@pytest.mark.parametrize("latest, message_id", [
+    # What the fixed read answers for the text the agent writes (FORMULA = as stored).
+    (message_link("18c2bbbb0001"), "18c2bbbb0001"),
+    # A HYPERLINK formula answers its source under FORMULA; its target is taken.
+    ('=HYPERLINK("' + message_link("18c2bbbb0001") + '","Open email")', "18c2bbbb0001"),
+    ('=hyperlink( "' + message_link("18c2bbbb0001") + '" ; "Open email" )', "18c2bbbb0001"),
+    # What the formatted read answered on her sheet: the words, not a link.
+    ("Open email", None),
+    ('=HYPERLINK("https://evil.example/#inbox/18c2bbbb0001","Open email")', None),
+    ('=HYPERLINK("' + message_link("18c2bbbb0001") + '&x","Open email")', None),
+    ('=HYPERLINK(A1,"Open email")', None),
+    ('=IF(1,HYPERLINK("' + message_link("18c2bbbb0001") + '","Open email"))', None),
+])
+def test_chat_takes_a_worktree_rows_mail_from_its_latest_link_as_stored(
+    chatting, sheet, chat_core, latest, message_id
+):
+    sheet.worktree = [_real_worktree_row(latest)]
+    pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    inputs = chat_core.asked[0]["inputs"]
+    if message_id is None:
+        assert inputs.open == [] and inputs.scope.open_shown == 0
+        return
+    assert inputs.open == [_OpenFact("Updated invitation: weekly sync", "Meeting", "Overdue reply", "",
+                                     "29 days", None, 1, message_id)]
+    assert inputs.scope.open_shown == 1
 
 
 def test_chat_an_answer_that_could_not_be_stored_is_still_hers(chatting, chat_core, caplog):

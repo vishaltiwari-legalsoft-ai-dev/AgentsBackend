@@ -91,6 +91,27 @@ class RealDate(str):
         return self
 
 
+class LinkCell(str):
+    """A link cell as Midnight stores it: the URL as TEXT, shown as the words
+    "Open email" by the column's number format (``sheet_style.LINK_NUMBER_FORMAT``).
+    A ``FORMATTED_VALUE`` read answers the words; ``FORMULA`` and
+    ``UNFORMATTED_VALUE`` answer the URL — as on the owner's sheet, where the
+    formatted chat read lost every Worktree row (2026-12-09)."""
+
+    url: str
+
+    def __new__(cls, url: str):
+        cell = super().__new__(cls, "Open email")
+        cell.url = url
+        return cell
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __copy__(self):
+        return self
+
+
 class _Req:
     def __init__(self, result=None, error: Exception | None = None):
         self._result, self._error = result, error
@@ -230,7 +251,7 @@ class FakeSheets:
         self.grid[new] = self.grid.pop(old, [])
         self.runs = {((new if k[0] == old else k[0]), k[1], k[2]): v for k, v in self.runs.items()}
 
-    def _read(self, a1: str, render: str = "FORMATTED_VALUE") -> dict:
+    def _read(self, a1: str, render: str = "FORMATTED_VALUE", date_render: str = "SERIAL_NUMBER") -> dict:
         m = _A1.match(a1)
         tab = m["tab"]
         if tab and tab.startswith("'") and tab.endswith("'"):
@@ -241,9 +262,12 @@ class FakeSheets:
         r2 = int(m["r2"]) - 1 if m["r2"] else (r1 if m["c2"] is None and m["r1"] else len(grid) - 1)
 
         def stored(cell):
-            # What is shown is text; what is STORED is a number for a real date.
-            if render == "UNFORMATTED_VALUE" and isinstance(cell, RealDate):
+            # What is shown is text; what is STORED is a number for a real date
+            # (unless the read asks for dates as shown) and the URL for a link.
+            if render != "FORMATTED_VALUE" and isinstance(cell, RealDate) and date_render != "FORMATTED_STRING":
                 return cell.serial
+            if render != "FORMATTED_VALUE" and isinstance(cell, LinkCell):
+                return cell.url
             return str(cell)
 
         values = []
@@ -841,8 +865,10 @@ class FakeSheets:
 
     def _values_batch_get(self, **kw):
         render = kw.get("valueRenderOption", "FORMATTED_VALUE")
+        # Only when asked for: a test may stand in its own two-argument ``_read``.
+        dates = {"date_render": kw["dateTimeRenderOption"]} if "dateTimeRenderOption" in kw else {}
         return self._answer("values.batchGet", kw, lambda: {
-            "valueRanges": [self._read(a1, render) for a1 in kw["ranges"]],
+            "valueRanges": [self._read(a1, render, **dates) for a1 in kw["ranges"]],
         })
 
     def _values_batch_update(self, **kw):
@@ -4967,6 +4993,28 @@ def test_read_chat_window_is_one_batch_get_of_the_two_headers_and_the_newest_row
     assert window.inbox[0][COL_MESSAGE_ID - 1] == "18c2aaaa0001"
     assert window.inbox[0][COL_STATUS - 1:COL_STATUS + 1] == ["Done", "her note"], "her columns too"
     assert window.worktree == [["NDA", "Request", "Overdue reply", "Reply", "2 days", "", "3", "link"]]
+
+
+def test_read_chat_window_reads_the_worktree_link_as_stored_and_inbox_dates_as_shown():
+    """Found on the owner's sheet (2026-12-09): Midnight shows the Worktree's
+    Latest URL as "Open email" by number format, and the read asked for
+    formatted values, so every row read "Open email" and no open conversation
+    reached the chat. Still ONE batchGet: ``FORMULA`` answers the URL as
+    stored, and ``FORMATTED_STRING`` keeps a real date the text the Inbox row
+    parse reads instead of a serial number."""
+    sheets = _chat_sheet()
+    url = sheet_layout.message_link("18c2aaaa0001")
+    sheets.put("Worktree", 1, 7, LinkCell(url))
+    sheets.put("Inbox", 1, 0, RealDate("2026-09-17 10:05"))
+    assert sheets._read("Worktree!H2")["values"] == [["Open email"]], "what the formatted read answered"
+    assert sheets._read("Inbox!A2", "FORMULA")["values"][0][0] == RealDate("2026-09-17 10:05").serial
+
+    window = sheet_writer.read_chat_window(SID, worktree=True, svc=sheets)
+    assert sheets.names() == ["values.batchGet"], "still one read of the shared quota"
+    read = sheets.calls[0][1]
+    assert (read["valueRenderOption"], read["dateTimeRenderOption"]) == ("FORMULA", "FORMATTED_STRING")
+    assert window.worktree[0][7] == url
+    assert window.inbox[0][0] == "2026-09-17 10:05" and window.inbox[0][COL_MESSAGE_ID - 1] == "18c2aaaa0001"
 
 
 def test_read_chat_window_does_not_ask_for_a_worktree_that_is_not_the_agents():

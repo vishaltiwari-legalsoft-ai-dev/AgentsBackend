@@ -5761,12 +5761,27 @@ def _chat_message_id(link: str) -> str:
     return found if _CHAT_MESSAGE_ID.match(found) else ""
 
 
+#: ``=HYPERLINK("<url>", "<label>")`` as a cell's source (``,`` or a locale's
+#: ``;``). Only the quoted first argument is taken; any formula of another
+#: shape reads as no link.
+_CHAT_HYPERLINK = re.compile(r'^=\s*HYPERLINK\(\s*"([^"]*)"\s*[,;]\s*"[^"]*"\s*\)$', re.IGNORECASE)
+
+
+def _chat_link_url(cell: str) -> str:
+    """The URL a Latest cell holds, as ``read_chat_window`` reads it (the
+    source, not the words shown): the text itself — what the agent writes —
+    or the target of a ``HYPERLINK`` formula. Its shape is checked after, by
+    :func:`_chat_message_id`."""
+    text = str(cell or "").strip()
+    found = _CHAT_HYPERLINK.match(text)
+    return found.group(1) if found else text
+
 
 def _chat_open_fact(cells: list[str]):
     """One Worktree row (``WORKTREE_HEADERS`` order) as an ``OpenFact``, or
     ``None`` when its Latest cell is not a link the agent wrote."""
     cell = {name: (str(cells[i]).strip() if i < len(cells) else "") for i, name in enumerate(WORKTREE_HEADERS)}
-    message_id = _chat_message_id(cell["Latest"])
+    message_id = _chat_message_id(_chat_link_url(cell["Latest"]))
     if not message_id:
         return None
     try:
@@ -5784,12 +5799,20 @@ def _chat_open_fact(cells: list[str]):
 
 
 def _chat_plan_facts(doc: dict, today) -> list:
-    """Today's plan rows (``plan.rows``), only when the plan is dated today
-    and is a plan; a row whose link is not one code wrote is left out."""
+    """Today's plan rows (``plan.rows`` of the connection document's ``plan``),
+    only when the plan is dated today and today's attempt made one; a row
+    whose link is not one code wrote is left out.
+
+    "Made one" is ``outcome`` — the field the Dashboard decides on
+    (``dashboard.plan_due`` / ``notice_for``) and every plan record carries.
+    It once read ``state``, which the owner's live record did not carry, so
+    the chat never saw a plan (found on the owner's sheet, 2026-12-09). An
+    attempt that failed keeps the last plan's ``date`` and ``rows``: its
+    ``outcome`` is ``unavailable`` and they are not today's."""
     plan = doc.get("plan") or {}
     if not isinstance(plan, dict) or str(plan.get("date") or "") != today.isoformat():
         return []
-    if plan.get("state") != dashboard.PLAN_OK:
+    if plan.get("outcome") != dashboard.OUTCOME_OK:
         return []
     facts = []
     for raw in plan.get("rows") or []:
