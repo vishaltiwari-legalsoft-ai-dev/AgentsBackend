@@ -25,6 +25,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Optional
+from zoneinfo import ZoneInfo
 
 from google.api_core import exceptions as gexc
 from google.cloud import firestore
@@ -1086,14 +1087,27 @@ def _ask_sort_key(row: dict[str, Any]) -> tuple[str, str]:
     return (str(row.get("created_at") or ""), str(row.get("id") or ""))
 
 
-def create_ask(
-    *, kind: str, fields: dict[str, str], sender: dict[str, str], page: str
+class AskExists(Exception):
+    """``create_ask`` with an ``ask_id`` found that ask already filed — a retry
+    or a double tap of the same report. ``doc`` is the ask as stored (``{"id"}``
+    alone when it could not be read back), so the caller answers with the
+    ticket that already exists and says nothing a second time."""
+
+    def __init__(self, doc: dict[str, Any]):
+        super().__init__(f"ask {doc.get('id')} is already filed")
+        self.doc = doc
+
+
+def ask_doc(
+    *, ask_id: str, kind: str, fields: dict[str, str], sender: dict[str, str], page: str,
+    now: str, extra: Optional[dict[str, Any]] = None, expire_at: Optional[datetime] = None,
 ) -> dict[str, Any]:
-    """File one ask. Raises when the write did not land — the caller answers
-    honestly rather than telling the person it was filed."""
-    now = _now()
-    ask_id = uuid.uuid4().hex
+    """One ask as stored. Pure, so the a12 fake store files exactly this.
+    ``extra`` adds top-level keys (``source``, ``turn_id``…) and can never
+    overwrite the ones the admins' inbox reads. ``expire_at`` is a datetime,
+    stored as a Timestamp for the ``asks.expire_at`` TTL policy."""
     doc: dict[str, Any] = {
+        **dict(extra or {}),
         "id": ask_id,
         "kind": kind,
         "fields": dict(fields),
@@ -1103,7 +1117,40 @@ def create_ask(
         "created_at": now,
         "updated_at": now,
     }
-    _db().collection(ASKS_COLLECTION).document(ask_id).set(doc, timeout=_ASKS_IO_TIMEOUT_S)
+    if expire_at is not None:
+        doc["expire_at"] = expire_at
+    return doc
+
+
+def create_ask(
+    *, kind: str, fields: dict[str, str], sender: dict[str, str], page: str,
+    ask_id: Optional[str] = None, extra: Optional[dict[str, Any]] = None,
+    expire_at: Optional[datetime] = None,
+) -> dict[str, Any]:
+    """File one ask. Raises when the write did not land — the caller answers
+    honestly rather than telling the person it was filed.
+
+    With ``ask_id`` (the caller derived it from what makes the ask unique, so
+    a retry names the same one) the write is ``create()``: of two attempts
+    exactly one files it, and the other raises :class:`AskExists` carrying
+    the ask as stored. Without it, a fresh id and a plain ``set``, as the
+    console's forms have always filed."""
+    doc = ask_doc(ask_id=ask_id or uuid.uuid4().hex, kind=kind, fields=fields, sender=sender,
+                  page=page, now=_now(), extra=extra, expire_at=expire_at)
+    ref = _db().collection(ASKS_COLLECTION).document(doc["id"])
+    if ask_id is None:
+        ref.set(doc, timeout=_ASKS_IO_TIMEOUT_S)
+        return doc
+    try:
+        ref.create(doc, timeout=_ASKS_IO_TIMEOUT_S)
+    except gexc.AlreadyExists as exc:
+        try:
+            snap = ref.get(timeout=_ASKS_IO_TIMEOUT_S)
+            stored = ((snap.to_dict() or {}) | {"id": snap.id}) if snap.exists else {"id": doc["id"]}
+        except Exception:  # noqa: BLE001 — it IS filed; only the read-back failed
+            logger.warning("asks: %s is filed but could not be read back", doc["id"], exc_info=True)
+            stored = {"id": doc["id"]}
+        raise AskExists(stored) from exc
     return doc
 
 
@@ -2007,6 +2054,10 @@ def claim_creative_run(
 # conversations are pruned. No query anywhere, so no composite index. See
 # the block at :data:`INBOX_ROUTES` for the fields and the rules.
 #
+# ``inbox_chat/{user_id}`` (2026-12-09, chat P1) is her chat with the agent:
+# the day's counts, the in-flight holds and the turns, one document read and
+# written by id. See the block at :data:`INBOX_CHAT`.
+#
 # ``inbox_triage_system/model_breaker`` is the ONE document that is not per
 # user: the global model breaker (2026-12-01). When OpenRouter refuses the
 # a12 account itself (401/402/403), every user's fire would get the same
@@ -2448,7 +2499,14 @@ def delete_inbox_messages(user_id: str) -> int:
     the user's own corrections included: they are Gmail-derived (thread ids,
     message times) like the rows, and this one delete also serves loss of
     access. A shard a late fire re-creates carries the old epoch and is never
-    read by the next connection."""
+    read by the next connection.
+
+    So does her chat history (:func:`delete_inbox_chat`): its answers quote
+    her mail, and the disconnect promises the agent forgets what it read. A
+    question still being answered finds the document gone and does not
+    write it back (:func:`inbox_chat_finished`). Problems she reported stay
+    with the team: those are rows in ``asks``, not here."""
+    delete_inbox_chat(user_id)
     _delete_inbox_thread_index(user_id)
     delete_inbox_routes(user_id)
     query = _db().collection(INBOX_MESSAGES).where(
@@ -3192,6 +3250,282 @@ def delete_inbox_routes(user_id: str) -> None:
     for shard in range(INBOX_ROUTES_SHARDS):
         batch.delete(_inbox_route_ref(user_id, shard))
     batch.commit()
+
+
+# ---- the chat (P1): her questions, the answers, and her problem reports ----
+#
+# ``inbox_chat/{user_id}`` — ONE document per user, keyed by the token's id:
+#   {user_id, day, used, tickets_today, in_flight, report_in_flight, turns,
+#    expire_at, updated_at}
+#   day               "YYYY-MM-DD" in Asia/Kolkata: the day the two counts are for
+#   used              questions charged that day (an answer, or a failed answer
+#                     that spent a model call)
+#   tickets_today     problem reports filed that day
+#   in_flight         {client_id, until}: a question being answered right now;
+#                     ``until`` is when the hold lapses on its own
+#   report_in_flight  the same for a report, so a report never waits on a question
+#   turns             [turn], oldest first: at most INBOX_CHAT_MAX_TURNS, none
+#                     older than INBOX_CHAT_KEEP_DAYS. A turn is
+#                     {id, kind: "question"|"report", client_id, at, ...}; the
+#                     rest of it is the pipeline's (``pipeline.chat_*``) and
+#                     this section never looks inside it but for those keys
+#   expire_at         Timestamp: the last write + INBOX_CHAT_TTL_DAYS, for the
+#                     ``inbox_chat.expire_at`` TTL policy — a history nobody
+#                     touches for a month goes, with everything it quotes
+#
+# Access patterns — the only ones, all by id, no query, no composite index:
+#   * open the panel:   one read (:func:`get_inbox_chat`)
+#   * ask / report:     one transaction to begin (replay, lock, cap) and one to
+#                       finish (append, count, release)
+#   * clear:            one transaction; the day's counts stay
+#   * disconnect:       one delete, inside :func:`delete_inbox_messages`
+# ``turns`` holds mail-derived text and nothing queries it: it wants a
+# single-field index exemption so its entries are never indexed.
+#
+# The rules are pure (:func:`inbox_chat_begun`, :func:`inbox_chat_finished`,
+# :func:`inbox_chat_cleared`) so the a12 fake store applies the very same
+# ones; the transactions only read, apply and write the document back whole.
+
+INBOX_CHAT = "inbox_chat"
+INBOX_CHAT_ZONE = ZoneInfo("Asia/Kolkata")
+INBOX_CHAT_MAX_TURNS = 50
+INBOX_CHAT_KEEP_DAYS = 30
+INBOX_CHAT_TTL_DAYS = 30
+INBOX_CHAT_LOCK_SECONDS = 60
+#: Ceiling on a plain read or delete of the chat document: a request that
+#: answers inside 28 s must not hang on a cold channel.
+_CHAT_IO_TIMEOUT_S = 10.0
+
+CHAT_QUESTION = "question"
+CHAT_REPORT = "report"
+_CHAT_LOCKS = {CHAT_QUESTION: "in_flight", CHAT_REPORT: "report_in_flight"}
+_CHAT_COUNTS = {CHAT_QUESTION: "used", CHAT_REPORT: "tickets_today"}
+
+#: What :func:`begin_inbox_chat_turn` found.
+CHAT_GO = "go"            # the hold is taken: do the work, then finish
+CHAT_REPLAY = "replay"    # this client_id has a stored turn: answer with it
+CHAT_BUSY = "busy"        # another of hers of this kind is in flight
+CHAT_CAP = "cap"          # the day's count of this kind is at the cap
+
+
+@dataclass(frozen=True)
+class ChatBegin:
+    outcome: str
+    #: The stored turn, on a replay.
+    turn: Optional[dict[str, Any]]
+    used: int
+    tickets_today: int
+
+
+def inbox_chat_day(now: datetime) -> str:
+    return now.astimezone(INBOX_CHAT_ZONE).date().isoformat()
+
+
+def inbox_chat_resets_at(now: datetime) -> datetime:
+    """The next midnight in Asia/Kolkata, in UTC: when the day's counts start over."""
+    local = now.astimezone(INBOX_CHAT_ZONE)
+    midnight = datetime.combine(local.date() + timedelta(days=1), datetime.min.time(), INBOX_CHAT_ZONE)
+    return midnight.astimezone(timezone.utc)
+
+
+def _chat_count(value: Any) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def inbox_chat_turns(current: Optional[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The stored turns that are turns at all: a map with an ``id`` and a
+    ``client_id``. A malformed document reads as an empty history (with a
+    warning), never as an error that takes the panel down."""
+    raw = (current or {}).get("turns")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        logger.warning("a12 chat: a stored history is not a list; read as empty")
+        return []
+    return [dict(t) for t in raw if isinstance(t, dict) and t.get("id") and t.get("client_id")]
+
+
+def inbox_chat_rolled(current: Optional[dict[str, Any]], now: datetime) -> dict[str, Any]:
+    """The document as it reads on ``now``'s day: the counts start over on a
+    new Asia/Kolkata day. Pure; a copy."""
+    doc = dict(current or {})
+    doc["turns"] = inbox_chat_turns(doc)
+    today = inbox_chat_day(now)
+    if doc.get("day") != today:
+        doc.update(day=today, used=0, tickets_today=0)
+    doc["used"] = _chat_count(doc.get("used"))
+    doc["tickets_today"] = _chat_count(doc.get("tickets_today"))
+    return doc
+
+
+def _chat_lock_live(lock: Any, now: datetime) -> bool:
+    if not isinstance(lock, dict):
+        return False
+    until = _parse_moment(lock.get("until"))
+    return until is not None and until > now
+
+
+def inbox_chat_begun(
+    current: Optional[dict[str, Any]], *, client_id: str, now: datetime, cap: int,
+    lock_s: int = INBOX_CHAT_LOCK_SECONDS, kind: str = CHAT_QUESTION,
+) -> tuple[Optional[dict[str, Any]], ChatBegin]:
+    """``(document to write or None, what was found)``, in this order: a turn
+    with this ``client_id`` → replay (nothing written); another hold of this
+    kind still live → busy; the day's count of this kind at ``cap`` → cap;
+    else the hold ``{client_id, until: now + lock_s}`` is taken. A hold of
+    the same ``client_id`` still live is busy too: that request is still
+    running, and a second model call would answer the same message twice."""
+    if kind not in _CHAT_LOCKS:
+        raise ValueError(f"a12 chat: unknown turn kind {kind!r}")
+    doc = inbox_chat_rolled(current, now)
+    used, tickets = doc["used"], doc["tickets_today"]
+    for turn in doc["turns"]:
+        if turn.get("client_id") == client_id:
+            return None, ChatBegin(CHAT_REPLAY, dict(turn), used, tickets)
+    lock_key = _CHAT_LOCKS[kind]
+    if _chat_lock_live(doc.get(lock_key), now):
+        return None, ChatBegin(CHAT_BUSY, None, used, tickets)
+    if doc[_CHAT_COUNTS[kind]] >= cap:
+        return None, ChatBegin(CHAT_CAP, None, used, tickets)
+    doc[lock_key] = {"client_id": client_id, "until": (now + timedelta(seconds=lock_s)).isoformat()}
+    doc["expire_at"] = now + timedelta(days=INBOX_CHAT_TTL_DAYS)
+    return doc, ChatBegin(CHAT_GO, None, used, tickets)
+
+
+def _chat_pruned(turns: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+    """At most :data:`INBOX_CHAT_MAX_TURNS`, the newest kept, none older than
+    :data:`INBOX_CHAT_KEEP_DAYS` (a turn whose time cannot be read goes too)."""
+    floor = now - timedelta(days=INBOX_CHAT_KEEP_DAYS)
+    kept = [t for t in turns if (_parse_moment(t.get("at")) or floor - timedelta(seconds=1)) >= floor]
+    return kept[-INBOX_CHAT_MAX_TURNS:]
+
+
+def inbox_chat_finished(
+    current: Optional[dict[str, Any]], *, client_id: str, turn: Optional[dict[str, Any]],
+    counted: bool, now: datetime, kind: str = CHAT_QUESTION,
+) -> Optional[dict[str, Any]]:
+    """The document after a turn of ``kind`` ends, or ``None`` — write
+    nothing — when there is no document (a disconnect deleted it while the
+    work ran: it is not brought back). ``turn`` is appended unless a turn with
+    its ``client_id`` is already there (``None``: a failure, nothing stored);
+    the history is pruned; the day's count of this kind goes up by one when
+    ``counted``; the hold is released only if it is still this
+    ``client_id``'s."""
+    if kind not in _CHAT_LOCKS:
+        raise ValueError(f"a12 chat: unknown turn kind {kind!r}")
+    if current is None:
+        return None
+    doc = inbox_chat_rolled(current, now)
+    turns = doc["turns"]
+    if turn is not None and not any(t.get("client_id") == client_id for t in turns):
+        turns.append(dict(turn))
+    doc["turns"] = _chat_pruned(turns, now)
+    if counted:
+        doc[_CHAT_COUNTS[kind]] += 1
+    lock_key = _CHAT_LOCKS[kind]
+    if isinstance(doc.get(lock_key), dict) and doc[lock_key].get("client_id") == client_id:
+        doc[lock_key] = None
+    doc["expire_at"] = now + timedelta(days=INBOX_CHAT_TTL_DAYS)
+    return doc
+
+
+def inbox_chat_cleared(
+    current: Optional[dict[str, Any]], *, now: datetime,
+) -> tuple[Optional[dict[str, Any]], int]:
+    """``(document to write or None, how many turns went)``: every turn goes;
+    the day, both counts and any hold stay — clearing never resets a cap."""
+    if current is None:
+        return None, 0
+    doc = inbox_chat_rolled(current, now)
+    cleared = len(doc["turns"])
+    doc["turns"] = []
+    doc["expire_at"] = now + timedelta(days=INBOX_CHAT_TTL_DAYS)
+    return doc, cleared
+
+
+def _inbox_chat_ref(user_id: str):
+    return _db().collection(INBOX_CHAT).document(_require_inbox_user(user_id))
+
+
+def _inbox_chat_read(txn, ref) -> Optional[dict[str, Any]]:
+    snaps = [snap for snap in txn.get_all([ref]) if snap.exists]
+    return (snaps[0].to_dict() or {}) if snaps else None
+
+
+def _inbox_chat_write(txn, ref, user_id: str, doc: dict[str, Any]) -> None:
+    # Whole, not merged: the history is replaced as one list, and a field the
+    # rules dropped must not survive in the stored document.
+    txn.set(ref, {**doc, "user_id": user_id, "updated_at": _now()})
+
+
+def get_inbox_chat(user_id: str) -> Optional[dict[str, Any]]:
+    """Her chat document as stored, ``None`` when she never chatted. One read."""
+    snap = _inbox_chat_ref(user_id).get(timeout=_CHAT_IO_TIMEOUT_S)
+    return (snap.to_dict() or {}) if snap.exists else None
+
+
+def begin_inbox_chat_turn(
+    user_id: str, *, client_id: str, now: datetime, cap: int,
+    lock_s: int = INBOX_CHAT_LOCK_SECONDS, kind: str = CHAT_QUESTION,
+) -> ChatBegin:
+    """Begin a question or a report in ONE transaction — roll the day, replay,
+    busy, cap, take the hold — by :func:`inbox_chat_begun`, against what is
+    stored at commit time. Same caveat as :func:`take_inbox_lease`: not
+    emulator-tested; the offline tests drive it through the in-memory
+    transaction."""
+    ref = _inbox_chat_ref(user_id)
+
+    def _apply(txn) -> ChatBegin:
+        doc, result = inbox_chat_begun(
+            _inbox_chat_read(txn, ref), client_id=client_id, now=now, cap=cap, lock_s=lock_s, kind=kind)
+        if doc is not None:
+            _inbox_chat_write(txn, ref, user_id, doc)
+        return result
+
+    return _transact(_apply)
+
+
+def finish_inbox_chat_turn(
+    user_id: str, *, client_id: str, turn: Optional[dict[str, Any]], counted: bool,
+    now: datetime, kind: str = CHAT_QUESTION,
+) -> dict[str, Any]:
+    """End a question or a report in ONE transaction (:func:`inbox_chat_finished`).
+    Returns the document as written — ``{}`` when there was none to write to."""
+    ref = _inbox_chat_ref(user_id)
+
+    def _apply(txn) -> dict[str, Any]:
+        doc = inbox_chat_finished(
+            _inbox_chat_read(txn, ref), client_id=client_id, turn=turn, counted=counted, now=now, kind=kind)
+        if doc is None:
+            return {}
+        _inbox_chat_write(txn, ref, user_id, doc)
+        return doc
+
+    return _transact(_apply)
+
+
+def clear_inbox_chat(user_id: str, *, now: datetime) -> tuple[dict[str, Any], int]:
+    """Clear her turns in ONE transaction (:func:`inbox_chat_cleared`).
+    Returns ``(the document as it then reads, how many turns went)``; with no
+    document nothing is written and the day's empty reading comes back."""
+    ref = _inbox_chat_ref(user_id)
+
+    def _apply(txn) -> tuple[dict[str, Any], int]:
+        doc, cleared = inbox_chat_cleared(_inbox_chat_read(txn, ref), now=now)
+        if doc is None:
+            return inbox_chat_rolled(None, now), 0
+        _inbox_chat_write(txn, ref, user_id, doc)
+        return doc, cleared
+
+    return _transact(_apply)
+
+
+def delete_inbox_chat(user_id: str) -> None:
+    """Delete her chat document, by id. Nothing there is not an error."""
+    _inbox_chat_ref(user_id).delete(timeout=_CHAT_IO_TIMEOUT_S)
 
 
 # --------------------------------------------------------------------------- #

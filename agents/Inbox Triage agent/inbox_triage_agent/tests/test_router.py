@@ -17,7 +17,7 @@ from app.main import app as fastapi_app
 from app.routers import inbox
 from app.security import get_current_user
 from app.services import firestore_repo, run_tracking
-from inbox_triage_agent import gmail_oauth, pipeline, sheet_writer
+from inbox_triage_agent import InboxOffline, gmail_oauth, pipeline, sheet_writer
 from inbox_triage_agent.pipeline import FireReport
 from inbox_triage_agent.sheet_writer import SheetCheck
 
@@ -33,7 +33,7 @@ COLLEAGUE = {"id": "user-bbbb", "email": "him@legalsoft.com",
 STATUS_KEYS = {
     "enabled", "service_account_email", "gmail", "sheet", "backfill", "last_poll",
     "next_poll_at", "sheet_breaker", "model_breaker", "deferred", "focus", "sorter", "profile",
-    "rows_24h", "needs_review", "generated_at",
+    "chat", "rows_24h", "needs_review", "generated_at",
 }
 
 
@@ -1806,3 +1806,251 @@ def test_a_geo_only_account_is_refused_by_the_scope_wall_on_every_tabs_route(rea
         monkeypatch.setattr(firestore_repo, name, lambda *a, **k: pytest.fail("a GEO-only account must not reach the store"))
     resp = _tabs_request(method, path, headers=_bearer("user-geo", "contractor@aivirtual.com"))
     assert resp.status_code == 403 and resp.json()["detail"] == SCOPE_REFUSED
+
+
+# --------------------------------------------------------------------------- #
+# Chat P1 (2026-12-09): the four chat routes and ``status.chat``. INBOX_CHAT
+# gates them (403 {code: off}); every answer, refusals and 500s included, is
+# ``no-store``; the caller's own record only; the trail notes kinds and
+# counts, never words; refusals record nothing.
+# --------------------------------------------------------------------------- #
+
+from inbox_triage_agent import chat  # noqa: E402
+
+from .test_pipeline import (  # noqa: E402
+    CHAT_Q, FakeChatCore, _chat_row, _worktree_row,
+)
+
+CHAT_NOW = datetime(2026, 9, 18, 9, 0, tzinfo=timezone.utc)
+A12_CHAT_ROUTES = [
+    ("GET", "/api/inbox/chat"),
+    ("POST", "/api/inbox/chat/messages"),
+    ("POST", "/api/inbox/chat/reports"),
+    ("DELETE", "/api/inbox/chat"),
+]
+REPORT_TEXT = "Upcoming mein done cheezein dikh rahi hain"
+
+
+def _chat_request(method: str, path: str, *, text: str = CHAT_Q, client_id: str = "cid-0000-aaaa", **kwargs):
+    if method == "POST":
+        kwargs.setdefault("json", {"text": text, "client_id": client_id})
+    return client.request(method, path, **kwargs)
+
+
+@pytest.fixture()
+def chat_on(monkeypatch, store, sheet, as_user):
+    """INBOX_CHAT on, the owner signed in and connected, two Inbox rows and
+    one Worktree row on her sheet, the model scripted."""
+    monkeypatch.setenv("INBOX_CHAT", "on")
+    monkeypatch.setattr(pipeline, "_utcnow", lambda: CHAT_NOW)
+    core = FakeChatCore()
+    monkeypatch.setattr(chat, "answer", core.answer)
+    monkeypatch.setattr(firestore_repo, "get_user_by_email", lambda email: {"name": "Her"}, raising=False)
+    as_user(OWNER)
+    store.connections[OWNER["id"]] = _connected_doc()
+    _chat_row(sheet, "18c2aaaa0001", at="2026-09-18 10:05", subject="NDA to sign")
+    _chat_row(sheet, "18c2aaaa0002", at="2026-09-16 09:00", subject="Invoice 42")
+    sheet.worktree = [_worktree_row("18c2aaaa0001")]
+    store.core = core
+    return store
+
+
+def test_chat_status_block_follows_the_switch(as_user, store, monkeypatch):
+    as_user(OWNER)
+    store.connections[OWNER["id"]] = _connected_doc()
+    assert client.get("/api/inbox/status").json()["chat"] == {"state": "off", "cap": 30}
+    monkeypatch.setenv("INBOX_CHAT", "on")
+    body = client.get("/api/inbox/status").json()
+    assert set(body) == STATUS_KEYS and body["chat"] == {"state": "on", "cap": 30}
+
+
+def test_with_inbox_chat_off_every_chat_route_is_403_off_no_store_and_records_nothing(chat_on, trail, monkeypatch):
+    monkeypatch.delenv("INBOX_CHAT")
+    for method, path in A12_CHAT_ROUTES:
+        resp = _chat_request(method, path)
+        assert resp.status_code == 403, (method, path, resp.text)
+        assert resp.json() == {"code": "off", "message": "Chat is not switched on for this account."}
+        assert resp.headers["cache-control"] == "no-store"
+    assert chat_on.chats == {} and chat_on.asks == {} and trail == []
+
+
+def test_chat_message_answers_200_no_store_with_the_turn_and_limits_and_one_trail_row_of_counts(chat_on, trail):
+    resp = _chat_request("POST", "/api/inbox/chat/messages")
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["cache-control"] == "no-store"
+    body = resp.json()
+    assert set(body) == {"turn", "limits", "replayed"} and body["replayed"] is False
+    assert body["limits"] == {"used": 1, "cap": 30, "resets_at": "2026-09-18T18:30:00+00:00"}
+    answer = body["turn"]["answer"]
+    assert set(answer) == {"kind", "text", "citations", "proposals", "ticket", "scope"}
+    assert set(answer["citations"][0]) == {"n", "message_id", "url", "link", "title", "from", "date", "source"}
+    assert set(answer["scope"]) == {"as_of", "rows_searched", "rows_since", "open_seen", "open_total",
+                                    "backfill_running"}
+    [row] = trail
+    assert (row["action"], row["status"]) == ("chat_answer", "completed")
+    assert row["task"].startswith("Inbox chat answer: answer, 1 citation(s), ")
+    assert row["usage"] == {"input_tokens": 900, "output_tokens": 60, "calls": 1}
+    for word in (CHAT_Q, "NDA", "Rathore", "her@firm.com"):
+        assert word not in str(row)
+
+    again = _chat_request("POST", "/api/inbox/chat/messages")
+    assert again.status_code == 200 and again.json()["replayed"] is True
+    assert again.json()["turn"] == body["turn"] and len(trail) == 1, "a replay records nothing"
+    assert len(chat_on.core.asked) == 1
+
+
+@pytest.mark.parametrize("arrange, status, code", [
+    (lambda s, sh: s.connections[OWNER["id"]].update(gmail={"connected": False}), 409, "not_connected"),
+    (lambda s, sh: s.connections[OWNER["id"]]["sheet"].update(check="not_shared"), 409, "no_sheet"),
+    (lambda s, sh: setattr(sh, "chat_error", sheet_writer.LayoutMismatch("x")), 409, "sheet_layout"),
+    (lambda s, sh: s.chats.update({OWNER["id"]: {"day": "2026-09-18", "turns": [], "in_flight": {
+        "client_id": "other-0001", "until": (CHAT_NOW + timedelta(seconds=20)).isoformat()}}}), 409, "busy"),
+    (lambda s, sh: s.chats.update({OWNER["id"]: {"day": "2026-09-18", "turns": [], "used": 30}}), 429, "daily_cap"),
+    (lambda s, sh: setattr(s, "model_breaker", {"open": True,
+                                                "open_until": (CHAT_NOW + timedelta(minutes=9)).isoformat()}),
+     503, "model_paused"),
+    (lambda s, sh: setattr(sh, "chat_error", sheet_writer.SheetsUnreachable("timed out")), 503, "sheet_unreachable"),
+    (lambda s, sh: setattr(sh, "chat_error", InboxOffline("offline")), 503, "offline"),
+])
+def test_chat_message_refusals_answer_their_code_no_store_and_record_nothing(chat_on, sheet, trail, arrange, status, code):
+    arrange(chat_on, sheet)
+    resp = _chat_request("POST", "/api/inbox/chat/messages")
+    assert resp.status_code == status, resp.text
+    assert resp.json()["code"] == code and resp.json()["message"] == pipeline.CHAT_MESSAGES[code]
+    assert resp.headers["cache-control"] == "no-store"
+    if code == "daily_cap":
+        assert resp.json()["resets_at"] == "2026-09-18T18:30:00+00:00"
+    assert trail == [] and chat_on.core.asked == []
+    assert not (chat_on.chats.get(OWNER["id"]) or {}).get("turns")
+
+
+@pytest.mark.parametrize("text, code", [("   ", "empty"), ("x" * 1001, "too_long")])
+def test_chat_text_rules_are_422_with_the_contract_codes(chat_on, trail, text, code):
+    for path in ("/api/inbox/chat/messages", "/api/inbox/chat/reports"):
+        resp = _chat_request("POST", path, text=text)
+        assert resp.status_code == 422 and resp.json()["code"] == code, resp.text
+        assert resp.headers["cache-control"] == "no-store"
+    assert trail == []
+
+
+def test_chat_model_failed_is_503_counted_stores_no_turn_and_records_a_failed_answer(chat_on, trail):
+    chat_on.core.result = chat.Unavailable("ungrounded", False, 2, "x",
+                                           usage={"input_tokens": 1800, "output_tokens": 90, "calls": 2})
+    resp = _chat_request("POST", "/api/inbox/chat/messages")
+    assert resp.status_code == 503 and resp.json() == {"code": "model_failed", "message": pipeline.CHAT_MESSAGES["model_failed"]}
+    assert resp.headers["cache-control"] == "no-store"
+    stored = chat_on.chats[OWNER["id"]]
+    assert stored["used"] == 1 and stored["turns"] == []
+    [row] = trail
+    assert (row["action"], row["status"], row["task"]) == ("chat_answer", "failed", "Inbox chat: no answer (ungrounded)")
+    assert row["usage"]["calls"] == 2
+
+
+def test_chat_an_internal_error_is_a_500_with_a_code_no_store_and_no_trail(chat_on, trail, monkeypatch, caplog):
+    def broken(*a, **k):
+        raise KeyError("a defect")
+    monkeypatch.setattr(pipeline, "_chat_inputs", broken)
+    with caplog.at_level(logging.ERROR):
+        resp = _chat_request("POST", "/api/inbox/chat/messages")
+    assert resp.status_code == 500 and resp.json()["code"] == "internal"
+    assert resp.headers["cache-control"] == "no-store" and "a defect" not in resp.text
+    assert trail == [] and chat_on.chats[OWNER["id"]]["in_flight"] is None, "the hold is released"
+    assert any("answering a chat question failed" in r.getMessage() for r in caplog.records)
+
+
+def test_chat_a_malformed_client_id_is_fastapis_own_422(chat_on, trail):
+    resp = client.post("/api/inbox/chat/messages", json={"text": "hi", "client_id": "a b"})
+    assert resp.status_code == 422 and "detail" in resp.json() and trail == []
+
+
+def test_chat_report_files_one_ask_from_the_token_identity_and_records_its_reference_only(chat_on, trail, caplog):
+    with caplog.at_level(logging.WARNING):
+        resp = _chat_request("POST", "/api/inbox/chat/reports", text=REPORT_TEXT, client_id="cid-rep-0001")
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["cache-control"] == "no-store"
+    body = resp.json()
+    assert set(body) == {"turn", "tickets_left", "replayed"} and body["tickets_left"] == 4
+    turn = body["turn"]
+    assert turn["kind"] == "report" and turn["answer"] is None and turn["question"] == {"text": REPORT_TEXT}
+    assert set(turn["ticket"]) == {"ref", "filed_at"} and turn["ticket"]["ref"].startswith("A12-")
+    [ask] = chat_on.asks.values()
+    assert ask["from"] == {"user_id": OWNER["id"], "email": OWNER["email"], "name": "Her"}
+    assert ask["fields"]["note"] == REPORT_TEXT and ask["kind"] == "issue"
+    [row] = trail
+    assert (row["action"], row["task"]) == ("chat_ticket", f"Problem reported to the team from Inbox chat: {turn['ticket']['ref']}")
+    assert REPORT_TEXT not in str(row)
+    assert sum("a12 chat ticket filed: ask=" in r.getMessage() for r in caplog.records) == 1
+
+    again = _chat_request("POST", "/api/inbox/chat/reports", text=REPORT_TEXT, client_id="cid-rep-0001")
+    assert again.json()["replayed"] is True and len(chat_on.asks) == 1 and len(trail) == 1
+
+
+def test_chat_report_not_saved_is_502_and_the_sixth_of_the_day_is_429(chat_on, trail):
+    chat_on.ask_error = RuntimeError("deadline exceeded")
+    resp = _chat_request("POST", "/api/inbox/chat/reports", text=REPORT_TEXT, client_id="cid-rep-0001")
+    assert resp.status_code == 502 and resp.json()["code"] == "ticket_not_saved"
+    assert resp.headers["cache-control"] == "no-store" and trail == []
+    chat_on.ask_error = None
+    for n in range(5):
+        assert _chat_request("POST", "/api/inbox/chat/reports", text=f"p{n}", client_id=f"cid-rep-000{n}").status_code == 200
+    resp = _chat_request("POST", "/api/inbox/chat/reports", text="p6", client_id="cid-rep-0006")
+    assert resp.status_code == 429 and resp.json()["code"] == "ticket_cap" and "resets_at" in resp.json()
+    assert len(trail) == 5
+
+
+def test_chat_history_and_clear_are_hers_alone(chat_on, trail, as_user):
+    _chat_request("POST", "/api/inbox/chat/messages")
+    trail.clear()
+    got = client.get("/api/inbox/chat")
+    assert got.status_code == 200 and got.headers["cache-control"] == "no-store"
+    body = got.json()
+    assert set(body) == {"state", "turns", "limits", "tickets_left"} and len(body["turns"]) == 1
+
+    as_user(COLLEAGUE)
+    theirs = client.get("/api/inbox/chat").json()
+    assert theirs["turns"] == [] and theirs["limits"]["used"] == 0
+    cleared = client.delete("/api/inbox/chat")
+    assert cleared.status_code == 200 and cleared.json()["turns"] == [] and trail == [], "nothing of hers to clear"
+    assert len(chat_on.chats[OWNER["id"]]["turns"]) == 1, "her history untouched by his clear"
+
+    as_user(OWNER)
+    mine = client.delete("/api/inbox/chat")
+    assert mine.status_code == 200 and mine.headers["cache-control"] == "no-store"
+    assert mine.json() == {"turns": [], "limits": {"used": 1, "cap": 30, "resets_at": "2026-09-18T18:30:00+00:00"}}
+    [row] = trail
+    assert (row["action"], row["task"]) == ("chat_cleared", "Inbox chat history cleared: 1 turn(s)")
+    assert client.get("/api/inbox/chat?limit=51").status_code == 422
+
+
+def test_chat_disconnect_deletes_her_chat_history(chat_on, monkeypatch):
+    _chat_request("POST", "/api/inbox/chat/messages")
+    assert OWNER["id"] in chat_on.chats
+    monkeypatch.setattr(gmail_oauth, "open_", lambda sealed: "plain")
+    monkeypatch.setattr(gmail_oauth, "revoke", lambda plain: True)
+    assert client.post("/api/inbox/disconnect").status_code == 200
+    assert OWNER["id"] not in chat_on.chats
+
+
+@pytest.mark.parametrize("method, path", A12_CHAT_ROUTES)
+def test_every_chat_route_is_open_to_any_signed_in_member(real_auth, store, method, path, monkeypatch):
+    monkeypatch.setenv("INBOX_CHAT", "on")
+    resp = _chat_request(method, path, headers=_bearer("user-plain", "plain.member@legalsoft.com"))
+    assert resp.status_code != 403, (method, path, resp.text)
+
+
+@pytest.mark.parametrize("method, path", A12_CHAT_ROUTES)
+def test_a_geo_only_account_is_refused_by_the_scope_wall_on_every_chat_route(real_auth, store, method, path, monkeypatch):
+    from app.scopes import SCOPE_REFUSED
+
+    monkeypatch.setenv("INBOX_CHAT", "on")
+    for name in ("get_inbox_connection", "get_inbox_chat", "begin_inbox_chat_turn", "clear_inbox_chat", "create_ask"):
+        monkeypatch.setattr(firestore_repo, name, lambda *a, **k: pytest.fail("a GEO-only account must not reach the store"))
+    resp = _chat_request(method, path, headers=_bearer("user-geo", "contractor@aivirtual.com"))
+    assert resp.status_code == 403 and resp.json()["detail"] == SCOPE_REFUSED
+
+
+def test_the_ledger_knows_the_chat_routes():
+    from app.routers.tests import test_route_tenancy_conformance as ledger
+
+    for method, path in A12_CHAT_ROUTES:
+        assert ledger.ROUTE_LEDGER[(method, path)] == (ledger.TENANT_SCOPED, ledger.INTERNAL_ONLY)

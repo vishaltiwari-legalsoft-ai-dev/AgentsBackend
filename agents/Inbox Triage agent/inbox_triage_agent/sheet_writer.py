@@ -473,20 +473,24 @@ def _refused(exc: BaseException, *, what: str, service: str) -> SheetsRefused:
     )
 
 
-def _run(request, *, what: str, service: str = "Sheets"):
+def _run(request, *, what: str, service: str = "Sheets", attempt_seconds: float | None = None):
     """``execute`` with the shared retry, and every failure mapped to this
     module's exceptions — callers never see a raw ``HttpError`` (the same
     contract as ``gmail_client._run``), and no message names the sheet.
 
     For reads, and for writes that say the same thing however often they are
-    sent. A batch that moves rows goes through :func:`_send_once`."""
+    sent. A batch that moves rows goes through :func:`_send_once`.
+    ``attempt_seconds`` is the socket deadline of the client the request was
+    built on, when it is not the service's usual one — the retry then plans
+    around the real figure."""
     from googleapiclient.errors import HttpError
 
+    if attempt_seconds is None:
+        attempt_seconds = DRIVE_TIMEOUT_SECONDS if service == "Drive" else SHEETS_TIMEOUT_SECONDS
     try:
         return execute_with_retry(
             request, what=f"{service} {what}", unavailable=SheetsUnreachable,
-            deadline=current_deadline(),
-            attempt_seconds=DRIVE_TIMEOUT_SECONDS if service == "Drive" else SHEETS_TIMEOUT_SECONDS,
+            deadline=current_deadline(), attempt_seconds=attempt_seconds,
         )
     except HttpError as exc:
         raise _refused(exc, what=what, service=service) from exc
@@ -2126,6 +2130,76 @@ def read_inbox(spreadsheet_id: str, *, svc=None) -> list[list[str]]:
     _require_current_header(_first_row(ranges[0] if ranges else {}))
     rows = (ranges[1] if len(ranges) > 1 else {}).get("values") or []
     return [[str(cell) for cell in row] for row in rows[1:]]
+
+
+# ---- the chat's one read (chat P1) -----------------------------------------
+
+#: The newest Inbox rows one question reads (rows are inserted newest first)
+#: and the Worktree rows (the tab holds at most ``worktree.MAX_PROCESSES``).
+CHAT_INBOX_ROWS = 400
+CHAT_WORKTREE_ROWS = 200
+#: The chat read's socket deadline: the whole answer has 28 s.
+CHAT_READ_TIMEOUT_SECONDS = 15
+CHAT_INBOX_RANGE = f"{INBOX_TAB}!A2:{LAST_COL}{CHAT_INBOX_ROWS + 1}"
+CHAT_WORKTREE_RANGE = f"{WORKTREE_TAB}!A2:{column_letter(len(WORKTREE_HEADERS))}{CHAT_WORKTREE_ROWS + 1}"
+#: ``ChatWindow.worktree_state``: the Worktree was read; it is not the
+#: agent's tab (hers, or none) so it was not asked for; or its row 1 is not
+#: the agent's header, so its rows were not used.
+CHAT_WORKTREE_READ = "read"
+CHAT_WORKTREE_NOT_OURS = "not_ours"
+CHAT_WORKTREE_LAYOUT = "layout"
+
+
+@dataclass(frozen=True)
+class ChatWindow:
+    """What one chat question reads off her sheet. ``inbox``: the newest
+    :data:`CHAT_INBOX_ROWS` Inbox rows, top down, raw cells with her Status
+    and Notes, ragged as Sheets returns them. ``worktree``: the Worktree's
+    rows, or ``None`` when they were not read or not usable (the state says
+    which)."""
+
+    inbox: list[list[str]]
+    worktree: list[list[str]] | None
+    worktree_state: str
+
+
+def read_chat_window(
+    spreadsheet_id: str, *, worktree: bool, deadline: float | None = None, svc=None,
+) -> ChatWindow:
+    """ONE ``values.batchGet``, read-only, as the hub's service account:
+    ``Inbox!A1:Z1`` (the header), ``Inbox!A2:K401``, and — only when
+    ``worktree`` (the tab is the agent's) — ``Worktree!A1:Z1`` and
+    ``Worktree!A2:H201``. The same cost for a 300-row inbox and a 33k-row one.
+
+    Never a misread: an Inbox row 1 that is not the agent's current header is
+    :class:`LayoutMismatch` (the columns may not be where the layout looks);
+    a Worktree row 1 that is not the Worktree header leaves the Worktree out
+    (``worktree_state = layout``, logged) and the Inbox rows are still used;
+    an answer that does not carry every range asked for is
+    :class:`SheetsUnavailable`. ``deadline`` (a ``time.monotonic()`` value)
+    bounds the retry: no attempt starts that could not end before it."""
+    ranges = [INBOX_HEADER_RANGE, CHAT_INBOX_RANGE]
+    if worktree:
+        ranges += [WORKTREE_HEADER_RANGE, CHAT_WORKTREE_RANGE]
+    svc = svc or service(timeout=CHAT_READ_TIMEOUT_SECONDS)
+    with within_deadline(deadline):
+        data = _run(
+            svc.spreadsheets().values().batchGet(spreadsheetId=spreadsheet_id, ranges=ranges),
+            what="chat read", attempt_seconds=CHAT_READ_TIMEOUT_SECONDS,
+        )
+    found = data.get("valueRanges") or []
+    if len(found) != len(ranges):
+        raise SheetsUnavailable(f"Sheets chat read answered {len(found)} of {len(ranges)} ranges")
+    _require_current_header(_first_row(found[0]))
+    inbox = [[str(cell) for cell in row] for row in (found[1].get("values") or [])]
+    if not worktree:
+        return ChatWindow(inbox=inbox, worktree=None, worktree_state=CHAT_WORKTREE_NOT_OURS)
+    head = [str(cell).strip() for cell in _first_row(found[2])]
+    if head[: len(WORKTREE_HEADERS)] != list(WORKTREE_HEADERS):
+        logger.warning("a12 chat: the Worktree tab's header row is not the agent's; its rows were not used")
+        return ChatWindow(inbox=inbox, worktree=None, worktree_state=CHAT_WORKTREE_LAYOUT)
+    rows = [[str(cell) for cell in row] for row in (found[3].get("values") or [])]
+    return ChatWindow(inbox=inbox, worktree=rows, worktree_state=CHAT_WORKTREE_READ)
 
 
 def write_worktree(
