@@ -2177,14 +2177,26 @@ def read_chat_window(
     (``worktree_state = layout``, logged) and the Inbox rows are still used;
     an answer that does not carry every range asked for is
     :class:`SheetsUnavailable`. ``deadline`` (a ``time.monotonic()`` value)
-    bounds the retry: no attempt starts that could not end before it."""
+    bounds the retry: no attempt starts that could not end before it.
+
+    Cells as STORED, dates as SHOWN. Midnight shows the Worktree's Latest URL
+    as "Open email" by its number format (``sheet_style.LINK_NUMBER_FORMAT``),
+    so a formatted read answers the words and every open conversation was
+    lost (found on the owner's sheet, 2026-12-09). ``FORMULA`` answers the
+    text the agent wrote — and a formula as its source, never its result —
+    while ``FORMATTED_STRING`` keeps a real date in the Inbox the text the
+    row parse reads (a serial number would drop the row). Every other cell
+    the agent writes is text, the same under either option."""
     ranges = [INBOX_HEADER_RANGE, CHAT_INBOX_RANGE]
     if worktree:
         ranges += [WORKTREE_HEADER_RANGE, CHAT_WORKTREE_RANGE]
     svc = svc or service(timeout=CHAT_READ_TIMEOUT_SECONDS)
     with within_deadline(deadline):
         data = _run(
-            svc.spreadsheets().values().batchGet(spreadsheetId=spreadsheet_id, ranges=ranges),
+            svc.spreadsheets().values().batchGet(
+                spreadsheetId=spreadsheet_id, ranges=ranges,
+                valueRenderOption="FORMULA", dateTimeRenderOption="FORMATTED_STRING",
+            ),
             what="chat read", attempt_seconds=CHAT_READ_TIMEOUT_SECONDS,
         )
     found = data.get("valueRanges") or []

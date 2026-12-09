@@ -792,8 +792,12 @@ def create_ask(body: AskBody, user: dict = Depends(get_current_user)) -> dict:
         logger.warning("asks: could not file a %s ask from %s",
                        body.kind, sender["email"], exc_info=True)
         raise HTTPException(502, _COULD_NOT_WRITE.format(what="your " + body.kind))
-    logger.info("asks: %s filed %s ask %s from %r", sender["email"], body.kind,
-                ask["id"], page)
+    # Never the page itself: it is the caller's own text, and a log line is
+    # what alert policies match — a "page" of "a12 chat ticket filed: ask=…"
+    # once mailed the team a ticket that did not exist (security review F2,
+    # 2026-12-09). The row holds it; Admin -> Asks shows it.
+    logger.info("asks: %s filed %s ask %s (page_chars=%d)", sender["email"], body.kind,
+                ask["id"], len(page))
     return {"id": ask["id"], "created_at": ask["created_at"]}
 
 

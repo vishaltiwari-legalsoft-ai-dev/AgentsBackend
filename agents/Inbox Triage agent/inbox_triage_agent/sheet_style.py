@@ -202,9 +202,11 @@ WORKTREE_WIDTHS: dict[str, int] = {
 #: The only columns that clip: links, and the hidden id.
 MIDNIGHT_CLIPPED = ("Link", "Latest", "Message ID")
 #: A link column shows the words "Open email" over the URL it holds (the
-#: text section of the number format). Nothing reads these cells as
-#: formatted values: ``sheet_writer.read_inbox`` reads Inbox A:K formatted,
-#: and no reader looks at column H; the Dashboard's formulas read the value.
+#: text section of the number format). Nothing may read these cells as
+#: formatted values: ``sheet_writer.read_inbox`` reads Inbox A:K formatted but
+#: takes the id from Message ID, never the link; ``read_chat_window`` reads
+#: the Worktree's Latest with ``FORMULA`` (it once read it formatted and got
+#: the words); the Dashboard's formulas read the value.
 LINK_NUMBER_FORMAT = {"type": "TEXT", "pattern": '0;0;0;"Open email"'}
 
 #: Records, once per sheet, that an existing sheet was given the Midnight look

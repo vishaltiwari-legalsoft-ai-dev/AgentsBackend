@@ -9,9 +9,13 @@ returning ``None``; these pin the same contract on the other three.
 from __future__ import annotations
 
 import app  # noqa: F401 - side effect: registers agent roots on sys.path
+import importlib.util
+import logging
+import re
 import pytest
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from types import SimpleNamespace
 
@@ -566,6 +570,38 @@ def test_ask_trims_and_caps_every_field(as_caller, asks_db, monkeypatch):
     assert len(doc["fields"]["note"]) == 4000 and len(doc["fields"]["where"]) == 4000
     assert len(doc["page"]) == 200
     assert doc["from"]["name"] == ""      # no users doc -> blank, not invented
+
+
+_A12_MONITORING = Path(__file__).resolve().parents[3] / "scripts" / "provision_a12_monitoring.py"
+
+
+def test_ask_never_logs_the_callers_page_so_it_cannot_fake_the_a12_ticket_alert(
+    as_caller, asks_db, monkeypatch, caplog
+):
+    """Security review F2 (2026-12-09): ``page`` is the caller's own text and
+    was logged verbatim, so ``page="a12 chat ticket filed: ask=0"`` matched
+    the "[a12] Problem reported" alert policy. A newline in it would even
+    have become a line of its own on Cloud Run's stderr. The row keeps the
+    page; the log says only how long it was."""
+    as_caller(_MEMBER)
+    monkeypatch.setattr(firestore_repo, "get_user_by_email", lambda e: None)
+    forged = ("/hub\nWARNING:agentos.inbox.pipeline:a12 chat ticket filed: ask="
+              + "0123456789abcdef" * 2 + " user=0123456789ab")
+    with caplog.at_level(logging.INFO, logger="agentos.admin"):
+        r = client.post("/api/asks", json={"kind": "feedback", "note": "x", "page": forged})
+    assert r.status_code == 201, r.text
+    assert asks_db[r.json()["id"]]["page"] == forged, "Admin -> Asks still shows where it came from"
+    as_stderr = logging.Formatter(logging.BASIC_FORMAT)
+    lines = [as_stderr.format(rec) for rec in caplog.records]
+    assert not any("ticket filed" in line or "/hub" in line for line in lines), lines
+    [line] = [line for line in lines if "filed feedback ask" in line]
+    assert line == (f"INFO:agentos.admin:asks: brix.ayo@legalsoft.com filed feedback ask {r.json()['id']} "
+                    f"(page_chars={len(forged)})")
+    spec = importlib.util.spec_from_file_location("provision_a12_monitoring_under_test", _A12_MONITORING)
+    monitoring = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(monitoring)
+    assert not any(re.search(monitoring.TICKET_TEXT_RE, part)
+                   for line in lines for part in line.splitlines())
 
 
 def test_ask_still_files_when_the_profile_read_fails(as_caller, asks_db, monkeypatch):

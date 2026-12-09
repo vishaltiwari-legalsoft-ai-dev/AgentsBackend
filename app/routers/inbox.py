@@ -309,7 +309,7 @@ _CHAT_STATUS: dict[str, int] = {
     pipeline.CHAT_NOT_CONNECTED: 409, pipeline.CHAT_NO_SHEET: 409, pipeline.CHAT_SHEET_LAYOUT: 409,
     pipeline.CHAT_BUSY: 409,
     pipeline.CHAT_EMPTY: 422, pipeline.CHAT_TOO_LONG: 422,
-    pipeline.CHAT_DAILY_CAP_CODE: 429, pipeline.CHAT_TICKET_CAP_CODE: 429,
+    pipeline.CHAT_DAILY_CAP_CODE: 429, pipeline.CHAT_READ_CAP_CODE: 429, pipeline.CHAT_TICKET_CAP_CODE: 429,
     pipeline.CHAT_TICKET_NOT_SAVED: 502,
     pipeline.CHAT_MODEL_PAUSED: 503, pipeline.CHAT_SHEET_UNREACHABLE: 503, pipeline.CHAT_MODEL_FAILED: 503,
     pipeline.CHAT_OFFLINE: 503,

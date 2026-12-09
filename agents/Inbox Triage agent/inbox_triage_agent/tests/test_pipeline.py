@@ -289,23 +289,24 @@ class FakeStore:
         return copy.deepcopy(self.chats.get(user_id))
 
     def begin_inbox_chat_turn(self, user_id, *, client_id, now, cap,
-                              lock_s=firestore_repo.INBOX_CHAT_LOCK_SECONDS, kind=firestore_repo.CHAT_QUESTION):
+                              lock_s=firestore_repo.INBOX_CHAT_LOCK_SECONDS, kind=firestore_repo.CHAT_QUESTION,
+                              read_cap=None):
         doc, begun = firestore_repo.inbox_chat_begun(
             copy.deepcopy(self.chats.get(user_id)), client_id=client_id, now=now, cap=cap, lock_s=lock_s,
-            kind=kind)
+            kind=kind, read_cap=read_cap)
         if doc is not None:
             self.chats[user_id] = {**doc, "user_id": user_id}
         self.events.append(f"chat:begin:{kind}:{begun.outcome}")
         return begun
 
     def finish_inbox_chat_turn(self, user_id, *, client_id, turn, counted, now,
-                               kind=firestore_repo.CHAT_QUESTION):
+                               kind=firestore_repo.CHAT_QUESTION, read=False, cooloff=None):
         self.events.append(f"chat:finish:{kind}:{'turn' if turn else 'none'}:{counted}")
         if self.finish_error is not None:
             raise self.finish_error
         doc = firestore_repo.inbox_chat_finished(
             copy.deepcopy(self.chats.get(user_id)), client_id=client_id, turn=copy.deepcopy(turn),
-            counted=counted, now=now, kind=kind)
+            counted=counted, now=now, kind=kind, read=read, cooloff=copy.deepcopy(cooloff))
         if doc is None:
             return {}
         self.chats[user_id] = {**doc, "user_id": user_id}
@@ -11399,12 +11400,18 @@ def chatting(connected, sheet, chat_core, monkeypatch) -> FakeStore:
     sheet.worktree = [_worktree_row("18c2aaaa0001")]
     doc = connected.connections[UID]
     doc["worktree"] = {"state": "ours", "total": 7, "rows": 1}
-    doc["plan"] = {"date": "2026-09-18", "state": dashboard.PLAN_OK, "rows": [
-        {"chip": dashboard.CHIP_REPLY, "text": "Reply on the NDA", "why": "They asked twice",
-         "link": message_link("18c2aaaa0001"), "caution": False},
-        {"chip": dashboard.CHIP_REPLY, "text": "Not one of ours", "why": "x",
-         "link": "https://evil.example/#inbox/18c2aaaa0001", "caution": False},
-    ]}
+    # The ``plan`` record as the owner's live connection document carries it
+    # (2026-12-09): exactly these keys, ``outcome`` and NO ``state`` — the
+    # chat once read ``state`` and never saw a plan.
+    doc["plan"] = {
+        "attempt_hour": 8, "attempts": 1, "code": "", "date": "2026-09-18", "day": "2026-09-18",
+        "headline": "1 thing to do today", "notice": "", "on_sheet": "board-1",
+        "outcome": dashboard.OUTCOME_OK, "reason": "", "retry": False, "rows": [
+            {"chip": dashboard.CHIP_REPLY, "text": "Reply on the NDA", "why": "They asked twice",
+             "link": message_link("18c2aaaa0001"), "caution": False},
+            {"chip": dashboard.CHIP_REPLY, "text": "Not one of ours", "why": "x",
+             "link": "https://evil.example/#inbox/18c2aaaa0001", "caution": False},
+        ]}
     return connected
 
 
@@ -11453,6 +11460,7 @@ def test_chat_answers_from_her_sheet_builds_every_link_itself_and_stores_the_tur
 
     stored = chatting.chats[UID]
     assert stored["used"] == 1 and stored["in_flight"] is None and stored["day"] == "2026-09-18"
+    assert stored["reads_today"] == 1 and stored["cooloff"] is None, "an answer spent one read, left no cool-off"
     assert stored["turns"] == [turn]
     assert stored["expire_at"] == NOW + timedelta(days=30)
     assert "save:" not in " ".join(chatting.events), "the chat never writes her connection document"
@@ -11538,6 +11546,7 @@ def test_chat_with_the_model_breaker_open_or_unreadable_reads_nothing_calls_noth
     assert refused.value.code == "model_paused" and refused.value.counted is False
     assert sheet.chat_reads == [] and chat_core.asked == []
     assert chatting.chats[UID]["in_flight"] is None and chatting.chats[UID]["used"] == 0, "hold released, uncounted"
+    assert chatting.chats[UID]["reads_today"] == 0 and not chatting.chats[UID].get("cooloff"), "nothing was read"
     assert chatting.chats[UID]["turns"] == []
 
     def unreadable():
@@ -11553,21 +11562,31 @@ def test_chat_with_the_sheet_breaker_open_does_not_read_the_sheet(chatting, shee
     with pytest.raises(pipeline.ChatRefused) as refused:
         pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
     assert refused.value.code == "sheet_unreachable" and sheet.chat_reads == []
+    assert chatting.chats[UID]["reads_today"] == 0 and not chatting.chats[UID].get("cooloff"), \
+        "the breaker refused before the read: no read spent, and no cool-off of the chat's own"
 
 
-@pytest.mark.parametrize("error, code", [
-    (sheet_writer.SheetsUnreachable("Sheets chat read failed after 1 attempt (timed out)"), "sheet_unreachable"),
-    (sheet_writer.SheetsRefused("no access", status=403), "sheet_unreachable"),
-    (_LayoutMismatch("the Inbox header has changed"), "sheet_layout"),
-    (_InboxOffline("offline"), "offline"),
+@pytest.mark.parametrize("error, code, cooloff_s", [
+    (sheet_writer.SheetsUnreachable("Sheets chat read failed after 1 attempt (timed out)"), "sheet_unreachable", 60),
+    (sheet_writer.SheetsRefused("no access", status=403), "sheet_unreachable", 60),
+    (_LayoutMismatch("the Inbox header has changed"), "sheet_layout", 300),
+    (_InboxOffline("offline"), "offline", None),
 ])
-def test_chat_a_sheet_that_cannot_be_read_is_an_honest_refusal_that_counts_nothing(chatting, sheet, chat_core, error, code):
+def test_chat_a_sheet_that_cannot_be_read_is_an_honest_refusal_that_spends_a_read_not_an_answer(
+    chatting, sheet, chat_core, error, code, cooloff_s
+):
+    """F3: the read was made as the shared service account whatever it
+    found, so it is charged to her day's reads — never to her answers."""
     sheet.chat_error = error
     with pytest.raises(pipeline.ChatRefused) as refused:
         pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
     assert refused.value.code == code and refused.value.counted is False and chat_core.asked == []
     stored = chatting.chats[UID]
     assert stored["used"] == 0 and stored["turns"] == [] and stored["in_flight"] is None
+    assert stored["reads_today"] == 1
+    expected = None if cooloff_s is None else {
+        "code": code, "until": (NOW + timedelta(seconds=cooloff_s)).isoformat()}
+    assert stored["cooloff"] == expected
 
 
 @pytest.mark.parametrize("result, code, counted", [
@@ -11585,8 +11604,97 @@ def test_chat_no_answer_stores_no_turn_and_counts_only_what_reached_the_model(ch
     assert refused.value.cause == result.code and refused.value.message == pipeline.CHAT_MESSAGES[code]
     stored = chatting.chats[UID]
     assert stored["turns"] == [] and stored["used"] == (1 if counted else 0) and stored["in_flight"] is None
+    assert stored["reads_today"] == 1 and stored["cooloff"] is None, "the sheet was read; the model is not her sheet"
     [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("a12 chat: user=")]
     assert f"kind=unavailable:{result.code}" in line and CHAT_Q not in line and "NDA" not in line
+
+
+def test_chat_an_unexpected_failure_after_the_read_still_spends_the_read(chatting, sheet, chat_core):
+    chat_core.result = lambda inputs: (_ for _ in ()).throw(RecursionError("nested too deep"))
+    with pytest.raises(RecursionError):
+        pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    stored = chatting.chats[UID]
+    assert len(sheet.chat_reads) == 1 and stored["reads_today"] == 1 and stored["used"] == 0
+    assert stored["in_flight"] is None
+
+
+def test_chat_past_the_days_sheet_reads_is_read_cap_before_anything_is_read_and_a_report_still_files(
+    chatting, sheet, chat_core, caplog
+):
+    chatting.chats[UID] = {"day": "2026-09-18", "used": 4, "tickets_today": 0, "reads_today": 60, "turns": []}
+    with caplog.at_level(_logging.INFO, logger="agentos.inbox.pipeline"), pytest.raises(pipeline.ChatRefused) as refused:
+        pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    assert refused.value.counted is False
+    assert refused.value.body() == {
+        "code": "read_cap", "resets_at": "2026-09-18T18:30:00+00:00",
+        "message": "The agent has looked at your sheet as many times as it can today. "
+                   "You can ask again after midnight, India time."}
+    assert sheet.chat_reads == [] and chat_core.asked == []
+    stored = chatting.chats[UID]
+    assert (stored["used"], stored["reads_today"], stored.get("in_flight")) == (4, 60, None), "no hold was taken"
+    [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("a12 chat: user=")]
+    assert "kind=refused:read_cap" in line and CHAT_Q not in line
+
+    filed = pipeline.chat_report(UID, REPORT, "cid-rep-0001", sender=_sender, now=NOW)
+    assert filed.filed is True, "a report reads no sheet: the read budget never holds it"
+    after_midnight_ist = datetime(2026, 9, 18, 18, 31, tzinfo=timezone.utc)
+    reply = pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=after_midnight_ist)
+    assert reply.body["limits"]["used"] == 1 and chatting.chats[UID]["reads_today"] == 1
+
+
+@pytest.mark.parametrize("error, code, cooloff_s", [
+    (_LayoutMismatch("the Inbox header has changed"), "sheet_layout", 300),
+    (sheet_writer.SheetsRefused("no access", status=403), "sheet_unreachable", 60),
+])
+def test_chat_inside_the_last_reads_cooloff_is_refused_with_its_code_before_any_read_then_reads_again(
+    chatting, sheet, chat_core, error, code, cooloff_s
+):
+    sheet.chat_error = error
+    with pytest.raises(pipeline.ChatRefused):
+        pipeline.chat_send(UID, CHAT_Q, "cid-try-0001", now=NOW)
+    until = NOW + timedelta(seconds=cooloff_s)
+    for n, at in enumerate((NOW + timedelta(seconds=1), until - timedelta(seconds=1))):
+        with pytest.raises(pipeline.ChatRefused) as refused:
+            pipeline.chat_send(UID, CHAT_Q, f"cid-again-{n:04d}", now=at)
+        assert refused.value.body() == {"code": code, "message": pipeline.CHAT_MESSAGES[code],
+                                        "retry_at": until.isoformat()}
+        assert refused.value.counted is False
+    assert len(sheet.chat_reads) == 1, "refused before the read: the shared quota paid once"
+    stored = chatting.chats[UID]
+    assert (stored["reads_today"], stored["used"], stored["in_flight"]) == (1, 0, None)
+
+    sheet.chat_error = None  # a fire put the header back / she shared the sheet again
+    reply = pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=until)
+    assert reply.body["limits"]["used"] == 1 and len(sheet.chat_reads) == 2
+    assert chatting.chats[UID]["cooloff"] is None and chatting.chats[UID]["reads_today"] == 2
+
+
+def test_chat_a_script_that_keeps_her_sheet_broken_gets_one_read_per_cooloff_and_at_most_the_days_reads(
+    chatting, sheet, chat_core
+):
+    """F3's abuse path end to end: a question every 5 s for two hours while
+    she keeps her sheet broken — first the Inbox header (row 1 overwritten
+    again after each fire repairs it), then the service account's access.
+    Before the fix every one of the 1,440 requests was a read against the
+    60-a-minute quota every a12 user's fire and Marketing Research share."""
+    codes: list[str] = []
+
+    def ask_every_5s(start: datetime, minutes: int, first: int) -> None:
+        for n in range(minutes * 12):
+            try:
+                pipeline.chat_send(UID, CHAT_Q, f"cid-loop-{first + n:06d}", now=start + timedelta(seconds=5 * n))
+            except pipeline.ChatRefused as refusal:
+                codes.append(refusal.code)
+
+    sheet.chat_error = _LayoutMismatch("row 1 overwritten")
+    ask_every_5s(NOW, 60, 0)
+    assert len(sheet.chat_reads) == 12, "one read per 5-minute cool-off, not 720"
+    sheet.chat_error = sheet_writer.SheetsRefused("no access", status=403)
+    ask_every_5s(NOW + timedelta(hours=1), 60, 720)
+    assert len(sheet.chat_reads) == pipeline.CHAT_DAILY_READ_CAP == 60, "one a minute, then the day's budget"
+    assert len(codes) == 1440 and codes[-1] == "read_cap" and chat_core.asked == []
+    stored = chatting.chats[UID]
+    assert stored["used"] == 0 and stored["reads_today"] == 60, "not one of her 30 answers spent"
 
 
 @pytest.mark.parametrize("bad", ["unknown id", "gap in numbers", "marker past the citations", "cites out of step"])
@@ -11615,6 +11723,7 @@ def test_chat_an_answer_whose_citations_do_not_match_what_was_read_is_not_shown(
 def test_chat_hands_the_model_her_last_three_turns_and_the_ops_line_carries_no_words(chatting, chat_core, caplog):
     for n in range(4):
         pipeline.chat_send(UID, f"question {n}", f"cid-0000-000{n}", now=NOW + timedelta(minutes=n))
+    caplog.clear()  # at INFO in some test orders the four earlier questions' ops lines are already here
     with caplog.at_level(_logging.INFO, logger="agentos.inbox.pipeline"):
         pipeline.chat_send(UID, "the fifth", "cid-0000-0005", now=NOW + timedelta(minutes=9))
     assert [t["question"]["text"] for t in chat_core.asked[-1]["history"]] == ["question 1", "question 2", "question 3"]
@@ -11641,6 +11750,51 @@ def test_chat_leaves_out_yesterdays_plan_and_rows_whose_message_id_is_not_a_mail
     inputs = chat_core.asked[0]["inputs"]
     assert inputs.plan == [] and len(inputs.open) == 1
     assert [r.message_id for r in inputs.recent] == ["18c2aaaa0001", "18c2aaaa0002"]
+
+
+@pytest.mark.parametrize("change", [
+    {"outcome": dashboard.OUTCOME_UNAVAILABLE},   # today's attempt failed: the rows are an older plan's
+    {"outcome": dashboard.OUTCOME_EMPTY, "rows": []},
+    {"outcome": None},
+    {"state": dashboard.PLAN_OK, "outcome": dashboard.OUTCOME_UNAVAILABLE},  # outcome decides, not state
+])
+def test_chat_reads_todays_plan_only_when_todays_attempt_made_one(chatting, chat_core, change):
+    chatting.connections[UID]["plan"].update(change)
+    pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    assert chat_core.asked[0]["inputs"].plan == []
+
+
+#: A Worktree row as the owner's sheet holds one (shape of her row 2 on
+#: 2026-12-09: no next action, no due date, one mail), Latest left to the case.
+def _real_worktree_row(latest: str) -> list[str]:
+    return ["Updated invitation: weekly sync", "Meeting", "Overdue reply", "", "29 days", "", "1", latest]
+
+
+@pytest.mark.parametrize("latest, message_id", [
+    # What the fixed read answers for the text the agent writes (FORMULA = as stored).
+    (message_link("18c2bbbb0001"), "18c2bbbb0001"),
+    # A HYPERLINK formula answers its source under FORMULA; its target is taken.
+    ('=HYPERLINK("' + message_link("18c2bbbb0001") + '","Open email")', "18c2bbbb0001"),
+    ('=hyperlink( "' + message_link("18c2bbbb0001") + '" ; "Open email" )', "18c2bbbb0001"),
+    # What the formatted read answered on her sheet: the words, not a link.
+    ("Open email", None),
+    ('=HYPERLINK("https://evil.example/#inbox/18c2bbbb0001","Open email")', None),
+    ('=HYPERLINK("' + message_link("18c2bbbb0001") + '&x","Open email")', None),
+    ('=HYPERLINK(A1,"Open email")', None),
+    ('=IF(1,HYPERLINK("' + message_link("18c2bbbb0001") + '","Open email"))', None),
+])
+def test_chat_takes_a_worktree_rows_mail_from_its_latest_link_as_stored(
+    chatting, sheet, chat_core, latest, message_id
+):
+    sheet.worktree = [_real_worktree_row(latest)]
+    pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    inputs = chat_core.asked[0]["inputs"]
+    if message_id is None:
+        assert inputs.open == [] and inputs.scope.open_shown == 0
+        return
+    assert inputs.open == [_OpenFact("Updated invitation: weekly sync", "Meeting", "Overdue reply", "",
+                                     "29 days", None, 1, message_id)]
+    assert inputs.scope.open_shown == 1
 
 
 def test_chat_an_answer_that_could_not_be_stored_is_still_hers(chatting, chat_core, caplog):
@@ -11724,6 +11878,63 @@ def test_chat_report_files_one_ask_with_her_words_verbatim_and_no_mail_words_in_
     lines = [r for r in caplog.records if "chat ticket filed" in r.getMessage()]
     assert [(r.levelname, r.getMessage()) for r in lines] == [
         ("WARNING", f"a12 chat ticket filed: ask={ask_id} user={user_label(UID)}")]
+
+
+import importlib.util as _importlib_util  # noqa: E402
+import re as _re  # noqa: E402
+from pathlib import Path as _Path  # noqa: E402
+
+_MONITORING_SCRIPT = _Path(__file__).resolve().parents[4] / "scripts" / "provision_a12_monitoring.py"
+
+
+def _a12_monitoring():
+    spec = _importlib_util.spec_from_file_location("provision_a12_monitoring_under_test", _MONITORING_SCRIPT)
+    module = _importlib_util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_chat_ticket_alert_matches_the_line_a_report_really_logs_and_no_near_miss(chatting, caplog):
+    """F2 (security review 2026-12-09): the "[a12] Problem reported" policy's
+    patterns, run against the record the code emits, formatted as
+    ``app/main.py``'s ``logging.basicConfig`` writes it to stderr — which is
+    the ``textPayload`` Cloud Run stores (read from live entries). The first
+    filter was a bare substring: any signed-in user's ``POST /api/asks``
+    with that text in ``page`` mailed the team a ticket that did not exist."""
+    mon = _a12_monitoring()
+    text_re, message_re = _re.compile(mon.TICKET_TEXT_RE), _re.compile(mon.TICKET_MESSAGE_RE)
+    with caplog.at_level(_logging.INFO):
+        pipeline.chat_report(UID, REPORT, CHAT_CID, sender=_sender, now=NOW)
+    as_stderr = _logging.Formatter(_logging.BASIC_FORMAT)
+    ask_id = pipeline._chat_ask_id(UID, CHAT_CID)
+    assert [as_stderr.format(r) for r in caplog.records if text_re.search(as_stderr.format(r))] == [
+        f"WARNING:agentos.inbox.pipeline:a12 chat ticket filed: ask={ask_id} user={user_label(UID)}"]
+    [record] = [r for r in caplog.records if message_re.search(r.getMessage())]
+    assert (record.name, record.levelname) == (mon.TICKET_LOGGER, "WARNING"), "the structured arm's logger and level"
+
+    ask, who = "0123456789abcdef" * 2, "0123456789ab"
+    for forged in (
+        "INFO:agentos.admin:asks: u@x filed feedback ask 1 from 'a12 chat ticket filed: ask=0'",
+        f"INFO:agentos.admin:asks: u@x filed issue ask 1 from 'a12 chat ticket filed: ask={ask} user={who}'",
+        f"INFO:agentos.inbox.pipeline:a12 chat ticket filed: ask={ask} user={who}",
+        f"WARNING:agentos.inbox.chat:a12 chat ticket filed: ask={ask} user={who}",
+        f"WARNING:agentosXinboxXpipeline:a12 chat ticket filed: ask={ask} user={who}",
+        f"WARNING:agentos.inbox.pipeline:a12 chat ticket filed: ask=0 user={who}",
+        f"WARNING:agentos.inbox.pipeline:a12 chat ticket filed: ask={ask.upper()} user={who}",
+        f"WARNING:agentos.inbox.pipeline:a12 chat ticket filed: ask={ask} user={who} and more",
+        f" WARNING:agentos.inbox.pipeline:a12 chat ticket filed: ask={ask} user={who}",
+    ):
+        assert not text_re.search(forged), forged
+    assert text_re.search(f"WARNING:agentos.inbox.pipeline:a12 chat ticket filed: ask={ask} user={who}")
+
+    flt = mon.TICKET_LOG
+    assert f'textPayload=~"{mon.TICKET_TEXT_RE}"' in flt and f'jsonPayload.message=~"{mon.TICKET_MESSAGE_RE}"' in flt
+    assert 'logName="projects/' + mon.PROJECT + '/logs/run.googleapis.com%2Fstderr"' in flt
+    assert "severity=WARNING" in flt and f'labels.python_logger="{mon.TICKET_LOGGER}"' in flt
+    assert not _re.search(r'[\w.]:"', flt), "no substring (field:\"...\") arm is left"
+    assert "\\" not in flt, "no escapes for the filter language to reinterpret"
+    policy = mon.desired_policies({mon.CHANNEL_ALERTS: "c1", mon.CHANNEL_ONCALL: "c2"})[mon.TICKET_POLICY]
+    assert policy["conditions"][0]["conditionMatchedLog"]["filter"] == flt
 
 
 def test_chat_report_twice_with_the_same_message_files_one_ask_and_says_so_once(chatting, caplog):
@@ -11835,6 +12046,62 @@ def test_store_chat_clear_keeps_the_day_and_the_counts_and_disconnect_deletes_th
                                                  "at": NOW.isoformat()}, counted=True, now=NOW) == {}
     assert (firestore_repo.INBOX_CHAT, UID) not in mem_db.docs, "a late finish does not bring it back"
     firestore_repo.delete_inbox_chat(UID)  # nothing there is not an error
+
+
+def test_store_chat_read_budget_and_cooloff_through_real_transactions(mem_db):
+    """F3: both are decided in the begin transaction, before the hold — so
+    a refusal costs her sheet nothing — and a report is held by neither."""
+    key = (firestore_repo.INBOX_CHAT, UID)
+    begun = firestore_repo.begin_inbox_chat_turn(UID, client_id="cid-a-0001", now=NOW, cap=30, read_cap=2)
+    assert begun.outcome == firestore_repo.CHAT_GO and begun.reads_today == 0
+    cooloff = {"code": "sheet_layout", "until": (NOW + timedelta(minutes=5)).isoformat()}
+    written = firestore_repo.finish_inbox_chat_turn(UID, client_id="cid-a-0001", turn=None, counted=False,
+                                                    now=NOW, read=True, cooloff=cooloff)
+    assert (written["used"], written["reads_today"], written["cooloff"]) == (0, 1, cooloff)
+    assert mem_db.docs[key]["cooloff"] == cooloff and mem_db.docs[key]["in_flight"] is None
+
+    soon = NOW + timedelta(minutes=4, seconds=59)
+    held = firestore_repo.begin_inbox_chat_turn(UID, client_id="cid-b-0001", now=soon, cap=30, read_cap=2)
+    assert held.outcome == firestore_repo.CHAT_COOLOFF and held.cooloff == cooloff and held.reads_today == 1
+    assert mem_db.docs[key]["in_flight"] is None, "a refusal takes no hold"
+    report = firestore_repo.begin_inbox_chat_turn(UID, client_id="cid-r-0001", now=soon, cap=5,
+                                                  kind=firestore_repo.CHAT_REPORT)
+    assert report.outcome == firestore_repo.CHAT_GO, "a report reads no sheet"
+
+    later = NOW + timedelta(minutes=5)
+    assert firestore_repo.begin_inbox_chat_turn(UID, client_id="cid-b-0001", now=later, cap=30,
+                                                read_cap=2).outcome == firestore_repo.CHAT_GO
+    written = firestore_repo.finish_inbox_chat_turn(UID, client_id="cid-b-0001", turn=None, counted=False,
+                                                    now=later, read=True)
+    assert written["reads_today"] == 2 and written["cooloff"] is None, "a read that found nothing wrong ends it"
+    capped = firestore_repo.begin_inbox_chat_turn(UID, client_id="cid-c-0001", now=later, cap=30, read_cap=2)
+    assert capped.outcome == firestore_repo.CHAT_READ_CAP and capped.reads_today == 2
+    assert firestore_repo.begin_inbox_chat_turn(UID, client_id="cid-r-0002", now=later, cap=5,
+                                                kind=firestore_repo.CHAT_REPORT).outcome == "busy", \
+        "the report hold from before — not the read budget — is what holds this one"
+    unread = firestore_repo.finish_inbox_chat_turn(UID, client_id="cid-x-0001", turn=None, counted=True, now=later)
+    assert unread["reads_today"] == 2 and unread["used"] == 1, "a finish that did not read leaves the reads alone"
+
+    doc, _ = firestore_repo.clear_inbox_chat(UID, now=later)
+    assert doc["reads_today"] == 2, "clearing never resets a budget"
+    after_midnight_ist = datetime(2026, 9, 18, 18, 31, tzinfo=timezone.utc)
+    assert firestore_repo.begin_inbox_chat_turn(UID, client_id="cid-c-0001", now=after_midnight_ist, cap=30,
+                                                read_cap=2).outcome == firestore_repo.CHAT_GO
+    assert mem_db.docs[key]["reads_today"] == 0 and mem_db.docs[key]["day"] == "2026-09-19"
+
+
+@pytest.mark.parametrize("cooloff", [
+    {"code": "sheet_layout", "until": "soon"},
+    {"until": (NOW + timedelta(minutes=3)).isoformat()},
+    {"code": "sheet_layout", "until": (NOW - timedelta(seconds=1)).isoformat()},
+    "sheet_layout",
+    None,
+])
+def test_store_chat_a_cooloff_that_cannot_be_read_or_has_run_out_never_refuses(cooloff):
+    doc, begun = firestore_repo.inbox_chat_begun(
+        {"day": "2026-09-18", "reads_today": "lots", "cooloff": cooloff}, client_id="cid-0001", now=NOW,
+        cap=30, read_cap=60)
+    assert begun.outcome == firestore_repo.CHAT_GO and doc["reads_today"] == 0
 
 
 def test_store_create_ask_with_an_id_files_once_and_a_second_write_raises_with_the_stored_ask(mem_db):

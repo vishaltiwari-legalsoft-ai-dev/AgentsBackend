@@ -1906,6 +1906,8 @@ def test_chat_message_answers_200_no_store_with_the_turn_and_limits_and_one_trai
     (lambda s, sh: s.chats.update({OWNER["id"]: {"day": "2026-09-18", "turns": [], "in_flight": {
         "client_id": "other-0001", "until": (CHAT_NOW + timedelta(seconds=20)).isoformat()}}}), 409, "busy"),
     (lambda s, sh: s.chats.update({OWNER["id"]: {"day": "2026-09-18", "turns": [], "used": 30}}), 429, "daily_cap"),
+    (lambda s, sh: s.chats.update({OWNER["id"]: {"day": "2026-09-18", "turns": [], "used": 3,
+                                                 "reads_today": pipeline.CHAT_DAILY_READ_CAP}}), 429, "read_cap"),
     (lambda s, sh: setattr(s, "model_breaker", {"open": True,
                                                 "open_until": (CHAT_NOW + timedelta(minutes=9)).isoformat()}),
      503, "model_paused"),
@@ -1918,10 +1920,27 @@ def test_chat_message_refusals_answer_their_code_no_store_and_record_nothing(cha
     assert resp.status_code == status, resp.text
     assert resp.json()["code"] == code and resp.json()["message"] == pipeline.CHAT_MESSAGES[code]
     assert resp.headers["cache-control"] == "no-store"
-    if code == "daily_cap":
+    if code in ("daily_cap", "read_cap"):
         assert resp.json()["resets_at"] == "2026-09-18T18:30:00+00:00"
     assert trail == [] and chat_on.core.asked == []
     assert not (chat_on.chats.get(OWNER["id"]) or {}).get("turns")
+
+
+def test_chat_after_a_broken_header_the_next_question_is_409_sheet_layout_with_retry_at_and_reads_nothing(
+    chat_on, sheet, trail, monkeypatch
+):
+    """F3: the read that found the header changed leaves a cool-off; inside
+    it a question is refused with the same contract code before any read."""
+    sheet.chat_error = sheet_writer.LayoutMismatch("row 1 overwritten")
+    first = _chat_request("POST", "/api/inbox/chat/messages", client_id="cid-0000-0001")
+    assert first.status_code == 409 and first.json()["code"] == "sheet_layout" and "retry_at" not in first.json()
+    monkeypatch.setattr(pipeline, "_utcnow", lambda: CHAT_NOW + timedelta(minutes=2))
+    again = _chat_request("POST", "/api/inbox/chat/messages", client_id="cid-0000-0002")
+    assert again.status_code == 409 and again.headers["cache-control"] == "no-store"
+    assert again.json() == {"code": "sheet_layout", "message": pipeline.CHAT_MESSAGES["sheet_layout"],
+                            "retry_at": "2026-09-18T09:05:00+00:00"}
+    assert len(sheet.chat_reads) == 1 and chat_on.core.asked == []
+    assert trail == [], "refusals record nothing on the trail"
 
 
 @pytest.mark.parametrize("text, code", [("   ", "empty"), ("x" * 1001, "too_long")])
