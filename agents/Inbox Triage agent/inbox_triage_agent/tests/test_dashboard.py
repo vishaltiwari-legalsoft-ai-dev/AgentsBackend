@@ -17,8 +17,8 @@ import app  # noqa: F401 — registers the agent roots on sys.path
 from inbox_triage_agent import daily_plan, dashboard, sheet_layout, sheet_style
 from inbox_triage_agent.daily_plan import Candidates, Fact, Suggestion
 from inbox_triage_agent.sheet_layout import (
-    COL_CATEGORY, COL_DATE, COL_DEADLINE, COL_FROM, COL_MESSAGE_ID, COL_STATUS, WORKTREE_HEADERS,
-    column_letter, message_link,
+    COL_CATEGORY, COL_DATE, COL_DEADLINE, COL_FROM, COL_MESSAGE_ID, COL_NOTES, COL_STATUS,
+    WORKTREE_HEADERS, column_letter, message_link,
 )
 from inbox_triage_agent.triage import TEAM_TIMEZONE
 from inbox_triage_agent.worktree import STATUS_OVERDUE_REPLY, STATUS_WAITING_ON_US, Process, values
@@ -182,7 +182,8 @@ def test_every_reference_into_inbox_or_worktree_is_a_whole_column():
             assert last == first, f"one whole column per reference: {tab}!{first}:{last}"
             seen[tab].add(first)
     assert seen["Inbox"] == {
-        column_letter(c) for c in (COL_DATE, COL_FROM, COL_CATEGORY, COL_DEADLINE, COL_MESSAGE_ID, COL_STATUS)
+        column_letter(c)
+        for c in (COL_DATE, COL_FROM, COL_CATEGORY, COL_DEADLINE, COL_MESSAGE_ID, COL_STATUS, COL_NOTES)
     }
     assert seen["Worktree"] == {
         column_letter(WORKTREE_HEADERS.index(n) + 1)
@@ -216,6 +217,82 @@ def test_only_conversations_that_ask_something_of_her_are_counted_or_listed():
 
     assert (cells()["Next action"], cells()["Due"]) == ("", ""), "an FYI: neither, so never counted"
     assert cells(next_action="Reply.")["Next action"] and cells(due=datetime(2026, 12, 4).date())["Due"]
+
+
+#: B13, D13, B14, D14 as every Dashboard held them until 2026-12-09: open
+#: deadlines by Status alone, so a row the Closer had marked "Looks done"
+#: was still counted overdue or due soon.
+_PRE_LOOKS_DONE = {
+    (2, 13): '=IFERROR(LET(dl,Inbox!G:G,st,Inbox!J:J,k,ARRAYFORMULA(IF(ISNUMBER(dl),TEXT(dl,"yyyy-mm-dd"),'
+             'dl&"")),SUMPRODUCT((ROW(dl)>1)*(k<>"")*(st<>"Done")*(k<TEXT(TODAY(),"yyyy-mm-dd")))),"")',
+    (4, 13): '=IFERROR(IF($G$8=0,"Fills in as emails arrive",IF(N($B$13)=0,"Nothing is past its deadline",'
+             'LET(dl,Inbox!G:G,st,Inbox!J:J,k,ARRAYFORMULA(IF(ISNUMBER(dl),TEXT(dl,"yyyy-mm-dd"),dl&"")),'
+             'o,INDEX(SORT(FILTER(k,ROW(dl)>1,k<>"",st<>"Done",k<TEXT(TODAY(),"yyyy-mm-dd"))),1),'
+             '"Not marked Done; the oldest was due "&TEXT(DATE(LEFT(o,4),MID(o,6,2),RIGHT(o,2)),"d mmm")))),'
+             '"Can\'t read the Inbox tab. The agent repairs this within the hour.")',
+    (2, 14): '=IFERROR(LET(dl,Inbox!G:G,st,Inbox!J:J,k,ARRAYFORMULA(IF(ISNUMBER(dl),TEXT(dl,"yyyy-mm-dd"),'
+             'dl&"")),SUMPRODUCT((ROW(dl)>1)*(k<>"")*(st<>"Done")*(k>=TEXT(TODAY(),"yyyy-mm-dd"))'
+             '*(k<=TEXT(TODAY()+6,"yyyy-mm-dd")))),"")',
+    (4, 14): '=IFERROR(IF($G$8=0,"Fills in as emails arrive",IF(N($B$14)=0,"No deadlines in the next 7 days",'
+             'LET(dl,Inbox!G:G,st,Inbox!J:J,k,ARRAYFORMULA(IF(ISNUMBER(dl),TEXT(dl,"yyyy-mm-dd"),dl&"")),'
+             's,SUMPRODUCT((ROW(dl)>1)*(k<>"")*(st<>"Done")*(k>=TEXT(TODAY(),"yyyy-mm-dd"))'
+             '*(k<=TEXT(TODAY()+1,"yyyy-mm-dd"))),IF(s=0,"None due today or tomorrow",'
+             's&" due today or tomorrow")))),"Can\'t read the Inbox tab. The agent repairs this within the hour.")',
+}
+
+
+def test_no_deadline_is_counted_or_listed_open_once_the_closer_has_marked_it_looks_done():
+    """Every Dashboard term that reads open deadlines off Status carries the
+    Looks-done term beside it — Upcoming's own rule, so "Overdue deadlines"
+    and "Deadlines in the next 7 days" count the rows their link opens. The
+    term is ``sheet_layout.looks_done`` over the LET's names, and the LET
+    binds those names to her Status and Notes columns; what the term means
+    row by row is pinned against ``closer.ours`` in the layout's tests."""
+    term = sheet_layout.looks_done("st", "nt")
+    assert dashboard._LOOKS_DONE == term
+    status, notes = (f"Inbox!{column_letter(c)}:{column_letter(c)}" for c in (COL_STATUS, COL_NOTES))
+    formulas = _formulas()
+    deadline_cells = {(2, 13), (4, 13), (2, 14), (4, 14)}
+    for cell in deadline_cells:
+        f = formulas[cell]
+        assert f"st,{status},nt,{notes}," in f, f"{dashboard.a1(cell)} binds Status and Notes"
+        assert f.count('st<>"Done"') == f.count(f"{term}=0") >= 1, f"{dashboard.a1(cell)}: {f}"
+    assert f'st<>"Done",{term}=0,k<' in formulas[(4, 13)], "the oldest overdue one is looked for among open rows"
+    reads_status = {cell for cell, f in formulas.items() if 'st<>"Done"' in f or status in f}
+    assert reads_status == deadline_cells, "nothing else on the tab decides open from Inbox Status"
+
+
+def test_an_existing_dashboard_with_the_status_only_counts_is_repaired_on_the_next_hourly_check():
+    """How the owner's sheet gets the change: no version marker — the hourly
+    repair compares every formula with what the sheet stores and rewrites
+    the ones that differ. The four old deadline formulas, and only they, are
+    entered again with the Looks-done term."""
+    wanted = dashboard.formula_cells(inbox_id=INBOX, upcoming_id=UPCOMING, worktree_id=WORKTREE)
+    grid = _grid_of(wanted)
+    for (col, row), old in _PRE_LOOKS_DONE.items():
+        assert not wanted[(col, row)].matches(old), dashboard.a1((col, row))
+        grid[row - 1][col - 1] = old
+    requests = dashboard.repair_requests(SID, wanted, grid)
+    written = {(r["updateCells"]["start"]["columnIndex"] + 1, r["updateCells"]["start"]["rowIndex"] + 1):
+               r["updateCells"]["rows"][0]["values"][0]["userEnteredValue"]["formulaValue"] for r in requests}
+    assert set(written) == set(_PRE_LOOKS_DONE)
+    assert all(written[cell] == wanted[cell].value and "Looks done" in written[cell] for cell in written)
+    assert dashboard.repair_requests(SID, wanted, _grid_of(wanted)) == [], "and then the sheet is quiet"
+
+
+def test_a_new_dashboard_is_made_with_the_looks_done_counts():
+    """A brand-new sheet (the CEO's) gets the Dashboard in one creation batch
+    built from the same ``formula_cells``."""
+    entered = {
+        (r["start"]["columnIndex"] + 1, r["start"]["rowIndex"] + 1):
+            r["rows"][0]["values"][0].get("userEnteredValue", {}).get("formulaValue")
+        for r in _of(_batch(), "updateCells") if r.get("start") and len(r.get("rows") or []) == 1
+        and len(r["rows"][0].get("values") or []) == 1
+    }
+    wanted = _formulas()
+    for cell in _PRE_LOOKS_DONE:
+        assert entered.get(cell) == wanted[cell], dashboard.a1(cell)
+        assert f"{dashboard._LOOKS_DONE}=0" in entered[cell]
 
 
 def test_a_column_that_moves_in_the_layout_moves_every_formula_with_it(monkeypatch):

@@ -47,6 +47,13 @@ HOTFIX_FORMULA = (
     '=IFERROR(SORT(FILTER(Inbox!A:J, ROW(Inbox!A:A)>1, Inbox!F:F<>"", Inbox!I:I<>"Done"), 6, TRUE), '
     '"No open deadlines")'
 )
+#: Upcoming!A2 on every sheet until 2026-12-09: Status only, so a row the
+#: Closer had marked "Looks done" stayed listed as open. Rewritten.
+PRE_LOOKS_DONE_FORMULA = (
+    '=ARRAYFORMULA(IFERROR(SORT(FILTER(HSTACK(IF(Inbox!G:G<TEXT(TODAY(), "yyyy-mm-dd"), "Overdue", '
+    '"Upcoming"), CHOOSECOLS(Inbox!A:K, 7, 6, 2, 3, 5, 1, 10, 8)), ROW(Inbox!A:A)>1, Inbox!G:G<>"", '
+    'Inbox!J:J<>"Done"), 1, FALSE, 2, TRUE), "No open deadlines"))'
+)
 LEGACY_HEADERS = list(LEGACY_AGENT_COLUMNS) + ["Status", "Notes"]
 
 
@@ -1029,7 +1036,7 @@ def test_setup_repairs_a_current_sheets_edited_header_cells_and_leaves_hers_alon
     assert "insertDimension" not in str(sheets.calls)
 
 
-@pytest.mark.parametrize("stored", [DRIFTED_FORMULA, HOTFIX_FORMULA, "", "=1+1"])
+@pytest.mark.parametrize("stored", [DRIFTED_FORMULA, HOTFIX_FORMULA, PRE_LOOKS_DONE_FORMULA, "", "=1+1"])
 def test_any_upcoming_formula_but_the_current_one_is_rewritten(stored):
     sheets = current_sheet()
     sheets.put("Upcoming", 1, 0, stored)
@@ -3595,6 +3602,29 @@ def test_the_upcoming_view_shown_with_semicolons_is_not_rewritten():
     sheets.calls.clear()
     sheet_writer.setup(SID, svc=sheets)
     assert "values.update" not in sheets.names()
+
+
+def test_an_older_upcoming_view_shown_with_semicolons_keeps_working_and_is_not_re_entered():
+    """A view Sheets hands back with ";" was parsed under a ";" locale and
+    works there; entering the comma text over it turns it into ``#ERROR!``
+    for good (throwaway sheet, 2026-12-02). When the wanted formula changes
+    (the Looks-done condition, 2026-12-09) such a view is left as it is —
+    still listing deadlines, without the new condition — while the same
+    older view with commas is rewritten (above), and one whose Inbox was
+    made again (bound to the dead tab, broken already) is entered too."""
+    shown = PRE_LOOKS_DONE_FORMULA.replace(", ", "; ").replace(",", ";")
+    assert dashboard.commas(shown) != shown and not sheet_layout.same_formula(dashboard.commas(shown))
+    sheets = current_sheet()
+    sheets.locale = "de_DE"
+    sheets.put("Upcoming", 1, 0, shown)
+    sheets.calls.clear()
+    sheet_writer.setup(SID, svc=sheets)
+    assert "values.update" not in sheets.names() and sheets.cell("Upcoming", 1, 0) == shown
+
+    sheets.put("Upcoming", 1, 0, shown)
+    sheets.delete_tab("Inbox")
+    sheet_writer.setup(SID, svc=sheets)
+    assert sheets.cell("Upcoming", 1, 0) == UPCOMING_FORMULA, "re-entered: the old one reads a dead tab"
 
 
 def test_the_disconnect_notice_is_sent_on_a_client_with_a_short_socket_deadline(monkeypatch):

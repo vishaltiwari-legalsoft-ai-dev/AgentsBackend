@@ -56,7 +56,10 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from app.services import firestore_repo
 
 from . import InboxOffline, daily_plan, sorter, summarise, triage, worktree
-from .sheet_layout import CATEGORY_LABELS, COL_DATE, COL_MESSAGE_ID, COL_STATUS, STATUS_DONE, message_link
+from .sheet_layout import (
+    CATEGORY_LABELS, COL_DATE, COL_MESSAGE_ID, COL_NOTES, COL_STATUS, LOOKS_DONE_PREFIX, STATUS_DONE,
+    message_link,
+)
 from .summarise import ModelCallFailed, ModelRefused, ModelUnavailable
 from .triage import NEEDS_REVIEW, TEAM_TIMEZONE
 
@@ -82,8 +85,10 @@ CONF_MEDIUM = "medium"
 CONFIDENCES = frozenset({CONF_HIGH, CONF_MEDIUM})
 
 #: Every note the Closer writes starts with this; a Note that no longer does
-#: is hers, and the closure is undone.
-NOTE_PREFIX = "Looks done"
+#: is hers, and the closure is undone. It lives in ``sheet_layout`` because
+#: the Upcoming and Dashboard formulas read the same words
+#: (``sheet_layout.looks_done``): change it there, and both follow.
+NOTE_PREFIX = LOOKS_DONE_PREFIX
 
 STATE_PENDING = "pending"   # judged, note not yet on the sheet: not honoured
 STATE_NOTED = "noted"       # note on the sheet: honoured while she leaves it
@@ -148,7 +153,7 @@ def her_cells(rows: list[list[str]]) -> dict[str, tuple[str, str]]:
     for cells in rows:
         mid = _at(cells, COL_MESSAGE_ID)
         if mid and mid not in out:
-            out[mid] = (_at(cells, COL_STATUS), _at(cells, COL_STATUS + 1))
+            out[mid] = (_at(cells, COL_STATUS), _at(cells, COL_NOTES))
     return out
 
 

@@ -91,7 +91,7 @@ from app.services.google_http import (
 
 from . import dashboard, focus_tabs, offline, refuse_if_offline, sheet_style, work_views
 from .sheet_layout import (
-    AGENT_COLUMNS, CATEGORY_LABELS, COL_ACTION, COL_CATEGORY, COL_DATE, COL_MESSAGE_ID,
+    AGENT_COLUMNS, CATEGORY_LABELS, COL_ACTION, COL_CATEGORY, COL_DATE, COL_MESSAGE_ID, COL_NOTES,
     COL_STATUS, DATE_RANGE, FOCUS_MARKER_PREFIX, HEADER_CURRENT, HEADER_EMPTY, HEADER_LEGACY, HEADERS,
     INBOX_HEADER_RANGE, INBOX_ROWS_RANGE, INBOX_TAB, LAST_AGENT_COL, LAST_COL, MESSAGE_ID_RANGE,
     MIGRATION_INSERTS, ORDER_VERSION, STATUS_OPTIONS, UPCOMING_FORMULA, UPCOMING_HEADERS,
@@ -923,7 +923,15 @@ def setup(
     inbox_moved = INBOX_TAB in missing or (
         wired is not None and wired[INBOX_TAB] != str(inbox_sheet_id)
     )
-    if inbox_moved or not same_formula(dashboard.commas(upcoming_a2[0] if upcoming_a2 else "")):
+    stored_view = str(upcoming_a2[0] if upcoming_a2 else "")
+    as_commas = dashboard.commas(stored_view)
+    # A view Sheets hands back with ";" between its arguments was parsed under
+    # a ";" locale and works there; a comma formula entered over it is
+    # #ERROR! from then on (throwaway sheet, 2026-12-02). So an OLDER view
+    # shown that way is left as it is — it keeps working, without what a
+    # newer view adds — unless its Inbox was made again (broken already).
+    shown_with_semicolons = as_commas != stored_view
+    if inbox_moved or (not same_formula(as_commas) and not shown_with_semicolons):
         # Empty, drifted (Sheets shifts row-numbered references when rows are
         # inserted), an older view, or hand-edited: the view is rewritten.
         # So is a view whose Inbox was made again — on this pass, or under
@@ -2514,7 +2522,7 @@ def write_closer_notes(
     if not notes:
         return {}
     svc = svc or service()
-    status_col, notes_col = column_letter(COL_STATUS), column_letter(COL_STATUS + 1)
+    status_col, notes_col = column_letter(COL_STATUS), column_letter(COL_NOTES)
     data = _run(
         svc.spreadsheets().values().batchGet(
             spreadsheetId=spreadsheet_id,
