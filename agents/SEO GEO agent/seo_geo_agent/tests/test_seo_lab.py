@@ -1705,3 +1705,68 @@ def test_the_grant_store_prefers_the_current_grant_and_retires_the_plaintext_one
     firestore_repo.delete_gsc_grant("both")
     assert ("seo_gsc_grants", "both") not in db.docs and ("seo_geo", "gsc-auth-both") not in db.docs
     assert db.timeouts and all(t == firestore_repo._GSC_GRANTS_TIMEOUT_S for t in db.timeouts)
+
+
+# --------------- the SEO history store itself (firestore_repo, faked _db) ---------------
+
+def _rank_day(firestore_repo, brand_id, day, pos, source="backfill"):
+    ranks = {"kw": {"position": pos, "top": ["a.com"]}}
+    return firestore_repo.seo_rank_day_doc(brand_id, day, ranks, counts={"tracked": 1},
+                                           source=source)
+
+
+def test_the_history_store_keys_every_record_under_its_brand(seo_history):
+    from app.services import firestore_repo
+
+    firestore_repo.save_seo_rank_day("acme", "2026-12-09", {"kw": {"position": 4, "top": []}},
+                                     counts={"tracked": 1}, suggested_competitors=["r.com"])
+    path = ("seo_history", "acme", "rank_days", "2026-12-09")
+    assert seo_history.docs[path]["brand_id"] == "acme"
+    assert seo_history.docs[path]["schema"] == firestore_repo.SEO_HISTORY_SCHEMA
+    for bad in ("", "Acme", "a/b", "../x", None):
+        with pytest.raises(ValueError):
+            firestore_repo.save_seo_rank_day(bad, "2026-12-09", {}, counts={})
+    for bad_day in ("2026-13-40", "12/09/2026", "", "2026-12-9"):
+        with pytest.raises(ValueError):
+            firestore_repo.save_seo_rank_day("acme", bad_day, {}, counts={})
+
+
+def test_a_backfilled_day_never_overwrites_an_existing_one(seo_history):
+    from app.services import firestore_repo
+
+    assert firestore_repo.create_seo_rank_day(_rank_day(firestore_repo, "acme", "2026-11-18", 7)) is True
+    assert firestore_repo.create_seo_rank_day(_rank_day(firestore_repo, "acme", "2026-11-18", 1)) is False
+    assert seo_history.docs[("seo_history", "acme", "rank_days", "2026-11-18")]["ranks"]["kw"]["position"] == 7
+
+
+def test_a_rank_day_list_is_one_brand_one_window_oldest_first(seo_history):
+    from app.services import firestore_repo
+
+    for brand_id, day in (("acme", "2026-11-20"), ("acme", "2026-11-18"), ("acme", "2026-12-20"),
+                          ("other", "2026-11-19")):
+        firestore_repo.create_seo_rank_day(_rank_day(firestore_repo, brand_id, day, 3))
+    rows = firestore_repo.list_seo_rank_days("acme", "2026-11-01", "2026-11-30")
+    assert [r["day"] for r in rows] == ["2026-11-18", "2026-11-20"]
+    with pytest.raises(ValueError, match="after"):
+        firestore_repo.list_seo_rank_days("acme", "2026-12-01", "2026-11-01")
+    with pytest.raises(ValueError, match="366"):
+        firestore_repo.list_seo_rank_days("acme", "2025-01-01", "2026-01-02")
+    assert firestore_repo.list_seo_rank_days("acme", "2025-01-02", "2026-01-02") == []
+
+
+def test_run_records_are_append_only_and_list_newest_first_projected(seo_history):
+    from app.services import firestore_repo
+
+    first = firestore_repo.record_seo_run("acme", {"at": "2026-12-07", "todos": [{}, {}], "topics": ["t"]})
+    second = firestore_repo.record_seo_run("acme", {"at": "2026-12-08", "run_id": "20261208T033000Z-abc123"})
+    assert second == "20261208T033000Z-abc123" and first != second
+    with pytest.raises(RuntimeError, match="already recorded"):
+        firestore_repo.record_seo_run("acme", {"at": "2026-12-08", "run_id": second})
+    with pytest.raises(ValueError):
+        firestore_repo.record_seo_run("acme", {"at": "not a day"})
+    rows = firestore_repo.list_seo_runs("acme", "2026-12-01", "2026-12-31")
+    assert [r["run_id"] for r in rows] == [second, first]
+    assert rows[1]["todo_count"] == 2 and "topics" not in rows[1] and "todos" not in rows[1]
+    stored = seo_history.docs[("seo_history", "acme", "runs", first)]
+    assert stored["topics"] == ["t"]  # the record keeps the full run; only the list projects
+    assert [r["run_id"] for r in firestore_repo.list_seo_runs("acme", "2026-12-01", "2026-12-31", limit=1)] == [second]

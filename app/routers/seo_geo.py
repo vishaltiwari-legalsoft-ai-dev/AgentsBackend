@@ -12,7 +12,7 @@ import re
 
 from datetime import date, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
 from app.security import get_current_user, require_creator, require_cron_caller
@@ -457,6 +457,36 @@ def get_competitors(brand_id: str, user=Depends(get_current_user)):
         "feed": sitemap_doc.get("last_feed", {}),
         "checked_at": snapshots[-1].get("at") if snapshots else None,
         "history": seo_competitors.rank_history(ranks_doc),
+    }
+
+
+@router.get("/seo-geo/history/{brand_id}")
+def get_history(brand_id: str, user=Depends(get_current_user),
+                start: str | None = Query(None, alias="from"),
+                end: str | None = Query(None, alias="to")):
+    """The brand's permanent SEO history over ``from..to`` (YYYY-MM-DD,
+    inclusive; default the last 90 days to today, at most 366 days): one
+    ``rank_days`` row per day with a rank check (oldest first) and the runs
+    (newest first, at most 100). Contract: seo-history-contract.md."""
+    _brand_or_404(brand_id)
+    from app.services import firestore_repo
+
+    to_day = end or date.today().isoformat()
+    try:
+        from_day = start or (date.fromisoformat(to_day)
+                             - timedelta(days=seo_competitors.HISTORY_DEFAULT_DAYS - 1)).isoformat()
+        firestore_repo.seo_history_window(from_day, to_day)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    runs, truncated = insights.run_history(brand_id, from_day, to_day)
+    return {
+        "brand_id": brand_id,
+        "from": from_day,
+        "to": to_day,
+        "history_store": "firestore" if seo_competitors.history_enabled() else "offline",
+        "rank_days": seo_competitors.rank_days(brand_id, from_day, to_day),
+        "runs": runs,
+        "runs_truncated": truncated,
     }
 
 

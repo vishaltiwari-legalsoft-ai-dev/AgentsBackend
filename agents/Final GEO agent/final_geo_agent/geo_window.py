@@ -25,8 +25,9 @@ impossible to get wrong:
 
 * **the engine constant** — :data:`ENGINES` is the one place a reader's engine
   list is written down, and no caller names engines at all;
-* **the fan-out** — the only fetch is :func:`load_many`, so a new read path is
-  batched by construction rather than by remembering;
+* **the fan-out** — the only fetches are :func:`scan_docs` (a range of days)
+  and :func:`load_many` (ids already known), so a new read path is batched by
+  construction rather than by remembering;
 * **the clamp** — :func:`clamp_days` runs inside the constructor and the clamped
   value is what ``window.days`` reports, so the number in the response is the
   number that was actually measured;
@@ -37,14 +38,25 @@ impossible to get wrong:
 Fetching is **lazy**: constructing a window costs nothing, so a path that turns
 out not to need the answers (``/history`` when its points are already banked)
 pays nothing, and a path that reads them twice pays once.
+
+**A window reads the documents that exist, not the calendar** (2026-12-10).
+It used to point-get one doc per ``(day, engine)`` — ``days x 5`` reads per
+window, billed whether or not anything was checked that day — which is why the
+window was capped at 30 days and why a brand last checked on 4 Nov opened on an
+empty screen in December with a month of answers on disk. A window is now one
+id-range query per engine (:func:`scan_docs`), billed per document found, so
+:data:`ALL` — every stored answer from the brand's first check to today — costs
+what the brand actually has rather than what the calendar says.
 """
 from __future__ import annotations
 
 import datetime as dt
-from concurrent.futures import ThreadPoolExecutor
+import re
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import cached_property
 
-from final_geo_agent import geo_engines, geo_metrics
+from final_geo_agent import geo_engines, geo_metrics, geo_store
 from seo_geo_agent import state
 
 # The engine list a READER scans. Deliberately ``ALL_ENGINES`` and deliberately
@@ -55,20 +67,36 @@ from seo_geo_agent import state
 # actually call — and it says so at its own call site.
 ENGINES: tuple[str, ...] = geo_engines.ALL_ENGINES
 
-#: Bounds of the answer window, in days. This is the *measured* window — how far
-#: back stored day-docs are read. It is not the poll interval (``geo_poll``) and
-#: not the trend-series window (``geo_history``); those are different quantities
-#: that merely happen to be counted in days, and folding them in here would be a
-#: false unification.
+#: Bounds of a BOUNDED answer window, in days. This is the *measured* window —
+#: how far back stored day-docs are read. It is not the poll interval
+#: (``geo_poll``) and not the trend-series window (``geo_history``); those are
+#: different quantities that merely happen to be counted in days, and folding
+#: them in here would be a false unification.
+#:
+#: The ceiling was 30 while a window cost one read per calendar day per engine.
+#: Reads are now per stored document, so a wider bounded window costs nothing a
+#: narrower one would not; a year matches the trend series' own ceiling.
 MIN_DAYS = 1
-MAX_DAYS = 30
+MAX_DAYS = 365
 DEFAULT_DAYS = 7
 
-# Every read here is (days x engines) INDEPENDENT document fetches, each one a
-# network round trip. In sequence a 7-day report is 28 serial round trips —
-# measured at ~12s, during which the whole panel sits empty. They are
+#: The unbounded window: every stored answer, from the brand's first check to
+#: today. What the GEO workspace reads when the caller names no span — the
+#: owner's ask (2026-12-10) is that every check that ever happened is on screen.
+ALL = "all"
+
+# Point-gets (``load_many``) are INDEPENDENT document fetches, each one a
+# network round trip. In sequence a 7-day report was 28 serial round trips —
+# measured at ~12s, during which the whole panel sat empty. They are
 # independent waits, so they overlap; the ceiling is the datastore's, not ours.
 READ_CONCURRENCY = 12
+
+#: A day key as the writer stamps it — what is left of a day-doc id once the
+#: ``geo-poll-{brand}-{engine}-`` prefix is taken off.
+_DAY_KEY = re.compile(r"\d{8}")
+#: The byte that sorts immediately after ``'9'``: the exclusive upper bound of
+#: an id range whose last component is an all-digit day key.
+_AFTER_DIGITS = ":"
 
 
 def clamp_days(days: object) -> int:
@@ -85,26 +113,64 @@ def clamp_days(days: object) -> int:
     return max(MIN_DAYS, min(value, MAX_DAYS))
 
 
+def parse_span(days: object) -> int | None:
+    """A requested span: ``None`` for :data:`ALL`, otherwise clamped days.
+
+    Only the literal ``"all"`` opens the unbounded window. ``None`` does not —
+    it clamps like any other unreadable value — because the unbounded window is
+    the heaviest read this module makes and must be asked for by name, never
+    reached by a caller that forgot to pass a number.
+    """
+    if isinstance(days, str) and days.strip().lower() == ALL:
+        return None
+    return clamp_days(days)
+
+
 def poll_doc_id(brand_id: str, engine: str, day: str) -> str:
     """The day-doc id. Written down HERE and nowhere else — a second copy of
     this shape is how a reader ends up looking for documents no writer makes."""
     return f"geo-poll-{brand_id}-{engine}-{day}"
 
 
+def _today() -> dt.date:
+    return dt.datetime.now(dt.timezone.utc).date()
+
+
 def day_ids(days: int) -> list[str]:
     """The window's UTC day keys, newest first."""
-    today = dt.datetime.now(dt.timezone.utc).date()
+    today = _today()
     return [
         (today - dt.timedelta(days=offset)).strftime("%Y%m%d")
         for offset in range(clamp_days(days))
     ]
 
 
+def days_between(first: str, last: str | None = None) -> list[str]:
+    """Every UTC day key from ``first`` to ``last`` (default today), newest
+    first. Empty when ``first`` is unreadable or after ``last``."""
+    try:
+        start = dt.datetime.strptime(first, "%Y%m%d").date()
+        end = dt.datetime.strptime(last, "%Y%m%d").date() if last else _today()
+    except (TypeError, ValueError):
+        return []
+    span = (end - start).days
+    return [(end - dt.timedelta(days=offset)).strftime("%Y%m%d") for offset in range(span + 1)]
+
+
+def iso_day(day: str | None) -> str | None:
+    """``"20261104"`` -> ``"2026-11-04"`` — the shape a response carries."""
+    if not day or not _DAY_KEY.fullmatch(day):
+        return None
+    return f"{day[:4]}-{day[4:6]}-{day[6:]}"
+
+
 def load_many(doc_ids: list[str]) -> dict[str, dict | None]:
     """Fetch several state docs in ONE parallel batch, keyed by doc id.
 
-    The single fetch primitive for the whole rail. A single-id request skips the
-    pool so the common test path stays synchronous and easy to reason about.
+    The point-get primitive: for a caller that already knows exactly which ids
+    it wants (one pinned day, the days a key scan found). A single-id request
+    skips the pool so the common test path stays synchronous and easy to reason
+    about.
     """
     if len(doc_ids) < 2:
         return {doc_id: state.load(doc_id) for doc_id in doc_ids}
@@ -130,23 +196,227 @@ def load_docs(
     return {key: doc for key, doc_id in ids.items() if (doc := loaded.get(doc_id))}
 
 
-class MeasuredWindow:
-    """Every stored answer for one brand across one clamped day range.
+def load_existing(brand_id: str, keys) -> dict[tuple[str, str], dict]:
+    """Hydrate exactly the ``(day, engine)`` docs a key scan found, in one batch.
 
-    Built by :func:`open_window`. Construction is free; the first property that
-    needs the datastore triggers the one batched fetch, and every property is
+    The second half of "scan names, then fetch what you need": no id is asked
+    for that the scan did not prove exists, so nothing is billed for a miss.
+    """
+    ids = {key: poll_doc_id(brand_id, key[1], key[0]) for key in keys}
+    loaded = load_many(list(ids.values()))
+    return {key: doc for key, doc_id in ids.items() if (doc := loaded.get(doc_id))}
+
+
+def scan_docs(
+    brand_id: str,
+    since: str | None = None,
+    engines: tuple[str, ...] | list[str] = ENGINES,
+    *,
+    keys_only: bool = False,
+) -> dict[tuple[str, str], dict]:
+    """``(day, engine) -> day-doc`` for every doc on or after ``since``.
+
+    ``since=None`` is the brand's whole history. One id-range query per engine,
+    run in parallel: each engine's day-docs are one contiguous id range, from
+    ``geo-poll-{brand}-{engine}-{since}`` up to (not including) the same prefix
+    followed by the byte after ``'9'``. Billed per document found, minimum one
+    per engine.
+
+    The range is per ENGINE, not per brand, on purpose. A brand-wide prefix
+    ``geo-poll-acme-`` also spans every brand whose id starts ``acme-`` — reads
+    paid for another brand's history. Per engine, the only overlap left is a
+    brand id ending ``-{engine}-{digit}...``, and the day-key check below drops
+    anything that is not exactly this brand's ``{engine}-{YYYYMMDD}`` either way:
+    correctness never rests on the bound.
+
+    ``keys_only`` returns ``{}`` for each doc — which days hold data, for the
+    price of the names.
+
+    **Concurrent identical scans share one read** (2026-12-10). The workspace
+    opens ``/report`` and ``/comparison`` together, over the same window; on a
+    whole history each read is tens of MB of answer text, streamed and decoded
+    on the request's CPU, so two of them on one instance doubled the page load
+    and its memory for byte-identical data. A scan already in flight for the
+    same brand, range, engines and projection is waited on instead of repeated.
+    Only IN-FLIGHT scans are shared — the entry is dropped the moment the read
+    returns — so this is not a cache: no reader sees data older than its own
+    request, and a failure reaches every waiter rather than a stale result.
+    The docs are shared read-only (every reader builds its own aggregates and
+    rescan copies records before changing them); each waiter gets its own
+    mapping.
+    """
+    since = since if since and _DAY_KEY.fullmatch(since) else None
+    key = (brand_id, since, tuple(engines), keys_only)
+    with _IN_FLIGHT_LOCK:
+        pending = _IN_FLIGHT.get(key)
+        leader = pending is None
+        if leader:
+            pending = _IN_FLIGHT[key] = Future()
+    if not leader:
+        return dict(pending.result())
+    try:
+        found = _scan_engines(brand_id, since, tuple(engines), keys_only)
+    except BaseException as exc:
+        with _IN_FLIGHT_LOCK:
+            _IN_FLIGHT.pop(key, None)
+        pending.set_exception(exc)
+        raise
+    with _IN_FLIGHT_LOCK:
+        _IN_FLIGHT.pop(key, None)
+    pending.set_result(found)
+    return found
+
+
+#: Scans in flight, by ``(brand, since, engines, keys_only)`` — see
+#: :func:`scan_docs`. An entry lives exactly as long as its read.
+_IN_FLIGHT: dict[tuple, Future] = {}
+_IN_FLIGHT_LOCK = threading.Lock()
+
+
+def _scan_engines(
+    brand_id: str, since: str | None, engines: tuple[str, ...], keys_only: bool,
+) -> dict[tuple[str, str], dict]:
+    """The read behind :func:`scan_docs`: one id-range query per engine."""
+
+    def one_engine(engine: str) -> dict[tuple[str, str], dict]:
+        prefix = poll_doc_id(brand_id, engine, "")
+        found = geo_store.scan(
+            poll_doc_id(brand_id, engine, since or "0"),
+            poll_doc_id(brand_id, engine, _AFTER_DIGITS),
+            keys_only=keys_only,
+        )
+        return {
+            (day, engine): doc
+            for doc_id, doc in found.items()
+            if doc_id.startswith(prefix) and _DAY_KEY.fullmatch(day := doc_id[len(prefix):])
+        }
+
+    out: dict[tuple[str, str], dict] = {}
+    if len(engines) < 2:
+        for engine in engines:
+            out |= one_engine(engine)
+        return out
+    with ThreadPoolExecutor(max_workers=len(engines)) as pool:
+        for part in pool.map(one_engine, engines):
+            out |= part
+    return out
+
+
+class MeasuredWindow:
+    """Every stored answer for one brand across one day range.
+
+    Built by :func:`open_window` (a span of days, or :data:`ALL`) or
+    :func:`open_day` (one pinned day). Construction is free; the first property
+    that needs the datastore triggers the one fetch, and every property is
     computed at most once.
     """
 
-    def __init__(self, brand: dict, days: int, *, cfg: dict | None = None) -> None:
+    def __init__(
+        self,
+        brand: dict,
+        days: object,
+        *,
+        cfg: dict | None = None,
+        pinned: tuple[str, ...] | None = None,
+    ) -> None:
         self.brand = brand
-        #: already clamped — this is the number the response should report
-        self.days = clamp_days(days)
-        self.day_ids: tuple[str, ...] = tuple(day_ids(self.days))
+        #: ``None`` = the whole history; otherwise the CLAMPED day count
+        self.span: int | None = None if pinned else parse_span(days)
+        #: explicit day keys (``open_day``) — fetched by id, not by range
+        self._pinned = pinned
         self._cfg = cfg
 
     def __repr__(self) -> str:  # keep megabytes of answer text out of tracebacks
-        return f"<MeasuredWindow {self.brand.get('id')} days={self.days}>"
+        label = "all" if self.is_all else f"days={self.span or len(self._pinned or ())}"
+        return f"<MeasuredWindow {self.brand.get('id')} {label}>"
+
+    # ---------------------------------------------------------------- range
+
+    @property
+    def is_all(self) -> bool:
+        return self._pinned is None and self.span is None
+
+    @cached_property
+    def since(self) -> str | None:
+        """The oldest day key the window reads; ``None`` for the whole history.
+        Known without a fetch."""
+        if self._pinned:
+            return min(self._pinned)
+        if self.span is None:
+            return None
+        return day_ids(self.span)[-1]
+
+    @cached_property
+    def stored_days(self) -> tuple[str, ...]:
+        """Days that hold at least one stored answer, newest first."""
+        return tuple(sorted(
+            {day for (day, _engine), doc in self.docs.items() if doc.get("answers")},
+            reverse=True,
+        ))
+
+    @cached_property
+    def logged_days(self) -> set[str]:
+        """Days the run log says a check ended on, inside this window's range.
+        One document read, taken only by the paths that count checks."""
+        from final_geo_agent import geo_runlog
+
+        if self._pinned:
+            return geo_runlog.sweep_days(self.brand_id, self._pinned)
+        today = _today().strftime("%Y%m%d")
+        return {
+            day for day in geo_runlog.sweep_days(self.brand_id, None)
+            if day <= today and (self.since is None or day >= self.since)
+        }
+
+    @cached_property
+    def day_ids(self) -> tuple[str, ...]:
+        """The window's UTC day keys, newest first.
+
+        A bounded window knows these without a fetch. The whole-history window
+        starts at the earliest day anything was checked — the first stored
+        answer, or an earlier check the run log recorded — so it costs the one
+        fetch (plus the run-log read) to learn where it begins, and is empty
+        for a brand never checked at all.
+        """
+        if self._pinned:
+            return tuple(self._pinned)
+        if self.span is not None:
+            return tuple(day_ids(self.span))
+        checked = set(self.stored_days) | self.logged_days
+        return tuple(days_between(min(checked))) if checked else ()
+
+    @property
+    def days(self) -> int:
+        """Calendar days this window measured — the number a response reports.
+        Clamped for a bounded window; first check to today for :data:`ALL`."""
+        return len(self.day_ids)
+
+    def coverage(self) -> dict:
+        """What range the figures in a response actually cover.
+
+        ``span`` says what was asked for (``"all"`` or ``"days"``); ``from`` /
+        ``to`` the calendar range measured; ``first_answer_day`` /
+        ``last_answer_day`` where stored answers actually begin and end inside
+        it — so a screen can say "history since 10 Aug, last checked 4 Nov"
+        instead of "last 30 days" over an empty month.
+        """
+        days = self.day_ids
+        stored = self.stored_days
+        return {
+            "span": "all" if self.is_all else "days",
+            "days": len(days),
+            "from": iso_day(days[-1]) if days else None,
+            "to": iso_day(days[0]) if days else None,
+            "first_answer_day": iso_day(stored[-1]) if stored else None,
+            "last_answer_day": iso_day(stored[0]) if stored else None,
+            "days_with_answers": len(stored),
+        }
+
+    @cached_property
+    def newest_answer_at(self) -> str | None:
+        """The ``at`` stamp of the newest stored answer in the window."""
+        stamps = [str(a.get("at")) for a in self.answers if a.get("at")]
+        return max(stamps) if stamps else None
 
     # ------------------------------------------------------------- identity
 
@@ -194,8 +464,15 @@ class MeasuredWindow:
 
     @cached_property
     def docs(self) -> dict[tuple[str, str], dict]:
-        """``(day, engine) -> day-doc``, for the docs that exist. ONE fetch."""
-        return load_docs(self.brand_id, list(self.day_ids))
+        """``(day, engine) -> day-doc``, for the docs that exist. ONE fetch.
+
+        A pinned day is fetched by id (it is five known ids); a span or the
+        whole history is fetched as an id range, so only documents that exist
+        are read and billed.
+        """
+        if self._pinned:
+            return load_docs(self.brand_id, list(self._pinned))
+        return scan_docs(self.brand_id, self.since)
 
     def doc(self, day: str, engine: str) -> dict | None:
         return self.docs.get((day, engine))
@@ -205,7 +482,7 @@ class MeasuredWindow:
         """day (YYYYMMDD) -> that day's answers, newest day first, empty days
         omitted."""
         out: dict[str, list[dict]] = {}
-        for day in self.day_ids:
+        for day in sorted({day for day, _engine in self.docs}, reverse=True):
             rows = [
                 answer
                 for engine in ENGINES
@@ -287,10 +564,18 @@ class MeasuredWindow:
 
         Zero is a real answer — a brand with no checks in this period — and it
         is the panel's cue to say so rather than to divide by it.
-        """
-        from final_geo_agent import geo_runlog
 
-        return len(geo_runlog.sweep_days(self.brand_id, self.day_ids))
+        A day counts when the run log recorded a check ending on it OR when
+        answers are stored for it. Stored answers are themselves proof of a
+        check — only a check writes a day-doc — and the run log alone cannot
+        see them all: it began on 2026-08-31 (three weeks after the first
+        answers) and keeps its newest ``geo_runlog.MAX_RUNS`` entries. Counting
+        the log alone made a whole-history window owe less than it holds,
+        breaking ``n_answers <= n_expected x n_sweeps``; a day still counts
+        once however many entries it has, so the union never prices a day
+        twice.
+        """
+        return len(self.logged_days | set(self.stored_days))
 
     @cached_property
     def report(self) -> dict:
@@ -306,13 +591,14 @@ class MeasuredWindow:
 
 
 def open_window(
-    brand: dict, days: int = DEFAULT_DAYS, *, cfg: dict | None = None
+    brand: dict, days: int | str = DEFAULT_DAYS, *, cfg: dict | None = None
 ) -> MeasuredWindow:
-    """The brand's measured window over the last ``days`` days.
+    """The brand's measured window over the last ``days`` days, or over its
+    whole history when ``days`` is :data:`ALL`.
 
-    ``days`` is clamped here, so callers hand through whatever the query string
-    said. Pass ``cfg`` when the config document is already in hand (a poll step
-    settling up, a rescan) to save the read.
+    ``days`` is parsed and clamped here, so callers hand through whatever the
+    query string said. Pass ``cfg`` when the config document is already in hand
+    (a poll step settling up, a rescan) to save the read.
     """
     return MeasuredWindow(brand, days, cfg=cfg)
 
@@ -324,6 +610,4 @@ def open_day(brand: dict, day: str, *, cfg: dict | None = None) -> MeasuredWindo
     day-doc for today), so "one day" and "one sweep" are the same window, which
     is what a trend point is measured over.
     """
-    window = MeasuredWindow(brand, MIN_DAYS, cfg=cfg)
-    window.day_ids = (day,)
-    return window
+    return MeasuredWindow(brand, MIN_DAYS, cfg=cfg, pinned=(day,))

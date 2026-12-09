@@ -84,15 +84,24 @@ def day_doc_reads(monkeypatch):
     covered above, and the regression worth catching here produces exactly the
     right numbers at 28 document fetches per brand.
     """
+    from final_geo_agent import geo_store
+
     seen: list[str] = []
-    real = state.load
+    real, real_scan = state.load, geo_store.scan
 
     def counting(doc_id):
         if doc_id.startswith("geo-poll-"):
             seen.append(doc_id)
         return real(doc_id)
 
+    def counting_scan(lo, hi, *, keys_only=False):
+        # an id-range read of day-docs is a hydration too, one entry per query
+        if lo.startswith("geo-poll-"):
+            seen.append(lo)
+        return real_scan(lo, hi, keys_only=keys_only)
+
     monkeypatch.setattr(state, "load", counting)
+    monkeypatch.setattr(geo_store, "scan", counting_scan)
     return seen
 
 
@@ -113,7 +122,9 @@ def test_brand_listing_counts_answers_without_hydrating_them(fake_engines, day_d
     first = client.get("/api/geo/brands").json()["brands"][0]
     assert first["recent_answers"] == 2                  # honest, not zero
     reconstruction = len(day_doc_reads)
-    assert reconstruction == geo_window.MAX_DAYS * len(geo_window.ENGINES)
+    # one id-range query per engine over the counter's month (it was 30 x 5
+    # point-gets before reads became per stored document)
+    assert reconstruction == len(geo_window.ENGINES)
 
     day_doc_reads.clear()
     second = client.get("/api/geo/brands").json()["brands"][0]
@@ -428,6 +439,175 @@ def test_history_is_empty_and_honest_before_any_sweep():
 
 def test_history_unknown_brand_404():
     assert client.get("/api/geo/brands/nope/history").status_code == 404
+
+
+# ---------------- the whole history on screen, by default (2026-12-10) -------
+# Brands last checked 3-5 Nov opened in December on an empty workspace: the
+# backend capped every read at 30 days and the screen asked for 30. The data
+# was all still there.
+
+
+def _days_ago(n: int) -> str:
+    import datetime as dt
+
+    return (dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=n)).strftime("%Y%m%d")
+
+
+def _store_day(day: str, n: int = 3, engine: str = "perplexity", named: bool = True) -> None:
+    """A day-doc exactly as an old check left it."""
+    state.save(geo_window.poll_doc_id(BRAND["id"], engine, day), {
+        "brand_id": BRAND["id"], "engine": engine, "date": day,
+        "answers": [
+            {"engine": engine, "prompt_id": f"p{i}", "prompt_text": f"q{i}", "run": 1,
+             "text": "Legal Soft handles intake" if named else "Someone else",
+             "citations": [{"url": "https://g2.com/x", "domain": "g2.com", "title": "G2"}],
+             "error": None, "mentions": {"self": 1} if named else {},
+             "brand_mentioned": named, "brand_cited": False,
+             "at": f"{day[:4]}-{day[4:6]}-{day[6:]}T08:30:0{i}+00:00"}
+            for i in range(n)
+        ],
+    })
+
+
+def test_the_report_defaults_to_the_whole_history():
+    _store_day(_days_ago(36), n=3)              # "last checked 4 Nov"
+    _store_day(_days_ago(120), n=2, engine="chatgpt")
+
+    report = client.get(f"/api/geo/brands/{BRAND['id']}/report").json()
+
+    assert report["blended"]["n_answers"] == 5
+    assert report["days"] == 121
+    cov = report["coverage"]
+    assert cov["span"] == "all"
+    assert cov["first_answer_day"] == geo_window.iso_day(_days_ago(120))
+    assert cov["last_answer_day"] == geo_window.iso_day(_days_ago(36))
+    assert cov["days_with_answers"] == 2
+    # both stored days ran a check, so the expectation scales by two
+    assert report["n_sweeps"] == 2
+    assert report["last_checked_at"].startswith(geo_window.iso_day(_days_ago(36)))
+
+
+def test_a_bounded_span_is_still_there_when_asked_for():
+    _store_day(_days_ago(36), n=3)
+    _store_day(_days_ago(5), n=1)
+
+    month = client.get(f"/api/geo/brands/{BRAND['id']}/report", params={"days": 30}).json()
+    quarter = client.get(f"/api/geo/brands/{BRAND['id']}/report", params={"days": 90}).json()
+
+    assert (month["blended"]["n_answers"], month["days"], month["coverage"]["span"]) == (1, 30, "days")
+    assert (quarter["blended"]["n_answers"], quarter["days"]) == (4, 90)
+
+
+@pytest.mark.parametrize("bad", ["lots", "-3", "30.5", "every", ""])
+def test_a_span_that_is_neither_all_nor_days_is_refused_at_the_edge(bad):
+    """A typo must not silently open the heaviest read, nor narrow to a week."""
+    for path in ("report", "answers", "comparison", "history"):
+        res = client.get(f"/api/geo/brands/{BRAND['id']}/{path}", params={"days": bad})
+        assert res.status_code == 422, (path, bad)
+
+
+def test_answers_and_comparison_cover_the_same_span_as_the_report():
+    _store_day(_days_ago(36), n=3)
+
+    answers = client.get(f"/api/geo/brands/{BRAND['id']}/answers").json()
+    cmp = client.get(f"/api/geo/brands/{BRAND['id']}/comparison").json()
+    report = client.get(f"/api/geo/brands/{BRAND['id']}/report").json()
+
+    assert answers["total"] == 3 and answers["coverage"]["span"] == "all"
+    assert cmp["coverage"] == answers["coverage"] == report["coverage"]
+    assert {r["key"]: r for r in cmp["rows"]}["self"]["mention"]["rate"] == 1.0
+
+
+def test_the_brand_listing_says_when_each_brand_was_last_checked(fake_engines):
+    put_prompts(2)
+    client.post(f"/api/geo/brands/{BRAND['id']}/poll/step",
+                json={"runs": 1, "batch_size": 10})
+
+    row = client.get("/api/geo/brands").json()["brands"][0]
+
+    assert row["last_checked_at"]
+    assert row["last_checked_at"][:10] == geo_window.iso_day(geo_window.day_ids(1)[0])
+
+
+def test_a_never_checked_brand_says_never_rather_than_a_date():
+    row = client.get("/api/geo/brands").json()["brands"][0]
+    assert row["last_checked_at"] is None
+    report = client.get(f"/api/geo/brands/{BRAND['id']}/report").json()
+    assert report["last_checked_at"] is None
+    assert report["coverage"]["days_with_answers"] == 0
+
+
+def test_last_checked_is_not_only_a_completed_sweep():
+    """A brand whose checks were all cut short has never "completed" one; it
+    must still read as checked on the day the engines last answered."""
+    from final_geo_agent import geo_poll
+
+    cfg = geo_poll.ensure_config(BRAND)
+    cfg["engine_last_seen"] = {"perplexity": "2026-11-04T10:00:00+00:00",
+                               "chatgpt": "2026-11-03T10:00:00+00:00"}
+    cfg.pop("last_poll_completed_at", None)
+    state.save(geo_poll.config_doc_id(BRAND["id"]), cfg)
+
+    row = client.get("/api/geo/brands").json()["brands"][0]
+
+    assert row["last_checked_at"] == "2026-11-04T10:00:00+00:00"
+    assert row["last_completed_at"] is None
+
+
+def test_history_draws_a_check_that_never_banked_a_point_as_partial():
+    """medvirtual and virtual-staffing: answers on disk, no completed sweep,
+    an empty chart. The day is drawn from its own answers and labelled."""
+    _store_day(_days_ago(40), n=4)
+    _store_day(_days_ago(38), n=2, named=False)
+
+    body = client.get(f"/api/geo/brands/{BRAND['id']}/history").json()
+
+    assert body["span"] == "all"
+    assert [p["date"] for p in body["points"]] == [_days_ago(40), _days_ago(38)]
+    assert all(p["source"] == "unfinished" and p["partial"] for p in body["points"])
+    assert body["n_unfinished"] == 2
+    assert body["points"][0]["mention_rate"] == 1.0
+    assert body["points"][1]["mention_rate"] == 0.0
+    # the trend is computed over exactly the points served
+    assert body["trend"]["n_points"] == 2
+    assert body["trend"]["current"]["date"] == _days_ago(38)
+
+
+def test_history_never_invents_a_point_for_a_brand_with_no_answers():
+    body = client.get(f"/api/geo/brands/{BRAND['id']}/history").json()
+    assert body["points"] == [] and body["n_unfinished"] == 0 and body["days"] == 0
+
+
+def test_a_banked_point_is_not_drawn_again_as_unfinished(fake_engines):
+    track_clio()
+    put_prompts(10)
+    client.post(f"/api/geo/brands/{BRAND['id']}/poll/step",
+                json={"runs": 1, "batch_size": 10})
+    _store_day(_days_ago(60), n=3)
+
+    body = client.get(f"/api/geo/brands/{BRAND['id']}/history").json()
+
+    sources = {p["date"]: p["source"] for p in body["points"]}
+    assert sources == {_days_ago(60): "unfinished", geo_window.day_ids(1)[0]: "sweep"}
+
+
+def test_a_bounded_history_leaves_older_unfinished_days_out():
+    _store_day(_days_ago(200), n=3)
+    _store_day(_days_ago(20), n=3)
+
+    body = client.get(f"/api/geo/brands/{BRAND['id']}/history", params={"days": 90}).json()
+
+    assert [p["date"] for p in body["points"]] == [_days_ago(20)]
+    assert body["days"] == 90 and body["span"] == "days"
+
+
+def test_rescan_accepts_the_whole_history_and_refuses_an_unbounded_number():
+    ok = client.post(f"/api/geo/brands/{BRAND['id']}/rescan", json={"days": "all"})
+    assert ok.status_code == 200
+    assert client.post(f"/api/geo/brands/{BRAND['id']}/rescan",
+                       json={"days": geo_window.MAX_DAYS + 1}).status_code == 422
+    assert client.post(f"/api/geo/brands/{BRAND['id']}/rescan",
+                       json={"days": "lots"}).status_code == 422
 
 
 def test_tracking_a_competitor_first_does_not_erase_the_brand_aliases(fake_engines):

@@ -14,8 +14,8 @@ import os
 import time
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Response
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
+from pydantic import BaseModel, Field, field_validator
 
 from app.security import get_current_user, require_cron_caller, require_geo_editor
 from app.services.run_tracking import CHANGE, CRON, JOB, Activity, ActivityTrail
@@ -49,6 +49,17 @@ MIN_BRAND_SECONDS = 20.0
 #: Sweep entries the history payload carries — enough to read a quarter of
 #: two-day sweeps against the chart without a second request.
 HISTORY_RUNS = 30
+
+#: ``?days=`` on the workspace reads: ``all`` (the default — every stored
+#: answer from the brand's first check to today) or a whole number of days,
+#: clamped to ``1..geo_window.MAX_DAYS``. Anything else is a 422 at the edge:
+#: a typo must not silently open the heaviest read the agent makes, nor
+#: silently narrow the screen to a week.
+_SPAN_PATTERN = r"^(all|[0-9]{1,4})$"
+SpanParam = Annotated[str, Query(
+    pattern=_SPAN_PATTERN,
+    description="'all' (default) or a number of days (clamped to 1..365).",
+)]
 
 
 def _cron_budget_seconds() -> float:
@@ -258,10 +269,21 @@ class RescanIn(BaseModel):
     # Bounds taken from the window module rather than re-typed: the schema and
     # the clamp inside ``rescan_mentions`` were two independent statements of
     # the same rule, which is one drift away from a 422 the panel cannot explain.
-    days: int = Field(
-        default=geo_window.DEFAULT_DAYS,
-        ge=geo_window.MIN_DAYS, le=geo_window.MAX_DAYS,
-    )
+    #
+    # ``"all"`` rescans the whole history, the span the workspace now shows by
+    # default — a rival added today would otherwise be scored on the newest
+    # month and missing from every older answer on the same screen. It reads
+    # only documents that exist and rewrites only the ones whose scoring moved.
+    days: int | Literal["all"] = Field(default=geo_window.DEFAULT_DAYS)
+
+    @field_validator("days")
+    @classmethod
+    def _bounded(cls, value: int | str) -> int | str:
+        if isinstance(value, int) and not (geo_window.MIN_DAYS <= value <= geo_window.MAX_DAYS):
+            raise ValueError(
+                f"days must be 'all' or {geo_window.MIN_DAYS}..{geo_window.MAX_DAYS}"
+            )
+        return value
 
 
 class PollIn(BaseModel):
@@ -341,6 +363,14 @@ def geo_brands(user: dict = Depends(get_current_user)) -> dict:
                 "auto_poll": bool((cfg or {}).get("auto_poll", True)),
                 "poll_interval_days": geo_poll.interval_days(cfg or {}),
                 "next_due_at": geo_poll.next_due_at(cfg or {}),
+                # When the engines last answered for this brand, off the same
+                # config document — so a row can say "last checked 4 Nov"
+                # rather than show an empty week as if nothing were stored.
+                # ``None`` = never checked (or the config could not be read).
+                "last_checked_at": geo_poll.last_checked_at(cfg) if cfg else None,
+                # A check that ran to the END. Older than ``last_checked_at``
+                # when later checks were cut short by the cron's wall clock.
+                "last_completed_at": (cfg or {}).get("last_poll_completed_at"),
             }
         )
     return {"brands": brands}
@@ -679,8 +709,17 @@ def poll_status(brand: dict = Depends(reader_brand)) -> dict:
 
 @router.get("/geo/brands/{brand_id}/report")
 def report(
-    days: int = geo_window.DEFAULT_DAYS, brand: dict = Depends(reader_brand),
+    days: SpanParam = geo_window.ALL, brand: dict = Depends(reader_brand),
 ) -> dict:
+    """Every figure the workspace shows for one brand, over one span.
+
+    The span defaults to the brand's WHOLE history (``days=all``): it used to
+    be the last 30 days, so a brand last checked on 4 Nov opened in December on
+    an empty screen with a month of answers on disk. Every aggregate below —
+    the blended and per-engine rates, the question rollup, the source gap,
+    ``n_sweeps`` — is computed over exactly the answers the span read, and
+    ``coverage`` says which days those were.
+    """
     window = geo_window.open_window(brand, days)
     cfg = window.cfg
     # copy: the window computes its report once and hands the same dict to
@@ -688,9 +727,14 @@ def report(
     result = dict(window.report)
     result |= {
         "brand_id": window.brand_id,
-        # the CLAMPED window — the number in the response is the number that
-        # was actually measured, never the one the query string asked for
+        # the MEASURED span in calendar days — clamped for a bounded window,
+        # first check to today for ``all`` — never the number the query
+        # string asked for
         "days": window.days,
+        "coverage": window.coverage(),
+        # "last checked 4 Nov": the newest of the config's stamps and the
+        # newest answer this window actually read
+        "last_checked_at": geo_poll.last_checked_at(cfg, window.newest_answer_at),
         # Checks the brand ran inside that window. The per-engine ``n_expected``
         # is what ONE check owes, so this is what scales it: 0 means no checks
         # in this period — say that, never divide by it.
@@ -717,33 +761,43 @@ def report(
 def answers(
     prompt_id: str | None = None,
     engine: str | None = None,
-    days: int = geo_window.DEFAULT_DAYS,
+    days: SpanParam = geo_window.ALL,
     brand: dict = Depends(reader_brand),
 ) -> dict:
+    """The stored answers behind the report, newest first: at most 200 rows,
+    with ``total`` counting every match in the span. Same span vocabulary and
+    default as ``/report``, so the two can be read side by side."""
     # the raw list needs no config, so this window never reads one
-    rows = list(geo_window.open_window(brand, days).answers)
+    window = geo_window.open_window(brand, days)
+    rows = list(window.answers)
     if prompt_id:
         rows = [a for a in rows if a.get("prompt_id") == prompt_id]
     if engine:
         rows = [a for a in rows if a.get("engine") == engine]
     rows.sort(key=lambda a: a.get("at", ""), reverse=True)
-    return {"answers": rows[:200], "total": len(rows)}
+    return {
+        "answers": rows[:200],
+        "total": len(rows),
+        "days": window.days,
+        "coverage": window.coverage(),
+    }
 
 
 @router.get("/geo/brands/{brand_id}/comparison")
 def comparison(
-    days: int = geo_window.DEFAULT_DAYS, brand: dict = Depends(reader_brand),
+    days: SpanParam = geo_window.ALL, brand: dict = Depends(reader_brand),
 ) -> dict:
     """Head-to-head: every tracked rival scored on the same answers we are.
 
     Asked for in the 18 Aug review — "which companies are cited for the same
-    answers as us". Same window, same denominators as ``/report``, so a number
-    here and a number there can be read side by side without a footnote.
+    answers as us". Same window, same denominators as ``/report`` — and the
+    same default span, the whole history — so a number here and a number there
+    can be read side by side without a footnote.
     """
     window = geo_window.open_window(brand, days)
     return geo_compare.build(
         window.answers, window.cfg, brand, aliases=window.aliases,
-    ) | {"days": window.days}
+    ) | {"days": window.days, "coverage": window.coverage()}
 
 
 @router.post("/geo/brands/{brand_id}/rescan")
@@ -768,27 +822,34 @@ def rescan(
 
 @router.get("/geo/brands/{brand_id}/history")
 def history(
-    days: int = 90,
+    days: SpanParam = geo_window.ALL,
     weeks: int = geo_history.DEFAULT_ROLLUP_WEEKS,
     brand: dict = Depends(reader_brand),
 ) -> dict:
-    """The GEO score over time — one point per completed sweep.
+    """The GEO score over time — one point per check.
 
-    Points are banked when a sweep finishes, so this is a read of stored
+    Points are banked when a check stops, so this is mostly a read of stored
     history, not a re-derivation of a rolling window. A brand that was already
     polling before the history document existed gets ONE reconstruction from
     its remaining day-docs; the stamp on the document stops that from running
     again on every panel load.
 
-    ``weekly`` is the same series bucketed by ISO week (derived here, never
-    stored) and ``runs`` is the sweep log behind the points — what stopped a
+    A day that holds answers but never banked a point — a check cut short
+    before it stopped, or one too thin to earn a point — is drawn from its own
+    answers as ``source: "unfinished"``, always ``partial``
+    (``geo_history.unfinished_points``). Without it a brand could hold a month
+    of answers and show an empty chart.
+
+    ``days`` defaults to ``all``: the whole series. ``weekly`` is the same
+    series bucketed by ISO week (derived here, never stored; its last ``weeks``
+    weeks) and ``runs`` is the sweep log behind the points — what stopped a
     sweep and which engines it reached — so a point that looks wrong can be
     read against the run that produced it.
     """
     brand_id = brand["id"]
     # the SERIES window (how far back the chart is drawn), not the answer
     # window below it — different quantity, different owner, different bounds
-    days = geo_history.clamp_series_days(days)
+    span = None if days == geo_window.ALL else geo_history.clamp_series_days(days)
     weeks = max(1, min(weeks, 52))
     # Built but not fetched: the backfill branch is the only one that reads
     # answers, so a brand whose points are already banked pays nothing here.
@@ -802,22 +863,37 @@ def history(
     else:
         points = geo_history.load_points(brand_id)
 
-    cutoff = (
-        dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
+    cutoff = None if span is None else (
+        dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=span)
     ).strftime("%Y%m%d")
-    windowed = [p for p in points if (p.get("date") or "") >= cutoff]
+    banked = [p for p in points if cutoff is None or (p.get("date") or "") >= cutoff]
+    unfinished = geo_history.unfinished_points(
+        brand_id, {p["date"] for p in points if p.get("date")},
+        window.entities, window.own_domain, since=cutoff,
+    )
+    # One series, oldest first: the trend and the weekly bars are computed over
+    # exactly the points served — banked and unfinished alike — never over a
+    # subset the chart does not show.
+    windowed = sorted(banked + unfinished, key=lambda p: p.get("date") or "")
+    first = windowed[0]["date"] if windowed else None
     return {
         "brand_id": brand_id,
-        "days": days,
+        # calendar days the series covers: the clamped request, or for ``all``
+        # its first point to today (0 when there is nothing to draw)
+        "days": span if span is not None else (
+            len(geo_window.days_between(first)) if first else 0
+        ),
+        "span": "all" if span is None else "days",
         "points": windowed,
+        "n_unfinished": len(unfinished),
         "trend": geo_history.trend(windowed),
         "weekly": geo_history.weekly_rollup(windowed, weeks=weeks),
         "runs": geo_runlog.recent_runs(brand_id, HISTORY_RUNS),
         "component_labels": geo_history.COMPONENT_LABELS,
         "min_point_answers": geo_history.MIN_POINT_ANSWERS,
         "names": geo_compare.entity_names(cfg, brand),
-        # every point older than this is gone for good, so the panel can say
-        # why the line starts where it does instead of implying nothing happened
+        # how far back the one-time reconstruction of BANKED points reached;
+        # days older than this that hold answers now arrive as unfinished points
         "backfill_days": geo_history.BACKFILL_DAYS,
     }
 

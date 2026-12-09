@@ -14,14 +14,15 @@ against the pre-window code: revert the batching and the test fails.
 """
 from __future__ import annotations
 
+import datetime as dt
 import pathlib
 from types import SimpleNamespace
 
 import pytest
 
 from final_geo_agent import (
-    geo_engines, geo_history, geo_metrics, geo_poll, geo_strategy, geo_venues,
-    geo_window,
+    geo_engines, geo_history, geo_metrics, geo_poll, geo_store, geo_strategy,
+    geo_venues, geo_window,
 )
 from final_geo_agent.geo_engines import EngineAnswer
 from seo_geo_agent import state
@@ -37,17 +38,27 @@ CLIO = {"key": "clio", "name": "Clio", "aliases": ["Clio"], "domain": "clio.com"
 
 @pytest.fixture()
 def reads(monkeypatch):
-    """Record every batched fetch, and every single-doc read outside a batch.
+    """Record every batched fetch, every id-range scan, and every single-doc
+    read outside both.
 
-    The distinction is the whole point. Both shapes read the same documents;
-    only the batched one does it in a single round trip, so counting
-    ``state.load`` alone cannot tell the old code from the new. ``solo`` is
-    therefore "round trips nobody batched" — the number that used to be 120.
+    The distinction is the whole point. All three shapes read the same
+    documents; only the batched and scanned ones do it in one round trip, so
+    counting ``state.load`` alone cannot tell the old code from the new.
+    ``solo`` is therefore "round trips nobody batched" — the number that used
+    to be 120.
+
+    ``billed()`` is what Firestore charges for the poll docs: one read per id
+    asked for in a batch (found or not), and per id-range query the documents
+    it found — minimum one. That is the figure the move from point-gets to
+    range scans exists to shrink: a 7-day window was 35 whatever was stored.
     """
     batches: list[list[str]] = []
+    windows: list[SimpleNamespace] = []   # one per scan_docs call
+    queries: list[int] = []               # docs found, one entry per range query
     solo: list[str] = []
     depth = SimpleNamespace(n=0)
     real_load_many, real_load = geo_window.load_many, state.load
+    real_scan_docs, real_scan = geo_window.scan_docs, geo_store.scan
 
     def counting_load_many(doc_ids):
         batches.append(list(doc_ids))
@@ -62,15 +73,32 @@ def reads(monkeypatch):
             solo.append(doc_id)
         return real_load(doc_id)
 
+    def counting_scan_docs(brand_id, since=None, engines=geo_window.ENGINES, *, keys_only=False):
+        found = real_scan_docs(brand_id, since, engines, keys_only=keys_only)
+        windows.append(SimpleNamespace(since=since, keys_only=keys_only, found=len(found)))
+        return found
+
+    def counting_scan(lo, hi, *, keys_only=False):
+        found = real_scan(lo, hi, keys_only=keys_only)
+        if _is_poll(lo):
+            queries.append(len(found))
+        return found
+
     monkeypatch.setattr(geo_window, "load_many", counting_load_many)
+    monkeypatch.setattr(geo_window, "scan_docs", counting_scan_docs)
+    monkeypatch.setattr(geo_store, "scan", counting_scan)
     monkeypatch.setattr(state, "load", counting_load)
 
+    poll_batches = lambda: [b for b in batches if _is_poll(b[0])]  # noqa: E731
     log = SimpleNamespace(
-        batches=batches, solo=solo,
-        poll_batches=lambda: [b for b in batches if _is_poll(b[0])],
+        batches=batches, solo=solo, windows=windows, queries=queries,
+        poll_batches=poll_batches,
+        # every round trip that fetched day-docs, batched or scanned
+        fetches=lambda: [*poll_batches(), *windows],
         solo_polls=lambda: [d for d in solo if _is_poll(d)],
-        fetched=lambda: sum(len(b) for b in batches if _is_poll(b[0])),
-        reset=lambda: (batches.clear(), solo.clear()),
+        fetched=lambda: sum(len(b) for b in poll_batches()),
+        billed=lambda: sum(len(b) for b in poll_batches()) + sum(max(1, n) for n in queries),
+        reset=lambda: (batches.clear(), windows.clear(), queries.clear(), solo.clear()),
     )
     return log
 
@@ -162,9 +190,9 @@ def test_opening_a_window_fetches_nothing_until_it_is_read(reads, fake_engine):
     seed(2)
     reads.reset()
     window = geo_window.open_window(BRAND, 7)
-    assert reads.batches == []          # construction is free
+    assert reads.fetches() == []        # construction is free
     assert window.answers               # ... and this is what pays
-    assert len(reads.poll_batches()) == 1
+    assert len(reads.fetches()) == 1
 
 
 def test_a_window_is_fetched_and_scored_at_most_once(reads, fake_engine):
@@ -174,7 +202,297 @@ def test_a_window_is_fetched_and_scored_at_most_once(reads, fake_engine):
     for _ in range(3):
         assert window.answers is window.answers
         assert window.report is window.report
-    assert len(reads.poll_batches()) == 1
+    assert len(reads.fetches()) == 1
+
+
+# ------------------------------------------- the span: days, or ALL of it
+# 2026-12-10: the owner's ask is that every check that ever happened is on
+# screen. A window used to be capped at 30 days because it cost one read per
+# calendar day per engine; it now reads the documents that exist.
+
+
+def _store_day(day: str, n: int = 2, engine: str = "perplexity", text: str = "Legal Soft answers") -> None:
+    """Write one day-doc directly, as a past check left it."""
+    state.save(geo_window.poll_doc_id(BRAND["id"], engine, day), {
+        "brand_id": BRAND["id"], "engine": engine, "date": day,
+        "answers": [
+            {"engine": engine, "prompt_id": f"p{i}", "run": 1, "text": text,
+             "citations": [], "error": None,
+             "mentions": {"self": 1} if "Legal Soft" in text else {},
+             "brand_mentioned": "Legal Soft" in text, "brand_cited": False,
+             "at": f"{day[:4]}-{day[4:6]}-{day[6:]}T10:00:0{i}+00:00"}
+            for i in range(n)
+        ],
+    })
+
+
+def _days_ago(n: int) -> str:
+    today = dt.datetime.now(dt.timezone.utc).date()
+    return (today - dt.timedelta(days=n)).strftime("%Y%m%d")
+
+
+def test_the_whole_history_is_a_span_you_ask_for_by_name():
+    assert geo_window.parse_span("all") is None
+    assert geo_window.parse_span("ALL ") is None
+    assert geo_window.parse_span("90") == 90
+    assert geo_window.parse_span(9999) == geo_window.MAX_DAYS
+    # forgetting to pass a number must never open the heaviest read there is
+    assert geo_window.parse_span(None) == geo_window.DEFAULT_DAYS
+
+
+def test_the_whole_history_reaches_past_any_bounded_window(reads):
+    """A brand last checked 40 days ago opened on an empty screen: every
+    stored answer was outside the 30-day window. ``ALL`` reads them all."""
+    _store_day(_days_ago(40), n=3)
+    _store_day(_days_ago(400), n=2, engine="chatgpt")
+
+    assert geo_window.open_window(BRAND, 30).answers == []
+    window = geo_window.open_window(BRAND, geo_window.ALL)
+
+    assert len(window.answers) == 5
+    assert window.is_all and window.since is None
+    # the measured span runs from the first check to today, and says so
+    assert window.days == 401
+    cov = window.coverage()
+    assert cov["span"] == "all"
+    assert cov["first_answer_day"] == geo_window.iso_day(_days_ago(400))
+    assert cov["last_answer_day"] == geo_window.iso_day(_days_ago(40))
+    assert cov["days_with_answers"] == 2
+    assert window.newest_answer_at.startswith(geo_window.iso_day(_days_ago(40)))
+
+
+def test_a_window_bills_the_documents_that_exist_not_the_calendar(reads):
+    """The cost this change exists for. A 90-day window used to be 90 x 5 =
+    450 point-gets, billed found or not; now it is one id-range query per
+    engine, billed per document found (minimum one per query)."""
+    for n in (3, 10, 60):
+        _store_day(_days_ago(n))
+    reads.reset()
+
+    window = geo_window.open_window(BRAND, 90)
+    assert len(window.answers) == 6
+
+    assert len(reads.fetches()) == 1
+    assert reads.poll_batches() == [] and reads.solo_polls() == []
+    assert len(reads.queries) == len(geo_window.ENGINES)
+    # 3 perplexity docs + one minimum-charge read for each of the 4 empty engines
+    assert reads.billed() == 3 + (len(geo_window.ENGINES) - 1) == 7
+    assert reads.windows[0].since == _days_ago(89)
+
+
+def test_a_bounded_window_never_reads_a_day_before_it_opens(reads):
+    _store_day(_days_ago(5), n=1)
+    _store_day(_days_ago(31), n=4)
+
+    window = geo_window.open_window(BRAND, 30)
+
+    assert len(window.answers) == 1
+    assert window.coverage()["span"] == "days"
+    assert window.days == 30
+
+
+def test_a_brand_id_that_prefixes_another_never_reads_its_history(reads):
+    """``geo-poll-acme-`` is also the start of every ``acme-co`` day-doc. The
+    range is per engine and the day key is checked, so one brand's window can
+    neither show nor pay for the other's history."""
+    _store_day(_days_ago(2), n=2)
+    other = {"id": f"{BRAND['id']}-perplexity-2", "name": "Lookalike", "domain": "x.com"}
+    state.save(geo_window.poll_doc_id(other["id"], "perplexity", _days_ago(1)), {
+        "answers": [{"engine": "perplexity", "prompt_id": "q", "run": 1, "text": "theirs",
+                     "citations": [], "error": None, "at": "2026-01-01T00:00:00+00:00"}],
+    })
+
+    window = geo_window.open_window(BRAND, geo_window.ALL)
+
+    assert [a["prompt_id"] for a in window.answers] == ["p0", "p1"]
+    assert "theirs" not in str(window.answers)
+
+
+def test_a_never_checked_brand_has_an_empty_history_not_an_error(reads):
+    window = geo_window.open_window(BRAND, geo_window.ALL)
+    assert window.answers == []
+    assert window.days == 0
+    assert window.coverage()["from"] is None
+    assert window.n_sweeps == 0
+
+
+def test_the_cloud_scan_is_an_id_range_on_the_built_in_index(monkeypatch):
+    """The Firestore half of the scan cannot run in a test, so its query is
+    pinned against a stand-in: two ``__name__`` bounds on ONE collection (no
+    composite index needed), a projection only when names are all that is
+    wanted, a timeout on the stream, and one retry on a transient fault."""
+    from google.api_core import exceptions as gexc
+
+    calls: list[tuple] = []
+
+    class Snap:
+        def __init__(self, doc_id):
+            self.id = doc_id
+
+        def to_dict(self):
+            return {"answers": [1]}
+
+    class Query:
+        def __init__(self, filters=(), projected=None):
+            self.filters, self.projected = list(filters), projected
+            self.attempts = 0
+
+        def where(self, *, filter):
+            return Query([*self.filters, (filter.field_path, filter.op_string, filter.value)], self.projected)
+
+        def select(self, fields):
+            return Query(self.filters, list(fields))
+
+        def stream(self, timeout=None):
+            calls.append((tuple(self.filters), self.projected, timeout))
+            if len(calls) == 1:
+                raise gexc.DeadlineExceeded("cold channel")
+            return iter([Snap("geo-poll-legalsoft-aio-20261101")])
+
+    class Ref:
+        def __init__(self, doc_id, parent=None):
+            self.id, self.parent = doc_id, parent
+
+    class Collection(Query):
+        def document(self, doc_id):
+            return Ref(doc_id, self)
+
+    collection = Collection()
+    monkeypatch.setattr(state, "use_cloud", lambda: True)
+    monkeypatch.setattr(state, "_firestore_doc", lambda doc_id: Ref(doc_id, collection))
+
+    got = geo_store.scan("geo-poll-legalsoft-aio-0", "geo-poll-legalsoft-aio-:", keys_only=True)
+
+    assert got == {"geo-poll-legalsoft-aio-20261101": {}}
+    assert len(calls) == 2, "a transient fault is retried exactly once"
+    filters, projected, timeout = calls[-1]
+    assert [(f, op, v.id) for f, op, v in filters] == [
+        ("__name__", ">=", "geo-poll-legalsoft-aio-0"),
+        ("__name__", "<", "geo-poll-legalsoft-aio-:"),
+    ]
+    assert projected == [] and timeout == geo_store.SCAN_TIMEOUT_S
+
+
+class _BlockingScan:
+    """A ``geo_store.scan`` stand-in that holds every engine's read open until
+    released, and a ``Future`` that says when a second caller is waiting on it
+    — so "the second request joined the first read" is observed, not timed."""
+
+    def __init__(self, monkeypatch, *, fail: bool = False):
+        import threading
+        from concurrent.futures import Future
+
+        self.calls: list[str] = []
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.waiting = threading.Event()
+        self.fail = fail
+        waiting = self.waiting
+
+        class Watched(Future):
+            def result(self, timeout=None):
+                waiting.set()
+                return super().result(timeout)
+
+        monkeypatch.setattr(geo_window, "Future", Watched)
+        monkeypatch.setattr(geo_store, "scan", self)
+
+    def __call__(self, lo, hi, *, keys_only=False):
+        self.calls.append(lo)
+        self.entered.set()
+        assert self.release.wait(10), "the test never released the read"
+        if self.fail:
+            raise RuntimeError("firestore unavailable")
+        return {geo_window.poll_doc_id(BRAND["id"], e, "20261201"): {"answers": [{"engine": e}]}
+                for e in geo_window.ENGINES}
+
+
+def _in_thread(fn):
+    import threading
+
+    box: dict = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except Exception as exc:  # noqa: BLE001 — handed back to the test
+            box["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread, box
+
+
+def test_two_requests_for_the_same_window_share_one_read(monkeypatch):
+    """The workspace opens /report and /comparison together over the same
+    window. On a whole history each read is tens of MB of answer text decoded on
+    the request's CPU; the second request waits for the first read instead of
+    pulling the same documents again — one query per engine, not two."""
+    scan = _BlockingScan(monkeypatch)
+
+    first, first_box = _in_thread(lambda: geo_window.scan_docs(BRAND["id"]))
+    assert scan.entered.wait(10)
+    second, second_box = _in_thread(lambda: geo_window.scan_docs(BRAND["id"]))
+    assert scan.waiting.wait(10), "the second request did not join the read in flight"
+    scan.release.set()
+    first.join(10)
+    second.join(10)
+
+    assert len(scan.calls) == len(geo_window.ENGINES), "one query per engine, shared"
+    assert first_box["value"] == second_box["value"]
+    assert len(first_box["value"]) == len(geo_window.ENGINES)
+    # each caller owns its mapping; only the documents themselves are shared
+    assert first_box["value"] is not second_box["value"]
+    assert geo_window._IN_FLIGHT == {}
+
+
+def test_a_finished_read_is_never_served_again(monkeypatch):
+    """Not a cache: once a read returns, the next request reads again, so a
+    check that stored answers a second ago is in the next report."""
+    scan = _BlockingScan(monkeypatch)
+    scan.release.set()
+
+    geo_window.scan_docs(BRAND["id"])
+    geo_window.scan_docs(BRAND["id"])
+
+    assert len(scan.calls) == 2 * len(geo_window.ENGINES)
+    assert not scan.waiting.is_set()
+
+
+def test_different_windows_do_not_share_a_read(monkeypatch):
+    """Only an identical scan is joined: another span, or names-only against
+    full documents, is a different read and gets its own."""
+    scan = _BlockingScan(monkeypatch)
+    scan.release.set()
+
+    geo_window.scan_docs(BRAND["id"])
+    geo_window.scan_docs(BRAND["id"], "20261101")
+    geo_window.scan_docs(BRAND["id"], keys_only=True)
+
+    assert len(scan.calls) == 3 * len(geo_window.ENGINES)
+
+
+def test_a_failed_read_fails_every_request_waiting_on_it(monkeypatch):
+    """A read that fails reaches the request that joined it as the same
+    failure, never as an empty window, and leaves nothing behind: the next
+    request reads afresh."""
+    scan = _BlockingScan(monkeypatch, fail=True)
+
+    first, first_box = _in_thread(lambda: geo_window.scan_docs(BRAND["id"]))
+    assert scan.entered.wait(10)
+    second, second_box = _in_thread(lambda: geo_window.scan_docs(BRAND["id"]))
+    assert scan.waiting.wait(10)
+    scan.release.set()
+    first.join(10)
+    second.join(10)
+
+    assert isinstance(first_box.get("error"), RuntimeError)
+    assert isinstance(second_box.get("error"), RuntimeError)
+    assert "value" not in second_box
+    assert geo_window._IN_FLIGHT == {}
+
+    scan.fail = False
+    assert len(geo_window.scan_docs(BRAND["id"])) == len(geo_window.ENGINES)
 
 
 # ------------------------------------------------------ (a) one window per
@@ -223,9 +541,12 @@ def test_strategy_generate_opens_the_window_once(reads, fake_engine, monkeypatch
     reads.reset()
     geo_strategy.generate_strategy(BRAND)
 
-    expected = geo_window.DEFAULT_DAYS * len(geo_window.ENGINES)
-    assert len(reads.poll_batches()) == 1, "the measured week is fetched twice"
-    assert reads.fetched() == expected == 35
+    assert len(reads.fetches()) == 1, "the measured week is fetched twice"
+    assert reads.windows[0].since == geo_window.day_ids(geo_window.DEFAULT_DAYS)[-1]
+    # Was 7 days x 5 engines = 35 point-gets, billed found or not. Now one
+    # range query per engine: the one stored doc, plus the minimum charge for
+    # each engine that stored nothing this week.
+    assert reads.billed() == len(geo_window.ENGINES) == 5
     assert len(reports) == 1, "engine_report recomputed over identical answers"
 
 
@@ -245,11 +566,30 @@ def test_rescan_reads_the_whole_window_in_one_batch(reads, fake_engine):
     result = geo_poll.rescan_mentions(BRAND, days=30)
 
     assert result["answers_updated"] == 2
-    assert len(reads.poll_batches()) == 1, "day-docs are not fetched in one batch"
-    assert reads.fetched() == 30 * len(geo_window.ENGINES) == 150
+    assert len(reads.fetches()) == 1, "day-docs are not fetched in one batch"
+    # was 30 x 5 = 150 point-gets; now the one stored doc plus the minimum
+    # charge for each engine's empty range
+    assert reads.billed() == len(geo_window.ENGINES) == 5
     # one solo read per doc actually rewritten (the transaction's own), and
     # nothing else: the 120 pre-flight probes are gone
     assert len(reads.solo_polls()) == 1
+
+
+def test_rescan_reaches_the_whole_history_when_asked(reads, fake_engine):
+    """The workspace shows the whole history by default, so a rival added
+    today has to be found in every stored answer on that screen — not only
+    the newest month's."""
+    _store_day(_days_ago(200), n=2, text="Legal Soft and Clio")
+    geo_poll.save_config(BRAND["id"], {"competitors": [CLIO]})
+    reads.reset()
+
+    assert geo_poll.rescan_mentions(BRAND, days=30)["answers_updated"] == 0
+    result = geo_poll.rescan_mentions(BRAND, days=geo_window.ALL)
+
+    assert result["answers_updated"] == 2
+    assert result["days"] == 201
+    stored = state.load(geo_window.poll_doc_id(BRAND["id"], "perplexity", _days_ago(200)))
+    assert all("clio" in a["mentions"] for a in stored["answers"])
 
 
 def test_rescan_writes_only_the_docs_that_changed(reads, fake_engine, monkeypatch):
@@ -294,7 +634,7 @@ def test_rescan_rebuilds_the_trend_without_refetching_the_day(reads, fake_engine
 
     geo_poll.rescan_mentions(BRAND, days=30)
 
-    assert len(reads.poll_batches()) == 1, "the touched day was fetched again"
+    assert len(reads.fetches()) == 1, "the touched day was fetched again"
     points = geo_history.load_points(BRAND["id"])
     assert points and points[0]["competitors"]["clio"] == 1.0
 
@@ -344,14 +684,15 @@ def test_a_brand_polled_before_the_counter_existed_is_counted_once(reads, fake_e
     reads.reset()
 
     assert geo_poll.recent_answer_count(BRAND, cfg) == 3      # honest, not 0
-    assert len(reads.poll_batches()) == 1
-    assert reads.fetched() == geo_window.MAX_DAYS * len(geo_window.ENGINES)
+    assert len(reads.fetches()) == 1
+    # the counter's own month, not the reader's (now year-long) ceiling
+    assert reads.windows[0].since == geo_window.day_ids(geo_poll.ANSWER_COUNT_DAYS)[-1]
 
     stamped = geo_poll.ensure_config(BRAND)
     assert stamped["answer_counts_at"]
     reads.reset()
     assert geo_poll.recent_answer_count(BRAND, stamped) == 3
-    assert reads.poll_batches() == []            # reconstructed once, not again
+    assert reads.fetches() == []                 # reconstructed once, not again
 
 
 def test_counting_falls_back_to_the_window_when_the_config_is_unreadable(fake_engine):
@@ -453,18 +794,40 @@ def test_the_window_counts_the_checks_its_expectation_scales_by(reads, fake_engi
 
 def test_a_window_with_no_checks_in_it_counts_zero_checks(reads, fake_engine):
     """Zero is the panel's cue to say "no checks in this period" — never a
-    denominator. A brand polled before the run log existed lands here too, and
-    must still get a readable report."""
-    from final_geo_agent import geo_runlog
+    denominator — and the report must still be readable."""
+    from final_geo_agent import geo_prompts
 
-    seed(2)
-    state.save(geo_runlog.runlog_doc_id(BRAND["id"]),
-               {"brand_id": BRAND["id"], "runs": []})
+    geo_prompts.save_universe(BRAND["id"], [
+        {"id": "p0", "text": "q", "intent": "category", "stage": "consideration",
+         "enabled": True},
+    ])
+    _store_day(_days_ago(20))                  # a check, but outside the week
 
     window = geo_window.open_window(BRAND, 7)
 
     assert window.n_sweeps == 0
-    assert window.report["engines"]["perplexity"]["n_expected"] > 0
+    assert window.report["blended"]["n_answers"] == 0
+    assert window.expected["perplexity"] > 0   # still owed, so still sayable
+
+
+def test_answers_older_than_the_run_log_still_count_as_checks(reads, fake_engine):
+    """The run log began on 2026-08-31 and keeps its newest 120 entries; the
+    first answers are from 08-10. Counting the log alone, a whole-history
+    window priced its expectation on fewer checks than it holds answers for —
+    ``n_answers > n_expected x n_sweeps``, a shortfall turned into a surplus.
+    A day with stored answers is a day a check ran (only a check writes one),
+    and a day still counts once however many log entries it has."""
+    from final_geo_agent import geo_runlog
+
+    seed(3, runs=geo_poll.DEFAULT_RUNS)        # one logged check, today
+    _store_day(_days_ago(100), n=9)            # an older check, never logged
+    geo_runlog.record_run(BRAND["id"], {"day": geo_window.day_ids(1)[0], "trigger": "manual"})
+
+    window = geo_window.open_window(BRAND, geo_window.ALL)
+    block = window.report["engines"]["perplexity"]
+
+    assert window.n_sweeps == 2                # today once, the old day once
+    assert block["n_answers"] <= block["n_expected"] * window.n_sweeps
 
 
 def test_opening_a_window_still_costs_nothing_until_it_is_scored(reads, fake_engine):

@@ -292,3 +292,59 @@ def test_history_failure_never_breaks_a_paid_sweep(monkeypatch, caplog):
     monkeypatch.setattr(geo_history, "record_sweep", boom)
     geo_poll._record_history({"id": "b5", "domain": "x.com"}, {}, "20260819")
     assert "could not record history point" in caplog.text
+
+
+# ------------------------------------------------- unfinished checks (12-10)
+# A point is banked only when a check STOPS with MIN_POINT_ANSWERS behind it.
+# medvirtual and virtual-staffing held a month of answers and an empty chart.
+
+
+def _store_day(brand_id, day, rows, engine="perplexity"):
+    from final_geo_agent import geo_window
+    from seo_geo_agent import state
+
+    stamped = [dict(r, at=f"{day[:4]}-{day[4:6]}-{day[6:]}T09:00:{i:02d}+00:00")
+               for i, r in enumerate(rows)]
+    state.save(geo_window.poll_doc_id(brand_id, engine, day),
+               {"brand_id": brand_id, "engine": engine, "date": day, "answers": stamped})
+
+
+def test_a_day_with_answers_and_no_banked_point_is_drawn_partial():
+    _store_day("b6", "20261103", answers(4, 2))           # too thin to bank
+    _store_day("b6", "20261104", answers(6, 6), engine="chatgpt")
+
+    points = geo_history.unfinished_points("b6", set(), ["self"], "legalsoft.com")
+
+    assert [p["date"] for p in points] == ["20261103", "20261104"]
+    assert all(p["source"] == geo_history.UNFINISHED and p["partial"] for p in points)
+    assert points[0]["n_measured"] == 4 and points[0]["mention_rate"] == 0.5
+    # stamped when the engines answered, not when the request drew it
+    assert points[1]["at"] == "2026-11-04T09:00:05+00:00"
+    assert geo_history.load_points("b6") == [], "a derived point is never stored"
+
+
+def test_a_day_that_banked_its_point_is_not_drawn_twice():
+    _store_day("b7", "20261103", answers(20, 10))
+    _store_day("b7", "20261104", answers(5, 1))
+
+    points = geo_history.unfinished_points("b7", {"20261103"}, ["self"], "legalsoft.com")
+
+    assert [p["date"] for p in points] == ["20261104"]
+
+
+def test_a_day_of_only_errors_gets_no_point_at_all():
+    """Nothing invented: an engine that failed every call measured nothing."""
+    failed = [dict(r, error="429", mentions={}) for r in answers(3)]
+    _store_day("b8", "20261105", failed)
+
+    assert geo_history.unfinished_points("b8", set(), ["self"], "legalsoft.com") == []
+
+
+def test_unfinished_points_respect_the_series_window():
+    _store_day("b9", "20250101", answers(3, 3))
+    _store_day("b9", "20261101", answers(3, 3))
+
+    points = geo_history.unfinished_points("b9", set(), ["self"], "legalsoft.com",
+                                           since="20261001")
+
+    assert [p["date"] for p in points] == ["20261101"]

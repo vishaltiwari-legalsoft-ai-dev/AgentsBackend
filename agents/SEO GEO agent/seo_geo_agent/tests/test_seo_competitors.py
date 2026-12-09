@@ -263,3 +263,110 @@ def test_serper_cap_two_calls_per_competitor():
     # the 3rd post's title DID match a lab volume — the cap just meant no SERP
     # check ran for it, which is a different (honest) claim than "no volume data"
     assert posts[2]["estimate_basis"] == "volume matched — SERP check unavailable this run"
+
+
+# ----------------------- permanent rank history (seo_history) -----------------------
+
+def _on_day(monkeypatch, iso: str) -> None:
+    from datetime import date as real_date
+
+    class _Day(real_date):
+        @classmethod
+        def today(cls):
+            return real_date.fromisoformat(iso)
+
+    monkeypatch.setattr(competitors, "date", _Day)
+
+
+def _search_where(position_by_kw: dict):
+    def search(kw):
+        pos = position_by_kw.get(kw)
+        organic = [{"link": f"https://rival{i}.com/p", "position": i} for i in range(1, 6)]
+        if pos:
+            organic[pos - 1] = {"link": "https://acme.com/page", "position": pos}
+        return {"organic": organic}
+    return search
+
+
+def test_every_rank_check_is_kept_as_a_day_after_the_rolling_doc_lets_it_go(monkeypatch, seo_history):
+    """The rolling ``ranks-{brand}`` doc keeps MAX_SNAPSHOTS for its readers;
+    the history keeps every day, so a day older than the window is not lost."""
+    monkeypatch.setattr(competitors, "tracked_keywords", lambda b: ["kw a", "kw b"])
+    days = [f"2026-11-{d:02d}" for d in range(1, competitors.MAX_SNAPSHOTS + 4)]
+    for i, day in enumerate(days):
+        _on_day(monkeypatch, day)
+        competitors.rank_snapshot(BRAND, search=_search_where({"kw a": 1 + i % 3}))
+
+    rolling = state.load(f"ranks-{BRAND['id']}")
+    assert len(rolling["snapshots"]) == competitors.MAX_SNAPSHOTS
+    assert rolling["snapshots"][0]["at"] == days[3]
+
+    stored = {p[-1]: d for p, d in seo_history.docs.items()
+              if p[:3] == ("seo_history", "acme", "rank_days")}
+    assert sorted(stored) == days
+    first = stored[days[0]]
+    assert first["brand_id"] == "acme" and first["day"] == days[0] and first["source"] == "live"
+    assert first["ranks"]["kw a"]["position"] == 1 and first["ranks"]["kw b"]["position"] is None
+    assert first["counts"] == {"tracked": 2, "top3": 1, "top10": 1, "unranked": 1}
+    assert first["checked_at"]
+
+
+def test_a_second_check_on_the_same_day_replaces_that_day(monkeypatch, seo_history):
+    monkeypatch.setattr(competitors, "tracked_keywords", lambda b: ["kw a"])
+    _on_day(monkeypatch, "2026-12-09")
+    competitors.rank_snapshot(BRAND, search=_search_where({"kw a": 4}))
+    competitors.rank_snapshot(BRAND, search=_search_where({"kw a": 2}))
+    days = [p for p in seo_history.docs if p[:3] == ("seo_history", "acme", "rank_days")]
+    assert days == [("seo_history", "acme", "rank_days", "2026-12-09")]
+    assert seo_history.docs[days[0]]["ranks"]["kw a"]["position"] == 2
+
+
+def test_offline_a_rank_check_writes_no_history_and_still_works(monkeypatch):
+    """No ``seo_history`` fixture: the root guard makes any Firestore call raise,
+    so this passing proves offline mode never reaches the history store."""
+    monkeypatch.setattr(competitors, "tracked_keywords", lambda b: ["kw a"])
+    assert competitors.history_enabled() is False
+    doc = competitors.rank_snapshot(BRAND, search=_search_where({"kw a": 3}))
+    assert doc["snapshots"][-1]["ranks"]["kw a"]["position"] == 3
+
+
+def test_a_failed_history_write_is_loud_and_the_rolling_doc_is_already_saved(monkeypatch, seo_history):
+    from app.services import firestore_repo
+
+    monkeypatch.setattr(competitors, "tracked_keywords", lambda b: ["kw a"])
+
+    def boom(*a, **k):
+        raise RuntimeError("firestore down")
+
+    monkeypatch.setattr(firestore_repo, "save_seo_rank_day", boom)
+    with pytest.raises(RuntimeError, match="firestore down"):
+        competitors.rank_snapshot(BRAND, search=_search_where({"kw a": 3}))
+    assert state.load(f"ranks-{BRAND['id']}")["snapshots"][-1]["ranks"]["kw a"]["position"] == 3
+
+
+def test_rank_days_reads_the_history_and_tops_up_from_the_rolling_doc(seo_history):
+    from app.services import firestore_repo
+
+    for day, pos in (("2026-11-18", 7), ("2026-11-27", 5)):
+        ranks = {"kw a": {"position": pos, "top": []}}
+        firestore_repo.create_seo_rank_day(firestore_repo.seo_rank_day_doc(
+            "acme", day, ranks, counts=competitors.rank_counts(ranks), source="backfill"))
+    # rolling doc: 11-27 (history wins), 11-28 twice (the later wins), 12-20 (outside the window)
+    state.save("ranks-acme", {"snapshots": [
+        {"at": "2026-11-27", "ranks": {"kw a": {"position": 99, "top": []}}},
+        {"at": "2026-11-28", "ranks": {"kw a": {"position": 9, "top": []}}},
+        {"at": "2026-11-28", "ranks": {"kw a": {"position": 3, "top": []}, "kw b": {"position": None}}},
+        {"at": "2026-12-20", "ranks": {"kw a": {"position": 1, "top": []}}},
+    ]})
+    rows = competitors.rank_days("acme", "2026-11-01", "2026-12-10")
+    assert [r["day"] for r in rows] == ["2026-11-18", "2026-11-27", "2026-11-28"]
+    assert [r["positions"]["kw a"] for r in rows] == [7, 5, 3]
+    assert rows[2] == {"day": "2026-11-28", "tracked": 2, "top3": 1, "top10": 1, "unranked": 1,
+                       "positions": {"kw a": 3, "kw b": None}, "checked_at": None}
+    assert seo_history.queries == [("seo_history", "acme", "rank_days")]  # one query, one brand
+
+
+def test_rank_days_offline_is_the_rolling_doc_alone():
+    state.save("ranks-acme", {"snapshots": [{"at": "2026-12-01", "ranks": {"kw a": {"position": 2}}}]})
+    rows = competitors.rank_days("acme", "2026-11-01", "2026-12-10")
+    assert [(r["day"], r["top3"]) for r in rows] == [("2026-12-01", 1)]

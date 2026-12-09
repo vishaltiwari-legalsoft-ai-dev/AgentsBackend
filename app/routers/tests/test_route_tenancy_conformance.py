@@ -181,6 +181,13 @@ ROUTE_LEDGER: dict[tuple[str, str], tuple[str, str]] = {
     ("DELETE", "/api/gd/brands/{brand_id}"): (ADMIN_ONLY, INTERNAL_ONLY),
     ("POST", "/api/ref-library/ingest"): (ADMIN_ONLY, INTERNAL_ONLY),
     ("POST", "/api/ref-library/sync-drive"): (ADMIN_ONLY, INTERNAL_ONLY),
+    # The team's record (2026-12-10): every user's ``runs`` rows for one agent,
+    # ``cron`` included — a DELIBERATE cross-user read, behind
+    # ``require_admin``. Rows are the same projected shape ``GET /api/runs``
+    # returns (who, what, which agent, when); session ids, timezones and model
+    # usage never leave the server. The caller's own record stays TENANT_SCOPED
+    # at ``GET /api/runs`` below and has no team mode.
+    ("GET", "/api/runs/team"): (ADMIN_ONLY, INTERNAL_ONLY),
     ("GET", "/api/admin/agents"): (CREATOR_ONLY, INTERNAL_ONLY),
     ("POST", "/api/admin/agents/{agent_id}"): (CREATOR_ONLY, INTERNAL_ONLY),
     ("GET", "/api/admin/settings"): (CREATOR_ONLY, INTERNAL_ONLY),
@@ -399,7 +406,9 @@ ROUTE_LEDGER: dict[tuple[str, str], tuple[str, str]] = {
     # The console's record. `firestore_repo.list_runs_for_user` filters on
     # `user_id` before it orders, and both the count and the fallback scan carry
     # the same filter, so there is no path through this route that reads a row
-    # belonging to anyone else.
+    # belonging to anyone else. The keyset list page (`list_runs_page`, agent
+    # filtered in the query, 2026-12-10) is always handed the caller's id;
+    # the cross-user form of it is `/api/runs/team`, ADMIN_ONLY above.
     ("GET", "/api/runs"): (TENANT_SCOPED, EXTERNAL_OK),
     ("GET", "/api/usage"): (TENANT_SCOPED, INTERNAL_ONLY),
     # --- shared across the whole workspace, with no boundary object -------- #
@@ -622,6 +631,12 @@ ROUTE_LEDGER: dict[tuple[str, str], tuple[str, str]] = {
     ("POST", "/api/seo-geo/competitors/{brand_id}/profiles/refresh"): (WORKSPACE_SHARED, INTERNAL_ONLY),
     ("POST", "/api/seo-geo/competitors/{brand_id}/track"): (WORKSPACE_SHARED, INTERNAL_ONLY),
     ("POST", "/api/seo-geo/draft-score/{brand_id}"): (WORKSPACE_SHARED, INTERNAL_ONLY),
+    # 2026-12-10: the brand's permanent rank + run history
+    # (``seo_history/{brand_id}/…`` in the shared store). Same reach as
+    # ``GET /competitors/{brand_id}`` and ``GET /brands/{brand_id}``, which
+    # already serve the latest 12 days and the latest run to every member;
+    # this serves the older days of the same series.
+    ("GET", "/api/seo-geo/history/{brand_id}"): (WORKSPACE_SHARED, INTERNAL_ONLY),
     ("GET", "/api/seo-geo/keywords/{brand_id}"): (WORKSPACE_SHARED, INTERNAL_ONLY),
     ("POST", "/api/seo-geo/keywords/{brand_id}/run"): (WORKSPACE_SHARED, INTERNAL_ONLY),
     # Search Console connect (2026-10-14, the a12 Inbox pattern). By the owner's
@@ -783,7 +798,11 @@ ROUTE_LEDGER: dict[tuple[str, str], tuple[str, str]] = {
 #: /api/canva/authorize`` and ``POST /api/canva/import`` (one module-global
 #: ``_active_token`` shared by every caller), with its public callback. No
 #: frontend called any of the three.
-WORKSPACE_SHARED_BASELINE = 91
+#: 91 → 92 on 2026-12-10: ``GET /api/seo-geo/history/{brand_id}`` — the SEO
+#: brand's permanent rank-day and run history. Not a widening of reach: every
+#: member already reads the latest 12 days and the latest run of the same
+#: brand through ``GET /seo-geo/competitors/{id}`` and ``/brands/{id}``.
+WORKSPACE_SHARED_BASELINE = 92
 
 #: The GEO editor surface, BY NAME. Not a count — a count would let a future
 #: route join the role while another left it and say nothing, and the thing
