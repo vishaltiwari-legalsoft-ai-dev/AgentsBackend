@@ -1240,3 +1240,161 @@ def test_an_invitation_cannot_carry_an_uncited_status_claim(closing):
     text = lambda s: _broad_answer(s).rsplit("\n", 1)[0] + "\n" + closing  # noqa: E731
     result = _check("answer", text, question="Aaj mujhe kya karna chahiye?", inputs=inputs)[0]
     assert isinstance(result, str), result
+
+
+# ---- an approval thread: waits are not claims, "approval mil gayi" is an approval claim ----------------------
+
+def _topup():
+    subject = "Re: Cloud credits top-up for the dashboard"
+    rows = [
+        _row("m-blk", day=6, subject=subject, summary="Neha says the cloud credits top-up is blocked pending finance "
+             "approval and she will update you once it goes through. The quoted thread says $300 is needed."),
+        _row("m-wait", day=6, hour=11, subject=subject, summary="Neha says she will handle the cloud credits top-up, "
+             "she was only waiting for Arjun's approval."),
+        _row("m-grant", day=7, subject=subject, summary="Arjun says the approval for the cloud credits top-up has "
+             "been granted. The quoted note says it had been waiting on finance approval."),
+        _row("m-ask", day=6, hour=9, subject=subject, category="action_required", deadline=date(2026, 12, 6),
+             summary="Arjun asks Neha to top up the cloud credits today so the dashboard comes back.",
+             action="Top up the cloud credits today.",
+             note=LOOKS_DONE_PREFIX + " — Arjun says approval for the top-up was granted; Neha is handling it.",
+             looks_done=True),
+    ]
+    return _inputs(recent=rows, open_=[], plan=[])
+
+
+TOPUP_Q = "Cloud credits top-up ka kya hua?"
+
+
+def test_an_honest_account_of_an_approval_thread_passes():
+    def text(s):
+        a = {m: _alias(s, m) for m in ("m-blk", "m-wait", "m-grant", "m-ask")}
+        return ("Top-up ho gaya, aisa confirm karne wali koi mail nahi mili; sirf approval ki updates hain. "
+                f"Arjun ne likha ki cloud credits top-up ki approval mil gayi hai [{a['m-grant']}]. "
+                f"Usse pehle Neha ne likha ki top-up finance approval par ruka hai aur approval ke baad woh update "
+                f"karengi [{a['m-blk']}]. Neha ne kaha ki woh top-up handle karengi, bas Arjun ki approval ka wait "
+                f"tha [{a['m-wait']}]. Agent ke note ke hisaab se yeh done lagta hai, par aapne ise Done mark nahi "
+                f"kiya hai [{a['m-ask']}].")
+    result = _check("answer", text, question=TOPUP_Q, inputs=_topup())[0]
+    assert isinstance(result, chat.Checked), result
+
+
+@pytest.mark.parametrize("sentence", [
+    "Arjun ne likha ki top-up ki approval mil gayi hai [{a}].",
+    "Arjun ne top-up ki approval de di hai [{a}].",
+    "Arjun says the top-up approval was granted [{a}].",
+    "Arjun approved the top-up request [{a}].",
+    "Arjun ne top-up approve kar diya [{a}].",
+])
+def test_an_approval_stated_in_the_cited_mail_supports_an_approval_claim(sentence):
+    result = _check("answer", lambda s: sentence.format(a=_alias(s, "m-grant")), question=TOPUP_Q, inputs=_topup())[0]
+    assert isinstance(result, chat.Checked), result
+
+
+@pytest.mark.parametrize("sentence", [
+    "Neha ne likha ki top-up finance approval par ruka hai [{a}].",
+    "Neha approval ke baad update karengi [{a}].",
+    "Neha ko bas approval ka wait tha [{a}].",
+    "The top-up is pending approval [{a}].",
+    "Neha will update you once approved [{a}].",
+])
+def test_a_wait_or_a_condition_on_approval_claims_nothing(sentence):
+    result = _check("answer", lambda s: sentence.format(a=_alias(s, "m-blk")), question=TOPUP_Q, inputs=_topup())[0]
+    assert isinstance(result, chat.Checked), result
+
+
+def test_a_hedged_looks_done_rests_on_the_closer_note_but_a_bare_one_does_not():
+    inputs = _topup()
+    ok = _check("answer", lambda s: f"Agent ke note ke hisaab se yeh done lagta hai [{_alias(s, 'm-ask')}].",
+                question=TOPUP_Q, inputs=inputs)[0]
+    assert isinstance(ok, chat.Checked), ok
+    ok = _check("answer", lambda s: f"The agent's note says the top-up looks done [{_alias(s, 'm-ask')}].",
+                question=TOPUP_Q, inputs=inputs)[0]
+    assert isinstance(ok, chat.Checked), ok
+    # the note's own "Looks done" label is not the mail saying it is done
+    assert _check("answer", lambda s: f"Top-up ho gaya hai [{_alias(s, 'm-ask')}].",
+                  question=TOPUP_Q, inputs=inputs)[0] == "ungrounded_status"
+
+
+@pytest.mark.parametrize("text", [
+    lambda s: f"Finance approval mil gayi hai [{_alias(s, 'm-blk')}].",                         # the mail says pending
+    lambda s: f"Approval mil gayi hai [{_alias(s, 'm-blk')}][{_alias(s, 'm-grant')}].",          # a co-cited pending
+    lambda s: f"Top-up ho gaya hai [{_alias(s, 'm-grant')}].",                                   # approval is not done
+    lambda s: f"Top-up ka payment ho gaya hai [{_alias(s, 'm-grant')}].",                        # nor paid
+    lambda s: f"Arjun asks Neha to top up, so it is done [{_alias(s, 'm-ask')}].",              # an ask is not done
+])
+def test_the_approval_thread_still_refuses_what_its_mail_does_not_say(text):
+    assert _check("answer", text, question=TOPUP_Q, inputs=_topup())[0] == "ungrounded_status"
+
+
+@pytest.mark.parametrize("sentence, word, category", [
+    ("Haylie ne likha ki approval mil gayi hai", "mil gayi", chat.APPROVED),
+    ("मंज़ूरी मिल गई है", "मिल गई", chat.APPROVED),
+    ("signature mil gaya hai", "mil gaya", chat.SIGNED),
+    ("Invoice mil gaya hai", "mil gaya", chat.RECEIVED),
+    ("approval request bhej diya", "bhej diya", chat.SENT),
+])
+def test_a_status_noun_before_a_getting_verb_names_the_claim(sentence, word, category):
+    match = next(m for m in chat._STATUS_CLAIM.finditer(sentence) if m.group(0) == word)
+    assert chat._claim_category(sentence, match) == category
+
+
+@pytest.mark.parametrize("sentence", [
+    "Neha ne likha ki approval hote hi woh aapko update dengi [{a}].",
+    "Neha approval ke baad aapko update dengi [{a}].",
+    "वो अप्रूवल के बाद अपडेट कर देंगे [{a}].",
+])
+def test_a_third_partys_plan_is_not_the_agent_promising_a_write(sentence):
+    q = "क्लाउड क्रेडिट्स टॉप-अप का क्या हुआ?" if "वो" in sentence else TOPUP_Q
+    inputs = _topup()
+    if "वो" in sentence:  # retrieval is by words: a Devanagari question, Latin facts — check the rule directly
+        assert not chat._claims_write(sentence.format(a="f01"), {"neha", "arjun"})
+        return
+    result = _check("answer", lambda s: sentence.format(a=_alias(s, "m-blk")), question=q, inputs=inputs)[0]
+    assert isinstance(result, chat.Checked), result
+
+
+@pytest.mark.parametrize("sentence", [
+    "Main aapki sheet update kar dunga [{a}].",
+    "Hum aapki sheet theek kar denge [{a}].",
+    "Neha ko update kar denge [{a}].",                 # a name as the object: still us
+    "Woh row hum update kar denge [{a}].",             # a third party named, but the row is hers
+    "Neha ka status Done kar denge [{a}].",
+    "Team ko report kar denge [{a}].",
+    "हम आपकी शीट ठीक कर देंगे [{a}].",
+])
+def test_the_agent_promising_a_write_is_still_refused(sentence):
+    if "हम" in sentence:
+        assert chat._claims_write(sentence.format(a="f01"), {"neha", "arjun"})
+        return
+    result = _check("answer", lambda s: sentence.format(a=_alias(s, "m-blk")), question=TOPUP_Q, inputs=_topup())[0]
+    assert result == "claimed_write"
+
+
+def test_an_uncited_status_lead_is_named_back_in_the_one_re_ask(breaker):
+    def lead(user):
+        facts = json.loads(user.split("FACTS:\n", 1)[1].split("\nEARLIER CHAT", 1)[0])
+        g = next(f["id"] for f in facts if "granted" in f.get("summary", ""))
+        return _reply("answer", "Approval mil gayi dikh rahi hai, lekin top-up ki confirmation mail nahi mili. "
+                                f"Arjun ne likha ki top-up ki approval de di gayi hai [{g}].", [g])
+
+    def cited(user):
+        facts = json.loads(user.split("FACTS:\n", 1)[1].split("\nEARLIER CHAT", 1)[0])
+        g = next(f["id"] for f in facts if "granted" in f.get("summary", ""))
+        return _reply("answer", f"Approval mil gayi hai [{g}], par top-up ki confirmation mail nahi mili.", [g])
+
+    result, llm = _ask(TOPUP_Q, lead, cited, inputs=_topup())
+    assert isinstance(result, Answered) and result.kind == "answer" and result.dropped == {"ungrounded_status": 1}
+    correction = llm.conversations[1][-1].content
+    assert 'The sentence was: "Approval mil gayi dikh rahi hai' in correction and "first sentence" in correction
+
+
+@pytest.mark.parametrize("sentence, claims", [
+    ("I don't see any confirmation that the quote of Rs 2,40,000 has been approved.", []),   # a comma in a number
+    ("Rs 2,40,000 ki payment nahi hui, approval ho gaya ya nahi yeh bhi nahi dikha.", []),
+    ("यह बातचीत अब भी खुली है और 9 दिन से ज़्यादा देर हो चुकी है।", []),                   # it got late
+    ("Reply mein kaafi der ho gayi hai.", []),
+    ("Invoice of Rs 2,40,000 has been paid.", ["paid"]),
+    ("Late fee ke saath payment ho gaya.", ["ho gaya"]),
+])
+def test_a_number_or_a_delay_does_not_hide_or_make_a_status_claim(sentence, claims):
+    assert [m.group(0) for m in chat._status_claims(sentence)] == claims

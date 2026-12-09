@@ -1126,6 +1126,52 @@ _CLAIMED_WRITE = re.compile(
 #: can send this to the team") does not match. Kept apart from
 #: :data:`_CLAIMED_WRITE` because her ticket summary may describe a sheet
 #: change as the problem ("rows were updated wrongly").
+#: "denge" / "dengi" / "देंगे" also say what someone else will do: "woh Vishal
+#: ko update dengi", "Angelica approval ke baad update dengi".
+_PLURAL_FUTURE = re.compile(r"(?:denge|dengi|degi|dega|देंगे|देंगी)\s*$", re.IGNORECASE)
+_THIRD_PARTY = re.compile(
+    r"\b(?:woh|wo|voh|vo|ve|vey|unhone|unhonne|she|he|they)\b|वो|वह|वे|उन्होंने",
+    re.IGNORECASE,
+)
+#: What the agent could claim to change: a clause about these stays a claim
+#: whoever its subject seems to be ("wo row update kar denge").
+_WRITABLE = re.compile(
+    r"\b(?:sheet|row|rows|tab|tabs|column|cell|entry|status|ticket|tracker|worktree|report|team|note|notes)\b"
+    r"|शीट|टैब|स्टेटस|टीम",
+    re.IGNORECASE,
+)
+_SUBJECT_BREAK = re.compile(r"[.;!?।,:]|\b(?:aur|and|but|lekin|par|phir|fir|then|kyunki|because)\b", re.IGNORECASE)
+
+
+def sender_names(facts) -> set[str]:
+    """First names of the people the facts are from ("Angelica David" ->
+    "angelica"): a subject that is one of them is a third party."""
+    names = set()
+    for f in facts:
+        sender = str(f.payload.get("from") or "")
+        if sender and sender != "the reader":
+            first = re.split(r"[\s<@,]", sender.strip(), maxsplit=1)[0].lower()
+            if len(first) >= 3:
+                names.add(first)
+    return names
+
+
+def _claims_write(plain: str, names: set[str]) -> bool:
+    """The text says the agent changed, sent or reported something, or will.
+    A plural/third-person future whose own clause names a third party as its
+    subject ("woh Vishal ko update denge") is that person's plan, not ours."""
+    for m in _CLAIMED_WRITE.finditer(plain):
+        if _PLURAL_FUTURE.search(m.group(0)):
+            clause = _SUBJECT_BREAK.split(plain[max(0, m.start() - 80):m.start()])[-1]
+            # a name as subject, not as object ("Haylie ko update kar denge" is still ours)
+            named = any(re.search(rf"\b{re.escape(n)}\b(?!\s+(?:ko|se|ke|ki|ka|for|to)\b)", clause, re.IGNORECASE)
+                        for n in names)
+            if (_THIRD_PARTY.search(clause) or named) and not _WRITABLE.search(clause + m.group(0)):
+                continue
+        return True
+    return False
+
+
 _CLAIMED_WRITE_PASSIVE = re.compile(
     # English: reported / handed to the team
     r"\b(?:has|have|had|'s|’s|'ve|’ve)\s+(?:already\s+|now\s+|just\s+|also\s+)?been\s+"
@@ -1225,6 +1271,15 @@ _CATEGORY_WORDS: tuple[tuple[str, re.Pattern], ...] = (
     (SENT, re.compile(r"\b(?:sent|send|bhej\w*|deliver\w*|dispatch\w*|shipped|forwarded|submitted|pahunch\w*)\b"
                       r"|भेज|पहुँच|पहुंच|डिलीवर", re.IGNORECASE)),
 )
+#: A status noun right before a getting verb names what was got: "approval
+#: mil gayi" / "approval received" / "मंज़ूरी मिल गई" is an approval claim,
+#: not a claim that mail arrived.
+_GOT_STATUS = re.compile(
+    r"(?:\b(?:approv\w*|sanction\w*|go[- ]ahead|sign[- ]?off)|मंज़ूरी|मंजूरी|अप्रूवल|स्वीकृति)\s+(?:bhi\s+|to\s+|ki\s+)?$",
+    re.IGNORECASE,
+)
+_SIGN_GOT = re.compile(r"(?:\b(?:signatures?|signed\s+copy)|साइन|हस्ताक्षर)\s+(?:bhi\s+|to\s+)?$", re.IGNORECASE)
+
 #: A bill topic turns a bare "ho gaya" / "done" into a payment claim.
 _BILL_TOPIC = re.compile(r"\b(?:invoice|invoices|bill|bills|dues|inv)\b|इनवॉइस|इनवॉयस|बिल", re.IGNORECASE)
 
@@ -1476,13 +1531,21 @@ _TAKEN_BACK = re.compile(
 _CLAUSE_BREAK = re.compile(r"[.;!?।,:]|\b(?:but|and|aur|lekin|par|or|ya)\b", re.IGNORECASE)
 
 
+#: A clause break; a comma or point inside a number ("Rs 2,40,000") is not one.
+_BREAK_CHARS = r"(?:[;!?।:]|(?<!\d)[.,]|[.,](?!\d))"
+#: "der ho gayi" / "देर हो चुकी है" / "late ho gaya": it got late, nothing finished.
+_GOT_LATE = re.compile(r"(?:\b(?:der|deri|late|delay)|देर|लेट)\s*$", re.IGNORECASE)
+
+
 def _settled(text: str, match: re.Match) -> bool:
     """Is the status word at ``match`` stated as fact, rather than asked
     ("asks whether it is approved", "payment ho gaya kya?"), wished, pending
     or denied in its own clause? Only its own clause counts: "payment ho
     gaya, koi problem nahi" still states the payment."""
     before = text[max(0, match.start() - 120):match.start()]
-    clause = re.split(r"[.;!?।,:]|\b(?:but|and|aur|lekin|par)\b", before)[-1]
+    if _GOT_LATE.search(before):
+        return False
+    clause = re.split(_BREAK_CHARS + r"|\b(?:but|and|aur|lekin|par)\b", before)[-1]
     if _UNSETTLED.search(clause):
         return False
     after = text[match.end():match.end() + 60]
@@ -1508,6 +1571,12 @@ def _claim_category(sentence: str, match: re.Match) -> str:
     clause = _CLAUSE_BREAK.split(before)[-1]
     if _PAID_WORD.search(match.group(0)) or _PAID_WORD.search(clause[-16:]):
         return PAID
+    words = dict(_CATEGORY_WORDS)
+    if not any(words[c].search(match.group(0)) for c in (APPROVED, SIGNED, SENT)):
+        if _GOT_STATUS.search(before):
+            return APPROVED  # "approval mil gayi"
+        if _SIGN_GOT.search(before):
+            return SIGNED  # "signature mil gaya"
     for category, pattern in _CATEGORY_WORDS:
         if pattern.search(match.group(0)):
             return category
@@ -1534,7 +1603,21 @@ def _fact_words(fact: Fact):
             yield str(value)
 
 
-def _fact_supports(fact: Fact, category: str) -> bool:
+#: The sentence says it only LOOKS done, or that the agent's note says so:
+#: what the Closer's "Looks done" note can carry. "Ho gaya" on that note alone
+#: would state as fact what nobody has confirmed.
+_HEDGED = re.compile(
+    r"\b(?:lag(?:ta|ti|te)|lag\s+(?:raha|rahi|rahe)|seems?|seemingly|looks?|appears?|apparently|likely|probably|"
+    r"possibly|shayad|sh[aā]yad|suggests?|note|noted|notes|according|hisaab|hisab|mutabik|anusaar)\b"
+    r"|लगता|लगती|लगते|शायद|नोट|अनुसार|मुताबिक",
+    re.IGNORECASE,
+)
+
+
+_LOOKS_DONE_LABEL = re.compile(r"^\s*looks\s+done\b\s*[—–:;,.-]*\s*", re.IGNORECASE)
+
+
+def _fact_supports(fact: Fact, category: str, hedged: bool = True) -> bool:
     """Her Status says Done, or (for a plain "done") the Closer's note
     stands, or the fact's own words state THIS status, not asked, wished or
     denied. Sending or receiving mail finishes a task only when she did it."""
@@ -1542,11 +1625,16 @@ def _fact_supports(fact: Fact, category: str) -> bool:
         return False  # a fact that talks to a machine makes nothing true
     if _her_done(fact):
         return True
-    if category == DONE and fact.looks_done:
-        return True
+    if category == DONE and fact.looks_done and hedged:
+        return True  # "agent ke note ke hisaab se done lagta hai"; never a bare "ho gaya"
     pattern = _SUPPORT[category]
-    for value in _fact_words(fact):
-        if any(_settled(value, m) for m in pattern.finditer(value)):
+    for key in _STATUS_FIELDS:
+        value = str(fact.payload.get(key) or "")
+        if key == "note" and fact.looks_done:
+            # The Closer's "Looks done — <why>": its label is the looks_done flag
+            # above (hedged only); the why it relays still counts.
+            value = _LOOKS_DONE_LABEL.sub("", value, count=1)
+        if value and any(_settled(value, m) for m in pattern.finditer(value)):
             return True
     if category == DONE and fact.payload.get("from") == "the reader":
         summary = str(fact.payload.get("summary") or "")
@@ -1584,6 +1672,39 @@ def _question_day_offsets(question: str) -> set[int]:
         if pattern.search(question):
             found.update(offsets)
     return found
+
+
+def status_offender(text: str, kind: str, by_id: dict) -> str | None:
+    """The first sentence whose status claim no fact cited in it states (or
+    that a fact cited with it contradicts), or None. Named back to the model
+    in the re-ask so it can cite that sentence or reword it."""
+    numbered = _line_sentences(text)
+    sentences = [s for _, s in numbered]
+    lines = text.split("\n")
+    for i, s in enumerate(sentences):
+        body = _plain(s)
+        claims = _status_claims(body)
+        if not claims:
+            continue
+        if kind != KIND_ANSWER:
+            strong = [m.span() for m in _STRONG_COMPLETION.finditer(body)]
+            if any(a < m.end() and m.start() < b for m in claims for a, b in strong):
+                return s
+            continue  # her own words echoed back ("done items dikh rahe hain")
+        marks = _ALIAS.findall(s)
+        line = lines[numbered[i][0]]
+        if not marks and _LIST_LEAD.match(line):
+            marks = _ALIAS.findall(line)
+        own = [by_id[a.lower()] for a in marks if a.lower() in by_id]
+        if not own:
+            return s
+        hedged = bool(_HEDGED.search(body))
+        for m in claims:
+            category = _claim_category(body, m)
+            if not any(_fact_supports(f, category, hedged=hedged) for f in own) \
+                    or any(_fact_contradicts(f, category) for f in own):
+                return s
+    return None
 
 
 def check(data: dict, selection: Selection, question: str, scope: Scope, *, nonce: str = "") -> Checked | str:
@@ -1627,7 +1748,7 @@ def check(data: dict, selection: Selection, question: str, scope: Scope, *, nonc
         return "too_many_cites"
 
     plain = _plain(text)
-    if _CLAIMED_WRITE.search(plain) or _CLAIMED_WRITE_PASSIVE.search(plain):
+    if _claims_write(plain, sender_names(by_id.values())) or _CLAIMED_WRITE_PASSIVE.search(plain):
         return "claimed_write"
     if kind in (KIND_TICKET_OFFER, KIND_NOT_FOUND, KIND_OUT_OF_SCOPE) and _CLAIMED_WRITE_NO_FACTS.search(plain):
         return "claimed_write"
@@ -1684,28 +1805,8 @@ def check(data: dict, selection: Selection, question: str, scope: Scope, *, nonc
     # A status claim rests on a fact cited in its own sentence (or its own
     # list line) that states THAT status, and on no cited fact saying it is
     # still open. Asked or denied in its own clause, it claims nothing.
-    for i, s in enumerate(sentences):
-        body = _plain(s)
-        claims = _status_claims(body)
-        if not claims:
-            continue
-        if kind != KIND_ANSWER:
-            strong = [m.span() for m in _STRONG_COMPLETION.finditer(body)]
-            if any(a < m.end() and m.start() < b for m in claims for a, b in strong):
-                return "ungrounded_status"
-            continue  # her own words echoed back ("done items dikh rahe hain")
-        marks = _ALIAS.findall(s)
-        line = lines[numbered[i][0]]
-        if not marks and _LIST_LEAD.match(line):
-            marks = _ALIAS.findall(line)
-        own = [by_id[a.lower()] for a in marks if a.lower() in by_id]
-        if not own:
-            return "ungrounded_status"
-        for m in claims:
-            category = _claim_category(body, m)
-            if not any(_fact_supports(f, category) for f in own) \
-                    or any(_fact_contradicts(f, category) for f in own):
-                return "ungrounded_status"
+    if status_offender(text, kind, by_id) is not None:
+        return "ungrounded_status"
 
     # Numbers come from cited facts, the scope, her question, or the count.
     carried: set[str] = set()
@@ -2017,6 +2118,14 @@ def answer(question: str, inputs: ChatInputs, history: list[dict] | None, *, unt
             )
         else:
             correction = _reask(code)
+            offender = status_offender(parsed.get("text") or "", parsed.get("kind") or "", selection.by_id) \
+                if code == "ungrounded_status" and isinstance(parsed, dict) else None
+            if offender:
+                correction += (
+                    f' The sentence was: "{_plain(offender).strip()[:200]}". Put the id of the fact that states '
+                    "that status at the end of that same sentence, or say instead what the facts do show (no "
+                    "email confirming it was found). The first sentence follows this rule too."
+                )
         conversation = conversation + [AIMessage(content=reply), HumanMessage(content=correction)]
 
     usage = tap.usage() if tap else {"input_tokens": 0, "output_tokens": 0, "calls": 0}
