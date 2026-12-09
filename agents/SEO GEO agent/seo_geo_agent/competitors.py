@@ -57,13 +57,68 @@ def rank_snapshot(brand: dict, search=None) -> dict:
                 seen_domains[d] = seen_domains.get(d, 0) + 1
         ranks[kw] = {"position": ours, "top": top[:5]}
 
+    today = date.today().isoformat()
+    suggested = [d for d, _ in sorted(seen_domains.items(), key=lambda kv: -kv[1])[:8]]
+    # The rolling doc keeps its last MAX_SNAPSHOTS for the readers that use it
+    # (shifts, profiles, the keyword lab); the permanent record is the rank
+    # day written right after it. The rolling doc goes first so a failed
+    # history write loses nothing the screen shows — and then raises.
     doc = state.load(f"ranks-{brand['id']}") or {"snapshots": []}
-    doc["snapshots"] = (doc["snapshots"] + [{"at": date.today().isoformat(), "ranks": ranks}])[-MAX_SNAPSHOTS:]
-    doc["suggested_competitors"] = [
-        d for d, _ in sorted(seen_domains.items(), key=lambda kv: -kv[1])[:8]
-    ]
+    doc["snapshots"] = (doc["snapshots"] + [{"at": today, "ranks": ranks}])[-MAX_SNAPSHOTS:]
+    doc["suggested_competitors"] = suggested
     state.save(f"ranks-{brand['id']}", doc)
+    if history_enabled():
+        from app.services import firestore_repo
+
+        firestore_repo.save_seo_rank_day(brand["id"], today, ranks, counts=rank_counts(ranks),
+                                         suggested_competitors=suggested)
     return doc
+
+
+def history_enabled() -> bool:
+    """Whether the permanent SEO history (``seo_history`` in the shared store)
+    is reachable. It lives in Firestore only: with ``SEO_OFFLINE=1`` there is
+    no history, and the readers say so (``history_store: "offline"``) and fall
+    back to the rolling ``ranks-{brand}`` / ``run-{brand}`` docs."""
+    return state.use_cloud()
+
+
+#: Default window of :func:`rank_days`, in days, today included.
+HISTORY_DEFAULT_DAYS = 90
+
+
+def rank_days(brand_id: str, start: str, end: str) -> list[dict]:
+    """``[{day, tracked, top3, top10, unranked, positions, checked_at}]`` for
+    every day in ``start..end`` (YYYY-MM-DD, inclusive) with a rank check,
+    oldest first. ``positions``: ``{keyword: position | None}``.
+
+    Read from the permanent history, topped up from the rolling
+    ``ranks-{brand}`` doc for any day the history lacks — the days before the
+    backfill seeded them, and every day in offline mode. Where the rolling doc
+    holds two checks of one day, the later wins, as it does in the history."""
+    found: dict[str, dict] = {}
+    if history_enabled():
+        from app.services import firestore_repo
+
+        for doc in firestore_repo.list_seo_rank_days(brand_id, start, end):
+            day = doc.get("day")
+            if isinstance(day, str):
+                found[day] = {"ranks": doc.get("ranks") or {}, "checked_at": doc.get("checked_at")}
+    recent: dict[str, dict] = {}
+    for snap in (state.load(f"ranks-{brand_id}") or {}).get("snapshots") or []:
+        day = snap.get("at") if isinstance(snap, dict) else None
+        if isinstance(day, str) and start <= day <= end and day not in found:
+            recent[day] = {"ranks": snap.get("ranks") or {}, "checked_at": None}
+    out = []
+    for day, entry in sorted({**recent, **found}.items()):
+        ranks = entry["ranks"] if isinstance(entry["ranks"], dict) else {}
+        out.append({
+            "day": day,
+            **rank_counts(ranks),
+            "positions": {kw: (e or {}).get("position") for kw, e in ranks.items()},
+            "checked_at": entry["checked_at"],
+        })
+    return out
 
 
 def rank_counts(ranks: dict) -> dict:

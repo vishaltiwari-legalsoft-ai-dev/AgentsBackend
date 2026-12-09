@@ -612,6 +612,14 @@ _LOCAL_LOCK = geo_store.LOCAL_LOCK
 _mutate = geo_store.mutate
 
 
+#: Days of per-day answer counts the config document keeps. Its own number, not
+#: ``geo_window.MAX_DAYS``: that one is how far a reader may look back, and it
+#: grew to a year when reads became per stored document. The counter only ever
+#: serves the brand listing's 7-day figure, and the config is read on every
+#: listing, so it stays a month.
+ANSWER_COUNT_DAYS = 30
+
+
 def _trim_counters(cfg: dict) -> dict:
     """Trailing 30 day-counters / 3 month-counters, so the config never grows."""
     if cfg.get("counters"):
@@ -626,7 +634,7 @@ def _trim_counters(cfg: dict) -> dict:
         cfg["counters_aio"] = dict(sorted(cfg["counters_aio"].items())[-3:])
     if cfg.get("answer_counts"):
         cfg["answer_counts"] = dict(
-            sorted(cfg["answer_counts"].items())[-geo_window.MAX_DAYS:]
+            sorted(cfg["answer_counts"].items())[-ANSWER_COUNT_DAYS:]
         )
     return cfg
 
@@ -1274,6 +1282,27 @@ def _parse_at(value: Any) -> dt.datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
 
 
+def last_checked_at(cfg: dict, *also: str | None) -> str | None:
+    """When the engines last answered for this brand — the "last checked 4 Nov"
+    a screen shows. ``None`` = never checked.
+
+    The newest of ``engine_last_seen`` (stamped on every step that stored a
+    usable answer, since 2026-08-19) and ``last_poll_completed_at`` (a sweep
+    that ran to the end), plus whatever a caller already holds in ``also`` —
+    the report passes its newest stored answer. NOT ``last_poll_completed_at``
+    alone: a brand whose checks were all cut short by the cron's wall clock has
+    never "completed" one, and would read as never checked over a month of
+    stored answers.
+    """
+    stamps = [
+        parsed
+        for value in (*(cfg.get("engine_last_seen") or {}).values(),
+                      cfg.get("last_poll_completed_at"), *also)
+        if (parsed := _parse_at(value)) is not None
+    ]
+    return max(stamps).isoformat(timespec="seconds") if stamps else None
+
+
 def next_due_at(cfg: dict) -> str | None:
     """When this brand's next scheduled sweep may start. ``None`` = never
     polled, so it is due immediately rather than at some invented date."""
@@ -1765,7 +1794,7 @@ def _rebuild_answer_counts(brand: dict) -> dict[str, dict[str, int]]:
     makes for the trend line, with the same stamp guarding it. One batched
     window read, then the listing is cheap forever.
     """
-    fresh = geo_window.open_window(brand, geo_window.MAX_DAYS).answer_counts()
+    fresh = geo_window.open_window(brand, ANSWER_COUNT_DAYS).answer_counts()
 
     def change(cfg: dict) -> tuple[dict, dict]:
         cfg = dict(cfg)
@@ -1833,7 +1862,7 @@ def _rescore_record(record: dict, aliases: dict[str, list[str]], own_domain: str
     return before != (mentions, cited)
 
 
-def rescan_mentions(brand: dict, days: int = geo_window.DEFAULT_DAYS) -> dict:
+def rescan_mentions(brand: dict, days: int | str = geo_window.DEFAULT_DAYS) -> dict:
     """Re-read stored answers for a competitor tracked after they were polled.
 
     Mentions are detected when an answer is stored, so adding a rival normally

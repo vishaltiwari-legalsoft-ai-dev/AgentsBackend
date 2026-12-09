@@ -176,3 +176,153 @@ def test_a_caller_with_no_id_reads_nothing_at_all(store) -> None:
 
     assert firestore_repo.list_runs_for_user("") == []
     assert s.streams == 0 and s.filters == []
+
+
+# --------------------------------------------------------------------------- #
+# list_runs_page — the keyset list (2026-12-10)
+# --------------------------------------------------------------------------- #
+# The filter is the query's, never the caller's: agent (and user, for the
+# caller's own record) go to Firestore as equality filters, the order is
+# (created_at DESC, __name__ DESC), and a page resumes strictly after its
+# cursor. There is NO unordered fallback: a missing index is raised, so the
+# route can answer 503 with a code instead of a partial or empty list.
+
+
+class PageQuery:
+    """A query that records its shape and serves the rows a real index would."""
+
+    def __init__(self, db: "PageDB", spec: dict | None = None) -> None:
+        self.db = db
+        self.spec = spec or {"filters": [], "orders": [], "after": None,
+                             "select": None, "limit": None}
+
+    def _with(self, **change: Any) -> "PageQuery":
+        return PageQuery(self.db, {**self.spec, **change})
+
+    def where(self, filter: Any = None) -> "PageQuery":  # noqa: A002
+        return self._with(filters=[*self.spec["filters"], (filter.field, filter.op, filter.value)])
+
+    def order_by(self, field: str, direction: Any = None) -> "PageQuery":
+        return self._with(orders=[*self.spec["orders"], (field, direction)])
+
+    def start_after(self, values: dict) -> "PageQuery":
+        return self._with(after=dict(values))
+
+    def select(self, fields: list[str]) -> "PageQuery":
+        return self._with(select=list(fields))
+
+    def limit(self, n: int) -> "PageQuery":
+        return self._with(limit=n)
+
+    def stream(self, timeout: Any = None):
+        self.db.asked.append(dict(self.spec, timeout=timeout))
+        if self.db.fail:
+            raise self.db.fail.pop(0)
+        rows = [r for r in self.db.rows
+                if all(r.get(f) == v for f, op, v in self.spec["filters"] if op == "==")]
+        rows.sort(key=lambda r: (r["created_at"], r["id"]), reverse=True)
+        if self.spec["after"]:
+            key = (self.spec["after"]["created_at"], self.spec["after"]["__name__"])
+            rows = [r for r in rows if (r["created_at"], r["id"]) < key]
+        return [FakeDoc(r) for r in rows[: self.spec["limit"]]]
+
+
+class PageDB:
+    def __init__(self, rows: list[dict]) -> None:
+        self.rows = rows
+        self.asked: list[dict] = []
+        self.fail: list[BaseException] = []
+
+    def collection(self, name: str) -> PageQuery:
+        assert name == "runs"
+        return PageQuery(self)
+
+
+@pytest.fixture()
+def page_db(monkeypatch):
+    def _install(rows: list[dict]) -> PageDB:
+        db = PageDB(rows)
+        monkeypatch.setattr(firestore_repo, "_db", lambda: db)
+        return db
+
+    monkeypatch.setattr(firestore_repo.firestore, "FieldFilter", Filter)
+    return _install
+
+
+def _run(i: int, user: str, agent: str, when: str) -> dict:
+    return {"id": f"r{i:03d}", "user_id": user, "agent_id": agent, "created_at": when,
+            "session_id": "s-secret", "usage": {"tokens": 9}}
+
+
+def test_a_page_filters_user_and_agent_in_the_query(page_db) -> None:
+    db = page_db([_run(1, "u1", "a10", "2026-11-01"), _run(2, "u1", "a6", "2026-12-01"),
+                  _run(3, "u2", "a10", "2026-11-02")])
+
+    rows, more = firestore_repo.list_runs_page(user_id="u1", agent_id="a10", size=10)
+
+    assert [r["id"] for r in rows] == ["r001"] and more is False
+    spec = db.asked[0]
+    assert spec["filters"] == [("user_id", "==", "u1"), ("agent_id", "==", "a10")]
+    assert [f for f, _ in spec["orders"]] == ["created_at", "__name__"]
+    assert spec["limit"] == 11, "asks one past the page to learn whether another exists"
+    assert spec["timeout"] == firestore_repo._RUNS_READ_TIMEOUT_S
+    # projected: a row's session id and model usage never leave Firestore
+    assert "session_id" not in spec["select"] and "usage" not in spec["select"]
+
+
+def test_the_team_page_has_no_user_filter_at_all(page_db) -> None:
+    db = page_db([_run(1, "cron", "a10", "2026-11-01"), _run(2, "u2", "a10", "2026-11-02")])
+
+    rows, _ = firestore_repo.list_runs_page(user_id=None, agent_id="a10", size=10)
+
+    assert [r["id"] for r in rows] == ["r002", "r001"]
+    assert db.asked[0]["filters"] == [("agent_id", "==", "a10")]
+
+
+def test_pages_resume_after_their_cursor_with_nothing_repeated_or_skipped(page_db) -> None:
+    page_db([_run(i, "u1", "a10", f"2026-11-{i:02d}") for i in range(1, 8)])
+
+    seen: list[str] = []
+    after = None
+    while True:
+        rows, more = firestore_repo.list_runs_page(user_id="u1", agent_id="a10", size=3, after=after)
+        seen += [r["id"] for r in rows]
+        if not more:
+            break
+        cursor = firestore_repo.encode_runs_cursor(rows[-1]["created_at"], rows[-1]["id"])
+        after = firestore_repo.decode_runs_cursor(cursor)
+
+    assert seen == [f"r{i:03d}" for i in range(7, 0, -1)]
+
+
+def test_a_missing_index_is_raised_never_answered_with_an_empty_page(page_db) -> None:
+    db = page_db([_run(1, "u1", "a10", "2026-11-01")])
+    db.fail = [gexc.FailedPrecondition("The query requires an index. You can create it here: https://x")]
+
+    with pytest.raises(firestore_repo.RunsIndexMissing) as raised:
+        firestore_repo.list_runs_page(user_id="u1", agent_id="a10", size=5)
+
+    assert raised.value.needed == "runs (user_id ASC, agent_id ASC, created_at DESC)"
+    assert len(db.asked) == 1, "no unordered fallback read behind the refusal"
+
+
+def test_a_cold_channel_timeout_is_retried_once_and_a_second_failure_is_none(page_db) -> None:
+    db = page_db([_run(1, "u1", "a10", "2026-11-01")])
+    db.fail = [gexc.DeadlineExceeded("cold")]
+    rows, _ = firestore_repo.list_runs_page(user_id="u1", agent_id="a10", size=5)
+    assert [r["id"] for r in rows] == ["r001"] and len(db.asked) == 2
+
+    db.fail = [gexc.DeadlineExceeded("cold"), gexc.DeadlineExceeded("still")]
+    assert firestore_repo.list_runs_page(user_id="u1", agent_id="a10", size=5) is None
+
+
+def test_a_page_for_an_empty_user_id_reads_nothing(page_db) -> None:
+    db = page_db([_run(1, "u1", "a10", "2026-11-01")])
+    assert firestore_repo.list_runs_page(user_id="", agent_id="a10", size=5) == ([], False)
+    assert db.asked == []
+
+
+@pytest.mark.parametrize("bad", ["", "not-base64!!", "WyJhIl0", "WzEsIDJd"])
+def test_a_cursor_this_module_did_not_mint_is_refused(bad) -> None:
+    with pytest.raises(ValueError):
+        firestore_repo.decode_runs_cursor(bad)

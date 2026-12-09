@@ -321,6 +321,103 @@ def test_a_note_that_is_not_a_model_outage_leaves_the_run_ok(monkeypatch):
     assert (run["status"], run["degraded_reasons"]) == (insights.RUN_OK, [])
 
 
+# --------------------------- permanent run history ---------------------------
+
+def _stored_runs(db, brand_id):
+    return {p[-1]: d for p, d in db.docs.items() if p[:3] == ("seo_history", brand_id, "runs")}
+
+
+def test_every_run_is_appended_to_the_history_and_the_live_doc_names_it(seo_history):
+    brand = insights.list_brands()[0]
+    first = insights.run_brand(brand, trigger="cron", today=date(2026, 12, 8))
+    second = insights.run_brand(brand, trigger="manual:t@x.com", today=date(2026, 12, 8))
+    stored = _stored_runs(seo_history, brand["id"])
+    assert set(stored) == {first["run_id"], second["run_id"]}  # appended, not overwritten
+    record = stored[first["run_id"]]
+    assert record["brand_id"] == brand["id"] and record["day"] == "2026-12-08"
+    assert record["trigger"] == "cron" and record["source"] == "live" and record["recorded_at"]
+    assert record["todo_count"] == len(first["todos"]) and record["summary"] == first["summary"]
+    assert state.load(f"run-{brand['id']}")["run_id"] == second["run_id"]
+
+
+def test_offline_a_run_carries_no_history_id_and_touches_no_store():
+    brand = insights.list_brands()[0]
+    run = insights.run_brand(brand, trigger="test", today=date(2026, 12, 8))
+    assert "run_id" not in run
+
+
+def test_a_failed_run_record_is_loud_after_the_live_run_is_saved(seo_history, monkeypatch):
+    from app.services import firestore_repo
+
+    def boom(*a, **k):
+        raise RuntimeError("firestore down")
+
+    monkeypatch.setattr(firestore_repo, "record_seo_run", boom)
+    brand = insights.list_brands()[0]
+    with pytest.raises(RuntimeError, match="firestore down"):
+        insights.run_brand(brand, trigger="cron", today=date(2026, 12, 8))
+    assert insights.latest_run(brand["id"])["at"] == "2026-12-08"
+
+
+def test_run_history_lists_newest_first_without_doubling_the_latest_run(seo_history):
+    brand = insights.list_brands()[0]
+    for day in (date(2026, 12, 6), date(2026, 12, 7), date(2026, 12, 8)):
+        insights.run_brand(brand, trigger="cron", today=day)
+    runs, truncated = insights.run_history(brand["id"], "2026-12-01", "2026-12-10")
+    assert [r["day"] for r in runs] == ["2026-12-08", "2026-12-07", "2026-12-06"]
+    assert truncated is False and all(r["source"] == "live" for r in runs)
+    assert set(runs[0]) == {"run_id", "day", "recorded_at", "source", "trigger", "status",
+                            "degraded_reasons", "degraded", "summary", "insights", "todo_count",
+                            "todos_not_shown", "gsc_rows"}
+    assert "todos" not in runs[0] and "topics" not in runs[0]  # a list, not the full runs
+    runs, truncated = insights.run_history(brand["id"], "2026-12-01", "2026-12-10", limit=2)
+    assert [r["day"] for r in runs] == ["2026-12-08", "2026-12-07"] and truncated is True
+
+
+def test_a_latest_run_from_before_the_history_is_listed_once(seo_history):
+    """``run-{brand}`` written before this change has no ``run_id``: it is
+    listed (source "latest") until a history record of its day exists."""
+    from app.services import firestore_repo
+
+    brand_id = insights.list_brands()[0]["id"]
+    legacy = {"brand_id": brand_id, "at": "2026-12-08", "trigger": "cron", "summary": {"tracked": 3},
+              "todos": [{"id": "t1"}], "insights": ["x"]}
+    state.save(f"run-{brand_id}", legacy)
+    runs, _ = insights.run_history(brand_id, "2026-12-01", "2026-12-10")
+    assert [(r["day"], r["source"], r["todo_count"], r["status"]) for r in runs] == [
+        ("2026-12-08", "latest", 1, insights.RUN_OK)]
+    firestore_repo.create_seo_run(firestore_repo.seo_run_doc(
+        brand_id, legacy, run_id="20261208-backfill-prod", recorded_at=None, source="backfill"))
+    runs, _ = insights.run_history(brand_id, "2026-12-01", "2026-12-10")
+    assert [(r["run_id"], r["source"]) for r in runs] == [("20261208-backfill-prod", "backfill")]
+
+
+def test_a_run_from_before_status_existed_is_judged_by_its_own_notes(seo_history):
+    """The restored 11-29 runs carry no ``status``; they ran during the model
+    outage, so a missing status must not read as "ok"."""
+    from app.services import firestore_repo
+
+    outage = {"at": "2026-11-29", "trigger": "cron",
+              "degraded": ["New-topic ideation skipped: LLM unavailable: Error code: 402"]}
+    quiet = {"at": "2026-11-28", "trigger": "cron", "degraded": ["Search Console: not connected"]}
+    for run, run_id in ((outage, "20261129-backfill-r"), (quiet, "20261128-backfill-r")):
+        firestore_repo.create_seo_run(firestore_repo.seo_run_doc(
+            "legalsoft", run, run_id=run_id, recorded_at=None, source="backfill:r"))
+    runs, _ = insights.run_history("legalsoft", "2026-11-01", "2026-11-30")
+    assert [(r["day"], r["status"], r["degraded_reasons"]) for r in runs] == [
+        ("2026-11-29", insights.RUN_DEGRADED, [insights.RUN_REASON_MODEL_UNAVAILABLE]),
+        ("2026-11-28", insights.RUN_OK, []),
+    ]
+
+
+def test_run_history_offline_is_the_latest_run_alone():
+    brand = insights.list_brands()[0]
+    insights.run_brand(brand, trigger="test", today=date(2026, 12, 8))
+    runs, truncated = insights.run_history(brand["id"], "2026-12-01", "2026-12-10")
+    assert [(r["day"], r["source"]) for r in runs] == [("2026-12-08", "latest")] and not truncated
+    assert insights.run_history(brand["id"], "2026-11-01", "2026-11-30") == ([], False)
+
+
 def test_todo_status_survives_rerun(monkeypatch):
     brand = insights.list_brands()[0]
     monkeypatch.setattr(insights, "gsc_fetch", lambda prop, s, e, service=None: [row()])

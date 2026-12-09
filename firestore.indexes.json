@@ -19,6 +19,13 @@
     "(reads are by doc id).",
     "The inbox_triage_routes 'routes' override and the TTL on its 'expire_at'",
     "(2026-12-08) are NOT YET APPLIED anywhere; both recommended, not required.",
+    "The two runs composites for the keyset list (user_id, agent_id, created_at",
+    "DESC) and (agent_id, created_at DESC), recorded 2026-12-10, are NOT YET",
+    "BUILT anywhere and are REQUIRED before that backend ships: without them",
+    "GET /api/runs?agent= and GET /api/runs/team?agent= answer 503",
+    "runs_index_missing. Build in BOTH databases and wait for READY first.",
+    "The GEO whole-history read (geo_store.scan, id ranges on seo_geo) needs",
+    "no index: it runs on the built-in document-id index.",
     "Applying a new index stays a deliberate, separate step:",
     "    firebase deploy --only firestore:indexes --project <project>",
     "or, per index, `gcloud firestore indexes composite create ...` against the",
@@ -59,6 +66,25 @@
       "queryScope": "COLLECTION",
       "fields": [
         { "fieldPath": "user_id", "order": "ASCENDING" },
+        { "fieldPath": "created_at", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "_why": "BUILT 2026-12-10: READY on agentos-staging and lsbrandkit before this code deployed. firestore_repo.list_runs_page for GET /api/runs?agent=<id> (the caller's own record, one agent): where(user_id ==) + where(agent_id ==) + order_by(created_at DESC, __name__ DESC) + start_after + limit. No fallback on purpose: until it is READY that request answers 503 code runs_index_missing, never a partial or empty list. __name__ DESC is implicit (same direction as the last field).",
+      "collectionGroup": "runs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "user_id", "order": "ASCENDING" },
+        { "fieldPath": "agent_id", "order": "ASCENDING" },
+        { "fieldPath": "created_at", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "_why": "BUILT 2026-12-10: READY on agentos-staging and lsbrandkit before this code deployed. firestore_repo.list_runs_page for GET /api/runs/team?agent=<id> (admin team view: every user's rows for one agent, cron included): where(agent_id ==) + order_by(created_at DESC, __name__ DESC) + start_after + limit. No fallback: until READY it answers 503 code runs_index_missing. team with agent=all needs no composite (created_at single-field, automatic).",
+      "collectionGroup": "runs",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "agent_id", "order": "ASCENDING" },
         { "fieldPath": "created_at", "order": "DESCENDING" }
       ]
     },

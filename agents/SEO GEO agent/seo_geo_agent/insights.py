@@ -737,8 +737,83 @@ def run_brand(brand: dict, trigger: str, today: date | None = None) -> dict:
         # both failed, because the empty summary defaults to that mode.
         "gsc_rows": len(rows),
     }
+    history = competitors.history_enabled()
+    if history:
+        from app.services import firestore_repo
+
+        # The live doc carries the id of its history record, so a reader can
+        # tell whether the latest run is already in the history.
+        run["run_id"] = firestore_repo.new_seo_run_id()
     state.save(f"run-{brand['id']}", run)
+    if history:
+        # Every run is kept (cron and manual); a failed write raises — the run
+        # above is saved, but a run that silently left no history is the
+        # defect this record exists to end.
+        firestore_repo.record_seo_run(brand["id"], run)
     return run
+
+
+def run_history(brand_id: str, start: str, end: str,
+                limit: int | None = None) -> tuple[list[dict], bool]:
+    """``(runs, truncated)``: the brand's runs with ``start <= day <= end``,
+    newest first, each projected to the list fields (summary, insights, status,
+    counts — not the to-dos and topics themselves). ``truncated``: the window
+    held more than the list returns.
+
+    Read from the permanent history; the live ``run-{brand}`` doc is added when
+    it is in the window and not in the history yet (a run from before the
+    history existed, or every run in offline mode)."""
+    from app.services import firestore_repo
+
+    cap = min(limit or firestore_repo.SEO_RUN_LIST_LIMIT, firestore_repo.SEO_RUN_LIST_LIMIT)
+    runs: list[dict] = []
+    if competitors.history_enabled():
+        # one more than the cap, to know whether the window held more
+        runs = firestore_repo.list_seo_runs(brand_id, start, end, limit=cap + 1)
+    latest = state.load(f"run-{brand_id}")
+    day = (latest or {}).get("at")
+    if isinstance(day, str) and start <= day <= end:
+        in_history = (any(r.get("run_id") == latest["run_id"] for r in runs) if latest.get("run_id")
+                      else any(r.get("day") == day for r in runs))
+        if not in_history:
+            runs.append({
+                **{k: latest.get(k) for k in firestore_repo.SEO_RUN_LIST_FIELDS},
+                "brand_id": brand_id, "day": day, "source": "latest",
+                "todo_count": len(latest.get("todos") or []),
+            })
+    runs.sort(key=lambda r: (str(r.get("day") or ""), str(r.get("recorded_at") or "")), reverse=True)
+    out = [_run_list_entry(r) for r in runs[:cap]]
+    return out, len(runs) > cap
+
+
+def _run_list_entry(row: dict) -> dict:
+    """One run as the history list serves it — every field read with a default,
+    since records from before a field existed (or a backfilled one) lack it.
+
+    A run stored before ``status`` existed gets the status ``run_brand`` would
+    have given it, from its own notes: the 11-29 runs ran during the model
+    outage, and defaulting them to "ok" is the mislabel ``status`` was added
+    to end."""
+    notes = [n for n in row.get("degraded") or [] if isinstance(n, str)]
+    reasons = row.get("degraded_reasons")
+    if reasons is None:
+        reasons = [RUN_REASON_MODEL_UNAVAILABLE] if model_unavailable(notes) else []
+    status = row.get("status") or (RUN_DEGRADED if reasons else RUN_OK)
+    return {
+        "run_id": row.get("run_id"),
+        "day": row.get("day"),
+        "recorded_at": row.get("recorded_at"),
+        "source": row.get("source") or "live",
+        "trigger": row.get("trigger"),
+        "status": status,
+        "degraded_reasons": list(reasons),
+        "degraded": [plain_note(n, log=False) for n in notes],
+        "summary": row.get("summary") or {},
+        "insights": list(row.get("insights") or []),
+        "todo_count": int(row.get("todo_count") or 0),
+        "todos_not_shown": int(row.get("todos_not_shown") or 0),
+        "gsc_rows": row.get("gsc_rows"),
+    }
 
 
 def _competitor_domains(brand: dict) -> list[str]:

@@ -77,6 +77,23 @@ def test_the_composites_the_code_requires_today_are_recorded(spec):
     assert pr["fields"][1].get("order") == "DESCENDING"
 
 
+def test_the_runs_keyset_pages_have_their_composites_recorded(spec):
+    """``firestore_repo.list_runs_page`` filters by agent IN the query and has
+    no unordered fallback, so its two composites must exist before it ships —
+    and the shapes here must be the shapes the code builds."""
+    assert _has(spec, "runs", "user_id", "agent_id", "created_at"), (
+        "GET /api/runs?agent= needs (user_id, agent_id, created_at DESC)")
+    assert _has(spec, "runs", "agent_id", "created_at"), (
+        "GET /api/runs/team?agent= needs (agent_id, created_at DESC)")
+    for index in spec["indexes"]:
+        if index["collectionGroup"] == "runs" and index["fields"][-1]["fieldPath"] == "created_at":
+            assert index["fields"][-1]["order"] == "DESCENDING", index
+    src = (BACKEND / "app" / "services" / "firestore_repo.py").read_text(encoding="utf-8")
+    page = src.split("def list_runs_page")[1].split("\ndef ")[0]
+    assert 'FieldFilter("agent_id", "=="' in page and 'FieldFilter("user_id", "=="' in page
+    assert '.order_by("created_at", direction=firestore.Query.DESCENDING)' in page
+
+
 def test_the_mr_read_path_queries_stayed_index_free():
     """The MR cost fix used equality-only filters on purpose, so it needed no
     index build to ship. If an ``order_by`` or a ``limit`` appears in those

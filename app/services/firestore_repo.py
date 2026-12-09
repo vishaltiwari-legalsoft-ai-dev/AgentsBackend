@@ -9,6 +9,7 @@ Collections:
 - brand_cards          PR Writer (a13) brand cards, keyed by the seo_geo brand id
 - pr_runs              PR Writer runs (+ versions / events / steps subcollections)
 - creative_runs        Creative Agent runs — only the generation claim is here
+- seo_history          SEO Analyst (a2) permanent history: rank_days + runs per brand
 
 The client is created lazily so the server can boot before GCP is configured.
 """
@@ -1760,6 +1761,145 @@ def list_runs_for_user(user_id: str, limit: int = 200) -> list[dict[str, Any]] |
     return rows[:limit]
 
 
+# --- keyset pages: the filter in the query, never read-500-then-filter ------
+# ``list_runs_for_user`` reads a caller's newest rows and the router used to
+# filter THAT by agent. Cron files ~220 rows a day, so a 500-row window held
+# about two days of anybody's activity, and an agent the caller used last month
+# simply had no rows on the page. A page here asks Firestore for exactly the
+# rows that match — by user, by agent, both or neither — newest first, and
+# resumes from an opaque cursor.
+#
+# Index map (all in ``firestore.indexes.json``; ``__name__`` DESC is implicit):
+#   user_id ==            + created_at DESC   (user_id, created_at DESC)  READY
+#   user_id == agent_id == + created_at DESC  (user_id, agent_id, created_at DESC)
+#   agent_id ==           + created_at DESC   (agent_id, created_at DESC)
+#   (no filter)           + created_at DESC   single-field, automatic
+#
+# Unlike ``list_runs_for_user`` there is NO unordered fallback. A missing index
+# raises :class:`RunsIndexMissing` and the route answers 503 with a stable code:
+# an unordered read capped at N rows is exactly the partial-window answer this
+# exists to retire, and a silent empty list would read as "never ran".
+
+#: Most rows one page may request. The router asks for ``limit + 1`` to learn
+#: whether another page exists, so this bounds a request's reads.
+RUNS_PAGE_MAX = 501
+
+#: The fields a run row needs to be listed (``runs._shape``) — projected so a
+#: page does not ship each row's usage block, session id and timezone.
+RUN_LIST_FIELDS: tuple[str, ...] = (
+    "id", "run_id", "user_id", "user", "agent_id", "agent_name", "brand", "brand_id",
+    "action", "task", "run_summary", "creative_summary", "status", "run_status",
+    "created_at", "updated_at", "day", "date", "assets",
+)
+
+#: A ``runs`` doc id as a cursor may carry it. Ids come from several writers
+#: (trail event ids, staged GD/Blog run ids), so this is Firestore's own rule —
+#: one path segment — rather than any one writer's alphabet.
+_RUN_CURSOR_ID_RE = re.compile(r"^[^/]{1,512}$")
+
+
+class RunsIndexMissing(RuntimeError):
+    """Firestore refused an ordered ``runs`` page because the composite index
+    it needs is not built yet (or is still building). ``needed`` names it."""
+
+    def __init__(self, needed: str) -> None:
+        super().__init__(f"runs: composite index missing: {needed}")
+        self.needed = needed
+
+
+def runs_index_needed(*, by_user: bool, by_agent: bool) -> str:
+    """The composite a page shaped like this needs, in words an operator can
+    paste into ``gcloud firestore indexes composite create``."""
+    if by_user and by_agent:
+        return "runs (user_id ASC, agent_id ASC, created_at DESC)"
+    if by_agent:
+        return "runs (agent_id ASC, created_at DESC)"
+    if by_user:
+        return "runs (user_id ASC, created_at DESC)"
+    return "runs (created_at DESC) single-field (automatic)"
+
+
+def encode_runs_cursor(created_at: str, run_id: str) -> str:
+    raw = json.dumps([str(created_at or ""), str(run_id or "")])
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def decode_runs_cursor(cursor: str) -> tuple[str, str]:
+    """``(created_at, doc id)`` from an opaque page cursor. ``ValueError`` when
+    it is not one this module minted — the route answers 422."""
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode("utf-8")
+        created_at, run_id = json.loads(raw)
+    except Exception as exc:
+        raise ValueError("bad cursor") from exc
+    if (not isinstance(created_at, str) or not isinstance(run_id, str)
+            or not _RUN_CURSOR_ID_RE.match(run_id) or len(created_at) > 64):
+        raise ValueError("bad cursor")
+    return created_at, run_id
+
+
+def _is_missing_index(exc: BaseException) -> bool:
+    return isinstance(exc, gexc.FailedPrecondition) and "index" in str(exc).lower()
+
+
+def list_runs_page(
+    *,
+    user_id: str | None,
+    agent_id: str | None,
+    size: int,
+    after: tuple[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], bool] | None:
+    """Up to ``size`` ``runs`` rows, newest first, filtered IN THE QUERY.
+
+    ``user_id=None`` reads every user's rows (``cron`` included) — the admin
+    team view; the caller decides who may ask for that. ``agent_id=None`` reads
+    every agent. ``after`` is a decoded cursor: the page resumes strictly after
+    that ``(created_at, doc id)``.
+
+    Returns ``(rows, more)`` — ``more`` is whether at least one further row
+    exists. ``None`` means the read failed. Raises :class:`RunsIndexMissing`
+    when Firestore refuses the ordering for want of its index. Cost: ``size +
+    1`` document reads, one round trip (one retry on a cold-channel timeout).
+    """
+    size = max(1, min(int(size), RUNS_PAGE_MAX - 1))
+    if user_id is not None and not user_id:
+        return [], False
+    doc_id = "__name__"  # FieldPath.document_id(); a str cursor value becomes a doc reference
+
+    def _query():
+        query = _db().collection("runs")
+        if user_id is not None:
+            query = query.where(filter=firestore.FieldFilter("user_id", "==", user_id))
+        if agent_id is not None:
+            query = query.where(filter=firestore.FieldFilter("agent_id", "==", agent_id))
+        query = (query.order_by("created_at", direction=firestore.Query.DESCENDING)
+                 .order_by(doc_id, direction=firestore.Query.DESCENDING))
+        if after:
+            query = query.start_after({"created_at": after[0], doc_id: after[1]})
+        return query.select(list(RUN_LIST_FIELDS)).limit(size + 1)
+
+    for attempt in (1, 2):
+        try:
+            rows = [(doc.to_dict() or {}) | {"id": doc.id}
+                    for doc in _query().stream(timeout=_RUNS_READ_TIMEOUT_S)]
+            return rows[:size], len(rows) > size
+        except Exception as exc:  # noqa: BLE001 — classified below
+            if _is_missing_index(exc):
+                needed = runs_index_needed(by_user=user_id is not None,
+                                           by_agent=agent_id is not None)
+                # The exception text carries the console's one-click link
+                # (project id included): it goes to the log, never to a client.
+                logger.error("runs: page refused for want of the composite index %s — "
+                             "build it (firestore.indexes.json): %s", needed, exc)
+                raise RunsIndexMissing(needed) from exc
+            if attempt == 1 and _is_transient_read_failure(exc):
+                logger.warning("runs: a page read timed out on a cold channel; retrying once")
+                continue
+            logger.warning("could not read a runs page", exc_info=True)
+            return None
+    return None  # pragma: no cover — the loop always returns
+
+
 # --------------------------------------------------------------------------- #
 # Admin database viewer (read-only inspection of raw collections)
 # --------------------------------------------------------------------------- #
@@ -1952,6 +2092,213 @@ def delete_gsc_grant(brand_id: str) -> None:
     batch.delete(_db().collection(SEO_GSC_GRANTS).document(brand_id))
     batch.delete(_legacy_gsc_ref(brand_id))
     batch.commit(timeout=_GSC_GRANTS_TIMEOUT_S)
+
+
+# --------------------------------------------------------------------------- #
+# SEO Analyst (a2) — permanent rank + run history
+# --------------------------------------------------------------------------- #
+# ``seo_geo/ranks-{brand}`` keeps the last 12 rank snapshots and
+# ``seo_geo/run-{brand}`` only the latest run, by design since 2026-07-22, so
+# every sweep threw a day of history away. This is the permanent record beside
+# them; both legacy docs stay as they are for their current readers.
+#
+#   seo_history/{brand_id}/rank_days/{YYYY-MM-DD}   one per brand per day
+#   seo_history/{brand_id}/runs/{run_id}            one per run (cron or manual)
+#
+# Tenancy: the seo_geo brand id — the key every ``seo_geo`` doc uses
+# (WORKSPACE_SHARED in the route ledger) — is the parent document's id AND a
+# field on every record, and every function here takes it first. There is no
+# way to name a history record without naming its brand. The parent
+# ``seo_history/{brand_id}`` is never written; it exists only as a path.
+#
+# A rank day holds the LAST check of that day: a manual "track now" after the
+# night sweep replaces that day's figures, it does not add a second row. A run
+# record is written once, as the run produced it, and never edited — later
+# re-folds of the Fix list (``insights.fold_site_review``) change the live
+# ``run-{brand}`` doc only.
+#
+# Retention: kept indefinitely, no TTL. A rank day is ~2 KB and a run ~6-25 KB;
+# at 12 brands and one sweep a night that is ~10 MB of rank days and ~70 MB of
+# runs a year — cents a month — and the history is what the insights are built
+# on. Revisit if the collection passes 1 GB.
+#
+# Indexes: none beyond Firestore's automatic single-field ones. Each read is
+# a range on ``day`` inside ONE brand's subcollection, ordered by ``day``.
+
+SEO_HISTORY = "seo_history"
+SEO_RANK_DAYS = "rank_days"
+SEO_RUNS = "runs"
+SEO_HISTORY_SCHEMA = 1
+#: Widest window one read may ask for (a year, leap-day inclusive).
+SEO_HISTORY_MAX_DAYS = 366
+#: Most run records one list returns, newest first.
+SEO_RUN_LIST_LIMIT = 100
+#: Fields a run list projects — the full run (to-dos, topics, GA) stays on the
+#: record and is not shipped for a list.
+SEO_RUN_LIST_FIELDS = (
+    "run_id", "brand_id", "day", "recorded_at", "source", "trigger", "status",
+    "degraded_reasons", "degraded", "summary", "insights", "todo_count",
+    "todos_not_shown", "gsc_rows",
+)
+_SEO_HISTORY_TIMEOUT_S = 15.0
+_SEO_BRAND_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,99}$")
+_SEO_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_SEO_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+
+
+def _seo_brand(brand_id: Any) -> str:
+    if not isinstance(brand_id, str) or not _SEO_BRAND_ID_RE.fullmatch(brand_id):
+        raise ValueError(f"not an SEO brand id: {brand_id!r}")
+    return brand_id
+
+
+def _seo_day(day: Any) -> str:
+    if not isinstance(day, str) or not _SEO_DAY_RE.fullmatch(day):
+        raise ValueError(f"not a YYYY-MM-DD day: {day!r}")
+    datetime.strptime(day, "%Y-%m-%d")  # a real calendar date, not 2026-13-40
+    return day
+
+
+def _seo_history_col(brand_id: str, sub: str, db: Any = None):
+    return ((db or _db()).collection(SEO_HISTORY).document(_seo_brand(brand_id))
+            .collection(sub))
+
+
+def seo_rank_day_doc(brand_id: str, day: str, ranks: dict[str, Any], *,
+                     counts: dict[str, Any], suggested_competitors: list[str] | None = None,
+                     checked_at: str | None = None, source: str = "live") -> dict[str, Any]:
+    """The stored shape of one rank day — the one definition the live writer
+    and the backfill share. ``ranks``: ``{keyword: {position, top}}`` as a
+    rank snapshot takes it; ``counts``: its ``{tracked, top3, top10, unranked}``."""
+    doc = {
+        "brand_id": _seo_brand(brand_id),
+        "day": _seo_day(day),
+        "ranks": ranks or {},
+        "counts": counts or {},
+        "suggested_competitors": list(suggested_competitors or []),
+        "checked_at": checked_at,
+        "source": source,
+        "schema": SEO_HISTORY_SCHEMA,
+    }
+    # same JSON round-trip the seo_geo docs get: no dates/sets/dataclasses
+    return json.loads(json.dumps(doc, default=str))
+
+
+def save_seo_rank_day(brand_id: str, day: str, ranks: dict[str, Any], *,
+                      counts: dict[str, Any], suggested_competitors: list[str] | None = None) -> dict[str, Any]:
+    """Record today's check as ``day``'s figures — replacing an earlier check
+    of the same day (last check of the day wins). Returns the stored doc."""
+    doc = seo_rank_day_doc(brand_id, day, ranks, counts=counts,
+                           suggested_competitors=suggested_competitors, checked_at=_now())
+    _seo_history_col(brand_id, SEO_RANK_DAYS).document(doc["day"]).set(
+        doc, timeout=_SEO_HISTORY_TIMEOUT_S)
+    return doc
+
+
+def create_seo_rank_day(doc: dict[str, Any], *, db: Any = None) -> bool:
+    """Write ``doc`` (from :func:`seo_rank_day_doc`) only if that day has no
+    record yet. True when written, False when the day already existed — an
+    existing day is never touched. ``db``: another database's client (the
+    backfill writes to the database it is told to)."""
+    ref = _seo_history_col(doc["brand_id"], SEO_RANK_DAYS, db).document(_seo_day(doc["day"]))
+    try:
+        ref.create(doc, timeout=_SEO_HISTORY_TIMEOUT_S)
+    except gexc.AlreadyExists:
+        return False
+    return True
+
+
+def new_seo_run_id(recorded_at: datetime | None = None) -> str:
+    """Sortable and unique: ``20261208T033012Z-1a2b3c``."""
+    moment = (recorded_at or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    return f"{moment:%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:6]}"
+
+
+def seo_run_doc(brand_id: str, run: dict[str, Any], *, run_id: str,
+                recorded_at: str | None, source: str = "live") -> dict[str, Any]:
+    """The stored shape of one run: the run as ``insights.run_brand`` saved it,
+    plus its id, day, when it was recorded, and ``todo_count`` for lists."""
+    if not isinstance(run_id, str) or not _SEO_RUN_ID_RE.fullmatch(run_id):
+        raise ValueError(f"not an SEO run id: {run_id!r}")
+    doc = {
+        **(run or {}),
+        "run_id": run_id,
+        "brand_id": _seo_brand(brand_id),
+        "day": _seo_day(str((run or {}).get("at") or "")),
+        "recorded_at": recorded_at,
+        "todo_count": len((run or {}).get("todos") or []),
+        "source": source,
+        "schema": SEO_HISTORY_SCHEMA,
+    }
+    return json.loads(json.dumps(doc, default=str))
+
+
+def create_seo_run(doc: dict[str, Any], *, db: Any = None) -> bool:
+    """Write one run record (from :func:`seo_run_doc`) if its id is new. True
+    when written, False when that id already exists — never overwritten."""
+    ref = _seo_history_col(doc["brand_id"], SEO_RUNS, db).document(doc["run_id"])
+    try:
+        ref.create(doc, timeout=_SEO_HISTORY_TIMEOUT_S)
+    except gexc.AlreadyExists:
+        return False
+    return True
+
+
+def record_seo_run(brand_id: str, run: dict[str, Any]) -> str:
+    """Append ``run`` to the brand's run history; returns its ``run_id``.
+
+    The id is ``run["run_id"]`` when the run already carries one (the live
+    ``run-{brand}`` doc is saved with it, so a reader can tell whether the
+    latest run is in history), else a fresh one."""
+    now = datetime.now(timezone.utc)
+    run_id = run.get("run_id") or new_seo_run_id(now)
+    if not create_seo_run(seo_run_doc(brand_id, run, run_id=run_id, recorded_at=now.isoformat())):
+        raise RuntimeError(f"SEO run {run_id} for {brand_id} is already recorded")
+    return run_id
+
+
+def seo_history_window(start: str, end: str) -> tuple[str, str]:
+    """``(start, end)`` checked: real YYYY-MM-DD days, in order, at most
+    :data:`SEO_HISTORY_MAX_DAYS` apart (inclusive). Raises ``ValueError``."""
+    start, end = _seo_day(start), _seo_day(end)
+    if start > end:
+        raise ValueError(f"window starts after it ends: {start} > {end}")
+    span = (datetime.strptime(end, "%Y-%m-%d") - datetime.strptime(start, "%Y-%m-%d")).days + 1
+    if span > SEO_HISTORY_MAX_DAYS:
+        raise ValueError(f"window is {span} days; at most {SEO_HISTORY_MAX_DAYS}")
+    return start, end
+
+
+def list_seo_rank_days(brand_id: str, start: str, end: str, *, db: Any = None) -> list[dict[str, Any]]:
+    """Every stored rank day of the brand with ``start <= day <= end``, oldest
+    first. One read per day returned (one when there are none)."""
+    start, end = seo_history_window(start, end)
+    query = (_seo_history_col(brand_id, SEO_RANK_DAYS, db)
+             .where(filter=firestore.FieldFilter("day", ">=", start))
+             .where(filter=firestore.FieldFilter("day", "<=", end))
+             .order_by("day"))
+    rows = [snap.to_dict() or {} for snap in query.stream(timeout=_SEO_HISTORY_TIMEOUT_S)]
+    return [r for r in rows if r.get("brand_id") == brand_id]
+
+
+def list_seo_runs(brand_id: str, start: str, end: str, *, limit: int = SEO_RUN_LIST_LIMIT,
+                  db: Any = None) -> list[dict[str, Any]]:
+    """The brand's run records with ``start <= day <= end``, newest first, at
+    most ``limit``, projected to :data:`SEO_RUN_LIST_FIELDS`. One read per run
+    returned (one when there are none). ``limit`` may be one past
+    :data:`SEO_RUN_LIST_LIMIT`, so a caller can learn the window held more."""
+    start, end = seo_history_window(start, end)
+    limit = max(1, min(int(limit), SEO_RUN_LIST_LIMIT + 1))
+    query = (_seo_history_col(brand_id, SEO_RUNS, db)
+             .where(filter=firestore.FieldFilter("day", ">=", start))
+             .where(filter=firestore.FieldFilter("day", "<=", end))
+             .order_by("day", direction=firestore.Query.DESCENDING)
+             .select(list(SEO_RUN_LIST_FIELDS))
+             .limit(limit))
+    rows = [snap.to_dict() or {} for snap in query.stream(timeout=_SEO_HISTORY_TIMEOUT_S)]
+    rows = [r for r in rows if r.get("brand_id") == brand_id]
+    rows.sort(key=lambda r: (str(r.get("day") or ""), str(r.get("recorded_at") or "")), reverse=True)
+    return rows
 
 
 # --------------------------------------------------------------------------- #

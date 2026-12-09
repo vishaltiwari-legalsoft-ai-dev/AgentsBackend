@@ -130,6 +130,67 @@ def test_competitors_answer_carries_the_rank_history():
     assert [s["keyword"] for s in body["shifts"]] == ["a kw", "c kw", "b kw"]   # unchanged
 
 
+def test_history_offline_serves_the_rolling_days_and_the_latest_run_in_the_window():
+    from seo_geo_agent import state as seo_state
+
+    seo_state.save("ranks-legalsoft", {"snapshots": [
+        {"at": "2026-10-12", "ranks": {"a kw": {"position": 2, "top": []}}},
+        {"at": "2026-10-14", "ranks": {"a kw": {"position": None, "top": []}}},
+    ]})
+    seo_state.save("run-legalsoft", {"brand_id": "legalsoft", "at": "2026-10-14", "trigger": "cron",
+                                     "summary": {"tracked": 1}, "insights": ["i"], "todos": []})
+    r = client.get("/api/seo-geo/history/legalsoft", params={"from": "2026-10-13", "to": "2026-10-31"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert (body["brand_id"], body["from"], body["to"]) == ("legalsoft", "2026-10-13", "2026-10-31")
+    assert body["history_store"] == "offline" and body["runs_truncated"] is False
+    assert body["rank_days"] == [{"day": "2026-10-14", "tracked": 1, "top3": 0, "top10": 0,
+                                  "unranked": 1, "positions": {"a kw": None}, "checked_at": None}]
+    assert [(x["day"], x["source"], x["trigger"]) for x in body["runs"]] == [("2026-10-14", "latest", "cron")]
+
+
+def test_history_defaults_to_the_last_90_days_and_refuses_a_bad_window():
+    from datetime import date, timedelta
+
+    body = client.get("/api/seo-geo/history/legalsoft").json()
+    assert body["to"] == date.today().isoformat()
+    assert body["from"] == (date.today() - timedelta(days=89)).isoformat()
+    assert (body["rank_days"], body["runs"]) == ([], [])
+    for params in ({"from": "2026-12-01", "to": "2026-11-01"}, {"from": "2025-01-01", "to": "2026-06-01"},
+                   {"from": "yesterday"}, {"to": "2026-02-30"}):
+        assert client.get("/api/seo-geo/history/legalsoft", params=params).status_code == 422, params
+    assert client.get("/api/seo-geo/history/nope").status_code == 404
+
+
+def test_history_reads_the_permanent_store_when_it_is_online(monkeypatch):
+    from app.services import firestore_repo
+    from seo_geo_agent import competitors as seo_competitors
+
+    asked = []
+
+    def days(brand_id, start, end):
+        asked.append(("days", brand_id, start, end))
+        return [{"brand_id": brand_id, "day": "2026-11-18",
+                 "ranks": {"a kw": {"position": 4, "top": []}}, "checked_at": None}]
+
+    def runs(brand_id, start, end, limit):
+        asked.append(("runs", brand_id, start, end))
+        return [{"run_id": "20261129-backfill-restore", "brand_id": brand_id, "day": "2026-11-29",
+                 "source": "backfill", "trigger": "cron", "summary": {}, "todo_count": 3}]
+
+    monkeypatch.setattr(seo_competitors, "history_enabled", lambda: True)
+    monkeypatch.setattr(firestore_repo, "list_seo_rank_days", days)
+    monkeypatch.setattr(firestore_repo, "list_seo_runs", runs)
+    body = client.get("/api/seo-geo/history/legalsoft",
+                      params={"from": "2026-11-01", "to": "2026-11-30"}).json()
+    assert body["history_store"] == "firestore"
+    assert [d["day"] for d in body["rank_days"]] == ["2026-11-18"]
+    assert body["runs"][0]["run_id"] == "20261129-backfill-restore" and body["runs"][0]["todo_count"] == 3
+    assert body["runs"][0]["status"] == "ok" and body["runs"][0]["degraded"] == []  # read with defaults
+    assert sorted(asked) == [("days", "legalsoft", "2026-11-01", "2026-11-30"),
+                             ("runs", "legalsoft", "2026-11-01", "2026-11-30")]
+
+
 def test_competitor_profiles_endpoints_offline():
     assert client.get("/api/seo-geo/competitors/legalsoft/profiles").json()["profiles"] is None
     r = client.post("/api/seo-geo/competitors/legalsoft/profiles/refresh")

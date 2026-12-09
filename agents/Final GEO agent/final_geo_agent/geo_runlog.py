@@ -62,8 +62,9 @@ def recent_runs(brand_id: str, n: int = 30) -> list[dict]:
     return list(doc.get("runs") or [])[: max(0, n)]
 
 
-def sweep_days(brand_id: str, days: Iterable[str]) -> set[str]:
-    """The UTC days inside ``days`` on which this brand actually ran a sweep.
+def sweep_days(brand_id: str, days: Iterable[str] | None) -> set[str]:
+    """The UTC days inside ``days`` on which this brand actually ran a sweep;
+    ``days=None`` means every day the log still holds.
 
     DAYS, not log entries, and the difference is load-bearing. It is what the
     report's per-engine ``n_expected`` scales by, and the invariant it has to
@@ -82,17 +83,14 @@ def sweep_days(brand_id: str, days: Iterable[str]) -> set[str]:
     ``geo_history`` looks similar and is not, because a sweep under
     ``MIN_POINT_ANSWERS`` earns no point and would silently go uncounted.
 
-    Bounded by :data:`MAX_RUNS`: at up to two sweeps a day that covers ~60 days,
-    comfortably past ``geo_window.MAX_DAYS``. A brand polled far harder than
-    that would undercount its oldest days — it would take four sweeps a day for
-    a month to reach.
+    Bounded by :data:`MAX_RUNS`, and only as old as the log itself
+    (2026-08-31). That is why ``geo_window.MeasuredWindow.n_sweeps`` unions
+    this with the days that hold stored answers: a window wider than the log —
+    the whole-history one — would otherwise owe less than it holds.
     """
     doc = state.load(runlog_doc_id(brand_id)) or {}
-    wanted = set(days)
-    return {
-        day for run in doc.get("runs") or []
-        if (day := run.get("day")) in wanted
-    }
+    logged = {day for run in doc.get("runs") or [] if (day := run.get("day"))}
+    return logged if days is None else logged & set(days)
 
 
 def plan_progress(brand_id: str) -> dict | None:

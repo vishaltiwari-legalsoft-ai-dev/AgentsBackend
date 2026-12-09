@@ -25,7 +25,7 @@ import datetime as dt
 from collections import defaultdict
 from statistics import mean
 
-from final_geo_agent import geo_metrics
+from final_geo_agent import geo_metrics, geo_window
 from final_geo_agent.geo_store import mutate
 from seo_geo_agent import state
 
@@ -56,11 +56,17 @@ PARTIAL_RATIO = 0.6
 # Roughly a year of two-day sweeps. The doc stays far under Firestore's 1 MB.
 MAX_POINTS = 200
 # How far back a one-time backfill reads day-docs for a brand that was already
-# polling before this document existed. Deliberately bounded: each day costs
-# one state read per engine, and the answer docs do not live forever anyway.
+# polling before this document existed. It ran once per brand, long ago; a day
+# that holds answers but no banked point is now drawn on read by
+# :func:`unfinished_points` instead, so nothing older is lost to this bound.
 # Must stay <= geo_window.MAX_DAYS — a window wider than the readable window
 # would silently measure less than it claims (pinned by test_geo_window).
 BACKFILL_DAYS = 30
+
+#: ``source`` of a point derived ON READ from a day whose check never banked
+#: one — cut short before it ended, or too thin to earn a point. Always
+#: ``partial``; never stored, so a later complete sweep simply replaces it.
+UNFINISHED = "unfinished"
 
 # The SERIES window: how far back the chart is drawn. A different quantity from
 # the answer window (``geo_window`` — how far back day-docs are read) and from
@@ -153,10 +159,17 @@ def build_point(
     own_domain: str,
     *,
     source: str = "sweep",
+    min_answers: int = MIN_POINT_ANSWERS,
 ) -> dict | None:
-    """One chart point from one sweep's answers, or ``None`` if too thin."""
+    """One chart point from one sweep's answers, or ``None`` if too thin.
+
+    ``min_answers`` is the bar for BANKING a point. :func:`unfinished_points`
+    lowers it to one measured answer because what it draws is labelled
+    ``partial`` on every point — a thin real measurement, said to be thin,
+    rather than a day that silently has no point at all.
+    """
     measured = geo_metrics.measurable(answers)
-    if len(measured) < MIN_POINT_ANSWERS:
+    if len(measured) < max(1, min_answers):
         return None
     report = geo_metrics.engine_report(answers, entities, own_domain)
     block = report["blended"]
@@ -295,6 +308,52 @@ def backfill(
         return doc, merged
 
     return mutate(history_doc_id(brand_id), change)
+
+
+def unfinished_points(
+    brand_id: str,
+    banked_dates: set[str],
+    entities: list[str],
+    own_domain: str,
+    *,
+    since: str | None = None,
+) -> list[dict]:
+    """Points for the days that hold answers but never banked one, oldest first.
+
+    A point is banked when a check STOPS (``geo_poll._record_history``), and
+    only with :data:`MIN_POINT_ANSWERS` measured answers behind it. A check
+    whose console tab was closed mid-way never stops, and one that measured
+    nine answers earns nothing — so a brand can hold a month of answers and an
+    empty chart (medvirtual and virtual-staffing, 2026-12-10). Those days are
+    drawn here, from their own stored answers, with ``source: "unfinished"``
+    and ``partial: True`` on every one: a real, thin measurement labelled as
+    one. Nothing is invented — a day with no measurable answer gets no point —
+    and nothing is stored, so a later sweep that banks the day replaces it.
+
+    Cost: a key-only id scan (which days hold data, billed per document name),
+    then a hydrate of exactly the documents on days without a point. A brand
+    whose every check banked its point pays for the names and nothing else.
+    """
+    keys = geo_window.scan_docs(brand_id, since, keys_only=True)
+    wanted = [key for key in keys if key[0] not in banked_dates]
+    if not wanted:
+        return []
+    by_day: dict[str, list[dict]] = defaultdict(list)
+    for (day, _engine), doc in geo_window.load_existing(brand_id, wanted).items():
+        by_day[day].extend(doc.get("answers") or [])
+    points: list[dict] = []
+    for day in sorted(by_day):
+        answers = by_day[day]
+        point = build_point(day, answers, entities, own_domain,
+                            source=UNFINISHED, min_answers=1)
+        if point is None:
+            continue
+        stamps = [str(a["at"]) for a in answers if a.get("at")]
+        # when the engines answered, not when this request drew the point
+        point["at"] = max(stamps) if stamps else None
+        point["partial"] = True
+        points.append(point)
+    return points
 
 
 def record_sweep(
