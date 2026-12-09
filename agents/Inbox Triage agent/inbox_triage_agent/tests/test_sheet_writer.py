@@ -4939,3 +4939,68 @@ def test_closer_notes_write_nothing_when_nothing_is_blank_and_refuse_a_foreign_l
     sheets.grid["Inbox"][0] = list(LEGACY_HEADERS)
     with pytest.raises(LayoutMismatch):
         sheet_writer.write_closer_notes(SID, {"m1": "Looks done — x"}, prefix="Looks done", svc=sheets)
+
+
+# --------------------------------------------------------------------------- #
+# Chat P1 (2026-12-09): ``read_chat_window`` — one batchGet, never a misread
+# --------------------------------------------------------------------------- #
+
+def _chat_sheet() -> FakeSheets:
+    sheets = current_sheet()
+    sheets.put("Inbox", 1, 0, "2026-09-17 10:05")
+    sheets.put("Inbox", 1, COL_MESSAGE_ID - 1, "18c2aaaa0001")
+    sheets.put("Inbox", 1, COL_STATUS - 1, "Done")
+    sheets.put("Inbox", 1, COL_STATUS, "her note")
+    sheet_writer.write_worktree(SID, [["NDA", "Request", "Overdue reply", "Reply", "2 days", "", "3", "link"]],
+                                svc=sheets)
+    sheets.calls.clear()
+    return sheets
+
+
+def test_read_chat_window_is_one_batch_get_of_the_two_headers_and_the_newest_rows():
+    sheets = _chat_sheet()
+    window = sheet_writer.read_chat_window(SID, worktree=True, deadline=None, svc=sheets)
+    assert sheets.names() == ["values.batchGet"], "one call, whatever the size of the inbox"
+    read = sheets.calls[0][1]
+    assert read["ranges"] == ["Inbox!A1:Z1", "Inbox!A2:K401", "Worktree!A1:Z1", "Worktree!A2:H201"]
+    assert window.worktree_state == sheet_writer.CHAT_WORKTREE_READ
+    assert window.inbox[0][COL_MESSAGE_ID - 1] == "18c2aaaa0001"
+    assert window.inbox[0][COL_STATUS - 1:COL_STATUS + 1] == ["Done", "her note"], "her columns too"
+    assert window.worktree == [["NDA", "Request", "Overdue reply", "Reply", "2 days", "", "3", "link"]]
+
+
+def test_read_chat_window_does_not_ask_for_a_worktree_that_is_not_the_agents():
+    sheets = _chat_sheet()
+    window = sheet_writer.read_chat_window(SID, worktree=False, svc=sheets)
+    assert sheets.calls[0][1]["ranges"] == ["Inbox!A1:Z1", "Inbox!A2:K401"]
+    assert window.worktree is None and window.worktree_state == sheet_writer.CHAT_WORKTREE_NOT_OURS
+    assert len(window.inbox) == 1
+
+
+def test_read_chat_window_refuses_an_inbox_whose_header_is_not_the_current_one():
+    sheets = _chat_sheet()
+    sheets.grid["Inbox"][0] = list(LEGACY_HEADERS)
+    with pytest.raises(LayoutMismatch):
+        sheet_writer.read_chat_window(SID, worktree=True, svc=sheets)
+
+
+def test_read_chat_window_leaves_out_a_worktree_whose_header_changed_and_keeps_the_inbox(caplog):
+    sheets = _chat_sheet()
+    sheets.put("Worktree", 0, 1, "Kind")
+    with caplog.at_level(logging.WARNING):
+        window = sheet_writer.read_chat_window(SID, worktree=True, svc=sheets)
+    assert window.worktree is None and window.worktree_state == sheet_writer.CHAT_WORKTREE_LAYOUT
+    assert len(window.inbox) == 1
+    assert any("Worktree tab's header row is not the agent's" in r.getMessage() for r in caplog.records)
+
+
+def test_read_chat_window_an_answer_short_of_a_range_or_a_refusal_is_unavailable(monkeypatch):
+    sheets = _chat_sheet()
+    real = sheets._values_batch_get
+    monkeypatch.setattr(sheets, "_values_batch_get", lambda **kw: real(**{**kw, "ranges": kw["ranges"][:2]}))
+    with pytest.raises(SheetsUnavailable, match="answered 2 of 4 ranges"):
+        sheet_writer.read_chat_window(SID, worktree=True, svc=sheets)
+    monkeypatch.undo()
+    sheets.fail["values.batchGet"] = _http_error(403)
+    with pytest.raises(sheet_writer.SheetsRefused):
+        sheet_writer.read_chat_window(SID, worktree=True, svc=sheets)

@@ -14,7 +14,9 @@ Error contract: 503 when this deployment is not configured for the feature
 bad state or an unparseable sheet reference; 502 when Google or the model
 refused; 409 when the stored grant is no longer honoured. No route ever
 returns a token, and no body carries mail content — except ``tabs/examples``,
-which serves the caller's OWN stored sample subjects and logs none. The
+which serves the caller's OWN stored sample subjects and logs none, and the
+``chat`` routes (behind ``INBOX_CHAT``), which answer her own questions from
+her own sheet, ``no-store``, and log none of it. The
 "Work tabs" routes (S5) answer the contract's own shapes for their refusals
 (``s5-api-contract.md``): 404 when ``INBOX_PROFILE`` does not cover the
 caller, 422 ``{errors}``, 409 ``{code: stale}``, 429 ``{code: limit}``.
@@ -33,10 +35,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from app.routers.admin import _ask_sender
 from app.routers.auth import is_allowed_email
 from app.security import get_current_user, is_geo_only, require_cron_caller
 from app.services import firestore_repo
-from app.services.run_tracking import CHANGE, CRON, JOB, Activity, ActivityTrail, silent
+from app.services.run_tracking import CHANGE, CRON, JOB, OUTPUT, Activity, ActivityTrail, silent
 from inbox_triage_agent import InboxOffline, gmail_oauth, pipeline, user_label, work_tabs
 from inbox_triage_agent.gmail_client import GmailUnavailable
 from inbox_triage_agent.gmail_oauth import (
@@ -289,6 +292,141 @@ def tab_examples(
         body = pipeline.work_tab_examples(str(user["id"]), key)
     response.headers["Cache-Control"] = "no-store"
     return body
+
+
+# ------------------------------ chat (P1) ---------------------------------
+# Contract: a12-chat api-contract.md as amended by decisions.md (reports are
+# their own route; no proposals route in P1). Behind INBOX_CHAT: 403 {code:
+# "off"} for anyone it does not cover. The caller's own record only — no
+# route takes a user id. Every answer, refusals included, is a JSON body
+# with ``Cache-Control: no-store``: they carry her words and her mail's.
+# Refusals record nothing on the trail; a ``model_failed`` records a failed
+# ``chat_answer``, because a model call was paid for.
+
+#: A refusal code → its HTTP status.
+_CHAT_STATUS: dict[str, int] = {
+    pipeline.CHAT_OFF: 403,
+    pipeline.CHAT_NOT_CONNECTED: 409, pipeline.CHAT_NO_SHEET: 409, pipeline.CHAT_SHEET_LAYOUT: 409,
+    pipeline.CHAT_BUSY: 409,
+    pipeline.CHAT_EMPTY: 422, pipeline.CHAT_TOO_LONG: 422,
+    pipeline.CHAT_DAILY_CAP_CODE: 429, pipeline.CHAT_TICKET_CAP_CODE: 429,
+    pipeline.CHAT_TICKET_NOT_SAVED: 502,
+    pipeline.CHAT_MODEL_PAUSED: 503, pipeline.CHAT_SHEET_UNREACHABLE: 503, pipeline.CHAT_MODEL_FAILED: 503,
+    pipeline.CHAT_OFFLINE: 503,
+}
+_NO_STORE = {"Cache-Control": "no-store"}
+_CHAT_INTERNAL = "Something went wrong on our side (logged). Please try again."
+
+
+class ChatTextIn(BaseModel):
+    """A question or a report. ``text``: the 1..1000-character rule is the
+    server's own (422 ``empty`` / ``too_long`` with a sentence); the limit
+    here only refuses a huge body before it is processed. ``client_id``:
+    made once by the panel per typed message, re-sent on a retry."""
+
+    text: str = Field(..., max_length=10_000)
+    client_id: str = Field(..., min_length=8, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+def _chat_json(status_code: int, body: dict) -> JSONResponse:
+    return JSONResponse(status_code=status_code, content=body, headers=_NO_STORE)
+
+
+def _chat_refusal(exc: pipeline.ChatRefused) -> JSONResponse:
+    return _chat_json(_CHAT_STATUS.get(exc.code, 500), exc.body())
+
+
+def _chat_internal(what: str, user: dict) -> JSONResponse:
+    logger.exception("a12 chat: %s failed for user %s with an internal error", what, user_label(str(user["id"])))
+    return _chat_json(500, {"code": "internal", "message": _CHAT_INTERNAL})
+
+
+@router.get("/inbox/chat", response_model=None)
+def chat_history(
+    limit: int = Query(pipeline.CHAT_HISTORY_DEFAULT, ge=1, le=pipeline.CHAT_HISTORY_MAX),
+    user: dict = Depends(get_current_user),
+) -> JSONResponse:
+    """Her turns, oldest first, with the day's count. One Firestore read."""
+    try:
+        body = pipeline.chat_history(str(user["id"]), limit=limit)
+    except pipeline.ChatRefused as exc:
+        return _chat_refusal(exc)
+    except Exception:  # noqa: BLE001 — logged with its trace; the body says nothing of it
+        return _chat_internal("reading the chat history", user)
+    return _chat_json(200, body)
+
+
+@router.post("/inbox/chat/messages", response_model=None)
+def chat_message(
+    body: ChatTextIn,
+    user: dict = Depends(get_current_user),
+    act: Activity = trail.records("chat_answer", "Inbox chat question answered", unit=OUTPUT),
+) -> JSONResponse:
+    """One question, answered whole (never streamed), in at most 28 s."""
+    try:
+        reply = pipeline.chat_send(str(user["id"]), body.text, body.client_id)
+    except pipeline.ChatRefused as exc:
+        if exc.code == pipeline.CHAT_MODEL_FAILED:
+            act.note(f"Inbox chat: no answer ({exc.cause or 'model'})", status="failed", usage=exc.usage)
+        else:
+            act.skip(f"refused: {exc.code}")
+        return _chat_refusal(exc)
+    except Exception:  # noqa: BLE001 — see chat_history
+        act.skip("internal error: logged")
+        return _chat_internal("answering a chat question", user)
+    if reply.replayed:
+        act.skip("replay: the stored turn, nothing asked")
+    else:
+        # The kind and counts: her words and the answer's are never in the trail.
+        act.note(f"Inbox chat answer: {reply.kind}, {reply.cites} citation(s), {reply.seconds:.1f}s",
+                 usage=reply.usage)
+    return _chat_json(200, reply.body)
+
+
+@router.post("/inbox/chat/reports", response_model=None)
+def chat_report(
+    body: ChatTextIn,
+    user: dict = Depends(get_current_user),
+    act: Activity = trail.records("chat_ticket", "Problem reported from Inbox chat", unit=CHANGE),
+) -> JSONResponse:
+    """Her problem report, to the admins' Asks inbox, as she wrote it. No
+    model call. Writes one ``asks`` row whose ``from`` is the token identity
+    — the rule of ``POST /api/asks``."""
+    try:
+        filed = pipeline.chat_report(
+            str(user["id"]), body.text, body.client_id, sender=lambda: _ask_sender(user))
+    except pipeline.ChatRefused as exc:
+        act.skip(f"refused: {exc.code}")
+        return _chat_refusal(exc)
+    except Exception:  # noqa: BLE001 — see chat_history
+        act.skip("internal error: logged")
+        return _chat_internal("filing a chat report", user)
+    if filed.replayed:
+        act.skip("replay: already filed and stored")
+    else:
+        act.note(f"Problem reported to the team from Inbox chat: {filed.ref}")
+    return _chat_json(200, filed.body)
+
+
+@router.delete("/inbox/chat", response_model=None)
+def chat_clear(
+    user: dict = Depends(get_current_user),
+    act: Activity = trail.records("chat_cleared", "Inbox chat history cleared", unit=CHANGE),
+) -> JSONResponse:
+    """Clears her turns; the day's count is kept, filed reports stay with the team."""
+    try:
+        body, cleared = pipeline.chat_clear(str(user["id"]))
+    except pipeline.ChatRefused as exc:
+        act.skip(f"refused: {exc.code}")
+        return _chat_refusal(exc)
+    except Exception:  # noqa: BLE001 — see chat_history
+        act.skip("internal error: logged")
+        return _chat_internal("clearing the chat history", user)
+    if cleared:
+        act.note(f"Inbox chat history cleared: {cleared} turn(s)")
+    else:
+        act.skip("nothing to clear")
+    return _chat_json(200, body)
 
 
 # --------------------------------- cron -----------------------------------

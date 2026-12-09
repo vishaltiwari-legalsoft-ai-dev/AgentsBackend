@@ -83,6 +83,13 @@ class FakeStore:
         self.full_reads = 0
         self.index_builds = 0
         self.route_reads = 0
+        #: ``user_id -> inbox_chat document`` (chat P1), kept by the store's
+        #: own pure rules; ``asks`` by id, filed by the store's own ``ask_doc``.
+        self.chats: dict[str, dict] = {}
+        self.asks: dict[str, dict] = {}
+        #: What the next ``create_ask`` / ``finish_inbox_chat_turn`` raises, when set.
+        self.ask_error: Exception | None = None
+        self.finish_error: Exception | None = None
 
     def get_inbox_model_breaker(self):
         return copy.deepcopy(self.model_breaker)
@@ -215,7 +222,9 @@ class FakeStore:
         return len(docs)
 
     def delete_inbox_messages(self, user_id):
-        """As the real one: the thread index AND the routes go with the rows."""
+        """As the real one: the chat history, the thread index AND the routes
+        go with the rows."""
+        self.delete_inbox_chat(user_id)
         self.delete_inbox_routes(user_id)
         for key in [k for k in self.thread_index if k[0] == user_id]:
             del self.thread_index[key]
@@ -272,6 +281,60 @@ class FakeStore:
     def delete_inbox_routes(self, user_id):
         for key in [k for k in self.routes if k[0] == user_id]:
             del self.routes[key]
+
+    # -- chat (P1): the real pure rules over one dict per user -------------- #
+
+    def get_inbox_chat(self, user_id):
+        self.events.append("chat:get")
+        return copy.deepcopy(self.chats.get(user_id))
+
+    def begin_inbox_chat_turn(self, user_id, *, client_id, now, cap,
+                              lock_s=firestore_repo.INBOX_CHAT_LOCK_SECONDS, kind=firestore_repo.CHAT_QUESTION):
+        doc, begun = firestore_repo.inbox_chat_begun(
+            copy.deepcopy(self.chats.get(user_id)), client_id=client_id, now=now, cap=cap, lock_s=lock_s,
+            kind=kind)
+        if doc is not None:
+            self.chats[user_id] = {**doc, "user_id": user_id}
+        self.events.append(f"chat:begin:{kind}:{begun.outcome}")
+        return begun
+
+    def finish_inbox_chat_turn(self, user_id, *, client_id, turn, counted, now,
+                               kind=firestore_repo.CHAT_QUESTION):
+        self.events.append(f"chat:finish:{kind}:{'turn' if turn else 'none'}:{counted}")
+        if self.finish_error is not None:
+            raise self.finish_error
+        doc = firestore_repo.inbox_chat_finished(
+            copy.deepcopy(self.chats.get(user_id)), client_id=client_id, turn=copy.deepcopy(turn),
+            counted=counted, now=now, kind=kind)
+        if doc is None:
+            return {}
+        self.chats[user_id] = {**doc, "user_id": user_id}
+        return copy.deepcopy(self.chats[user_id])
+
+    def clear_inbox_chat(self, user_id, *, now):
+        doc, cleared = firestore_repo.inbox_chat_cleared(copy.deepcopy(self.chats.get(user_id)), now=now)
+        if doc is None:
+            return firestore_repo.inbox_chat_rolled(None, now), 0
+        self.chats[user_id] = {**doc, "user_id": user_id}
+        return copy.deepcopy(self.chats[user_id]), cleared
+
+    def delete_inbox_chat(self, user_id):
+        self.chats.pop(user_id, None)
+        self.events.append("chat:delete")
+
+    def create_ask(self, *, kind, fields, sender, page, ask_id=None, extra=None, expire_at=None):
+        """The real write's contract: with ``ask_id`` a second write of the
+        same id raises :class:`firestore_repo.AskExists` with the ask as stored."""
+        self.events.append("ask")
+        if self.ask_error is not None:
+            raise self.ask_error
+        if ask_id is not None and ask_id in self.asks:
+            raise firestore_repo.AskExists(copy.deepcopy(self.asks[ask_id]))
+        doc = firestore_repo.ask_doc(
+            ask_id=ask_id or f"ask{len(self.asks):04d}", kind=kind, fields=fields, sender=sender, page=page,
+            now=datetime.now(timezone.utc).isoformat(), extra=extra, expire_at=expire_at)
+        self.asks[doc["id"]] = doc
+        return copy.deepcopy(doc)
 
     def get_users_by_ids(self, user_ids):
         """``self.users`` is keyed by address for readability; the real read
@@ -418,6 +481,10 @@ class FakeSheet:
         self.plan_timeouts: list[float | None] = []
         #: the focus tabs each check was asked for (``()``: not asked at all)
         self.focus_asked: list[tuple] = []
+        #: every chat read, as asked (``worktree``, ``deadline``), and what the
+        #: next one raises instead of reading, when set
+        self.chat_reads: list[dict] = []
+        self.chat_error: Exception | None = None
         #: every view batch (Worktree body + focus tabs), as sent
         self.view_writes: list[list[dict]] = []
         #: what the next view write raises instead of writing, when set
@@ -463,6 +530,21 @@ class FakeSheet:
     def read_inbox(self, spreadsheet_id, *, svc=None):
         self.events.append("read_inbox")
         return [list(self.grid[row]) for row in sorted(self.grid)]
+
+    def read_chat_window(self, spreadsheet_id, *, worktree, deadline=None, svc=None):
+        """As the real read: one call, the newest rows of the Inbox tab, the
+        Worktree only when asked for."""
+        self.events.append("read_chat_window")
+        self.chat_reads.append({"worktree": worktree, "deadline": deadline})
+        if self.chat_error is not None:
+            raise self.chat_error
+        inbox = [list(self.grid[row]) for row in sorted(self.grid)][:sheet_writer.CHAT_INBOX_ROWS]
+        if not worktree:
+            return sheet_writer.ChatWindow(inbox=inbox, worktree=None,
+                                           worktree_state=sheet_writer.CHAT_WORKTREE_NOT_OURS)
+        return sheet_writer.ChatWindow(
+            inbox=inbox, worktree=[list(row) for row in self.worktree][:sheet_writer.CHAT_WORKTREE_ROWS],
+            worktree_state=sheet_writer.CHAT_WORKTREE_READ)
 
     def write_worktree(self, spreadsheet_id, rows, *, previous_rows=0, svc=None):
         self.events.append("write_worktree")
@@ -677,6 +759,8 @@ STORE_SEAMS = (
     "list_connected_inbox_user_ids", "list_revoked_inbox_connections",
     "get_inbox_model_breaker", "open_inbox_model_breaker", "claim_inbox_model_probe",
     "close_inbox_model_breaker",
+    "get_inbox_chat", "begin_inbox_chat_turn", "finish_inbox_chat_turn", "clear_inbox_chat",
+    "delete_inbox_chat", "create_ask",
 )
 
 
@@ -703,8 +787,8 @@ def sheet(monkeypatch) -> FakeSheet:
     fake = FakeSheet()
     monkeypatch.setattr(sheet_writer, "service", lambda: "sheets-service")
     monkeypatch.setattr(sheet_writer, "service_account_email", lambda: "hub@project.iam.gserviceaccount.com")
-    for name in ("check", "id_rows", "blank_action_ids", "write_rows",
-                 "read_inbox", "write_worktree", "write_plan", "write_views", "views_standing", "work_step"):
+    for name in ("check", "id_rows", "blank_action_ids", "write_rows", "read_inbox", "read_chat_window",
+                 "write_worktree", "write_plan", "write_views", "views_standing", "work_step"):
         monkeypatch.setattr(sheet_writer, name, getattr(fake, name))
     from marketing_research_agent import sources_registry
 
@@ -1178,6 +1262,8 @@ def test_status_for_a_user_who_never_connected_is_enabled_with_nulls(store, shee
         # S3: the Profiler's stored proposal; off for everyone until INBOX_PROFILE.
         "profile": {"state": "off", "reason_code": None, "reason": None, "seen": None, "need": None, "at": None,
                     "tabs": [], "suggest_left": None},
+        # Chat P1: off for everyone until INBOX_CHAT covers her.
+        "chat": {"state": "off", "cap": 30},
         # S5: no ``tabs`` key at all while INBOX_PROFILE does not cover her.
         "rows_24h": 0, "needs_review": 0, "generated_at": NOW.isoformat(),
     }
@@ -4843,9 +4929,28 @@ class _MemRef:
     def key(self):
         return (self.collection, self.id)
 
-    def get(self, transaction=None):
+    def get(self, transaction=None, timeout=None):
         self._db.reads += 1
         return _MemSnap(self, self._db.docs.get(self.key))
+
+    def create(self, data, timeout=None):
+        """As the client: refused when the document exists."""
+        from google.api_core.exceptions import AlreadyExists
+
+        if self.key in self._db.docs:
+            raise AlreadyExists(f"{self.collection}/{self.id} already exists")
+        self._db.docs[self.key] = copy.deepcopy(data)
+        self._db.commits.append([("create", self.key, copy.deepcopy(data), False)])
+
+    def set(self, data, merge=False, timeout=None):
+        batch = _MemBatch(self._db)
+        batch.set(self, data, merge=merge)
+        batch.commit()
+
+    def delete(self, timeout=None):
+        """Nothing there is not an error, as in Firestore."""
+        self._db.docs.pop(self.key, None)
+        self._db.commits.append([("delete", self.key, None, False)])
 
 
 class _MemSnap:
@@ -11211,3 +11316,537 @@ def test_closer_an_outsiders_lookalike_email_writes_no_note(monkeypatch):
 
 
 _REAL_JUDGE = _closer.judge
+
+
+# --------------------------------------------------------------------------- #
+# Chat P1 (2026-12-09): ``pipeline.chat_*``, ``firestore_repo``'s inbox_chat
+# section and the report's ``asks`` row. The chat core's own types and row
+# reading throughout; only ``chat.answer`` (the model) is scripted, by
+# ``FakeChatCore``. The core's prompt and validator are pinned in test_chat.py.
+# --------------------------------------------------------------------------- #
+
+import logging as _logging  # noqa: E402
+
+from google.api_core.exceptions import AlreadyExists as _AlreadyExists  # noqa: E402
+
+from inbox_triage_agent import InboxOffline as _InboxOffline  # noqa: E402
+from inbox_triage_agent.sheet_writer import LayoutMismatch as _LayoutMismatch  # noqa: E402
+
+
+from inbox_triage_agent import chat  # noqa: E402
+
+_PlanFact, _OpenFact, _Citation = chat.PlanFact, chat.OpenFact, chat.Citation
+_Answered, _Unavailable = chat.Answered, chat.Unavailable
+
+
+class FakeChatCore:
+    """``chat.answer``, scripted; every type is the core's own. By default it
+    cites the newest row read; ``result`` is a result, or a callable of the
+    inputs."""
+
+    def __init__(self):
+        self.asked: list[dict] = []
+        self.result = None
+
+    def answer(self, question, inputs, history, *, until, llm=None, now=None):
+        self.asked.append({"question": question, "inputs": inputs, "history": history, "until": until,
+                           "at": _clock.monotonic()})
+        if callable(self.result):
+            return self.result(inputs)
+        if self.result is not None:
+            return self.result
+        newest = inputs.recent[0]
+        return _Answered(
+            kind="answer", text="Rathore Legal is waiting on the NDA [1].", cites=[newest.message_id],
+            proposal_summary=None, usage={"input_tokens": 900, "output_tokens": 60, "calls": 1},
+            citations=(_Citation(1, newest.message_id, newest.subject, newest.sender,
+                                 newest.received_at.date() if newest.received_at else None, "inbox"),),
+        )
+
+
+CHAT_CID = "cid-0000-aaaa"
+#: The Hindi/Hinglish question the CEO asked in the spec, verbatim.
+CHAT_Q = "is hafte mere kaun se kaam overdue hain?"
+
+
+@pytest.fixture()
+def chat_core(monkeypatch) -> FakeChatCore:
+    fake = FakeChatCore()
+    monkeypatch.setattr(chat, "answer", fake.answer)
+    return fake
+
+
+def _chat_row(sheet: FakeSheet, mid: str, *, at: str, subject: str, sender: str = "Rathore Legal <gm@rathorelegal.in>",
+              status: str = "", note: str = "") -> None:
+    row = max([1, *sheet.grid]) + 1
+    sheet.rows[mid] = row
+    sheet.grid[row] = [at, sender, subject, ASKS, "They sent it to sign.", "Sign and return it.", "",
+                       message_link(mid), mid, status, note]
+
+
+def _worktree_row(mid: str, *, title: str = "NDA", due: str = "2026-09-19", mails: str = "3",
+                  waiting: str = "2 days") -> list[str]:
+    return [title, "Request", "Overdue reply", "Reply to Rathore Legal", waiting, due, mails, message_link(mid)]
+
+
+@pytest.fixture()
+def chatting(connected, sheet, chat_core, monkeypatch) -> FakeStore:
+    """INBOX_CHAT on for her; two Inbox rows (newest first), one Worktree row
+    and today's plan of one row."""
+    monkeypatch.setenv("INBOX_CHAT", "on")
+    _chat_row(sheet, "18c2aaaa0001", at="2026-09-18 10:05", subject="NDA to sign")
+    _chat_row(sheet, "18c2aaaa0002", at="2026-09-16 09:00", subject="Invoice 42", status="Done")
+    sheet.worktree = [_worktree_row("18c2aaaa0001")]
+    doc = connected.connections[UID]
+    doc["worktree"] = {"state": "ours", "total": 7, "rows": 1}
+    doc["plan"] = {"date": "2026-09-18", "state": dashboard.PLAN_OK, "rows": [
+        {"chip": dashboard.CHIP_REPLY, "text": "Reply on the NDA", "why": "They asked twice",
+         "link": message_link("18c2aaaa0001"), "caution": False},
+        {"chip": dashboard.CHIP_REPLY, "text": "Not one of ours", "why": "x",
+         "link": "https://evil.example/#inbox/18c2aaaa0001", "caution": False},
+    ]}
+    return connected
+
+
+def test_chat_answers_from_her_sheet_builds_every_link_itself_and_stores_the_turn(chatting, sheet, chat_core):
+    reply = pipeline.chat_send(UID, f"  {CHAT_Q}  ", CHAT_CID, now=NOW)
+
+    body = reply.body
+    assert body["replayed"] is False and reply.replayed is False and reply.kind == "answer" and reply.cites == 1
+    turn = body["turn"]
+    assert set(turn) == {"id", "client_id", "at", "kind", "question", "answer", "ticket"}
+    assert turn["id"].startswith("c_") and turn["client_id"] == CHAT_CID and turn["kind"] == "question"
+    assert turn["question"] == {"text": CHAT_Q}, "her words, trimmed, as asked"
+    assert turn["at"] == "2026-09-18T09:00:00+00:00" and turn["ticket"] is None
+    answer = turn["answer"]
+    assert answer["kind"] == "answer" and answer["proposals"] == [] and answer["ticket"] is None
+    assert answer["text"] == "Rathore Legal is waiting on the NDA [1]."
+    url = "https://mail.google.com/mail/u/0/?authuser=her@firm.com#inbox/18c2aaaa0001"
+    assert answer["citations"] == [{
+        "n": 1, "message_id": "18c2aaaa0001", "url": url, "link": url, "title": "NDA to sign",
+        "from": "Rathore Legal <gm@rathorelegal.in>", "date": "2026-09-18", "source": "inbox",
+    }]
+    assert answer["scope"] == {
+        "as_of": (NOW - timedelta(minutes=5)).isoformat(), "rows_searched": 2, "rows_since": "2026-09-16",
+        "open_seen": 1, "open_total": 7, "backfill_running": True,
+    }
+    assert body["limits"] == {"used": 1, "cap": 30, "resets_at": "2026-09-18T18:30:00+00:00"}
+
+    [asked] = chat_core.asked
+    inputs = asked["inputs"]
+    assert asked["question"] == CHAT_Q and asked["history"] == []
+    assert str(inputs.today) == "2026-09-18"
+    assert inputs.plan == [_PlanFact("Reply", "Reply on the NDA", "They asked twice", "18c2aaaa0001")], \
+        "today's plan, and only the rows whose link code wrote"
+    assert inputs.open == [_OpenFact("NDA", "Request", "Overdue reply", "Reply to Rathore Legal", "2 days",
+                                     datetime(2026, 9, 19).date(), 3, "18c2aaaa0001")]
+    assert [r.message_id for r in inputs.recent] == ["18c2aaaa0001", "18c2aaaa0002"]
+    assert inputs.recent[1].closed is True and inputs.recent[1].status == "Done"
+    assert inputs.scope.worktree_state == "ours" and inputs.scope.ordered is True
+    assert inputs.scope.reading_history is True and inputs.scope.as_of == NOW - timedelta(minutes=5)
+
+    [read] = sheet.chat_reads
+    assert read["worktree"] is True
+    assert read["deadline"] - asked["at"] <= pipeline.CHAT_SHEET_SECONDS, "measured from the request, not the call"
+    assert asked["until"] - read["deadline"] == pytest.approx(
+        pipeline.CHAT_DEADLINE_SECONDS - pipeline.CHAT_FINISH_RESERVE_SECONDS - pipeline.CHAT_SHEET_SECONDS)
+
+    stored = chatting.chats[UID]
+    assert stored["used"] == 1 and stored["in_flight"] is None and stored["day"] == "2026-09-18"
+    assert stored["turns"] == [turn]
+    assert stored["expire_at"] == NOW + timedelta(days=30)
+    assert "save:" not in " ".join(chatting.events), "the chat never writes her connection document"
+
+
+def test_chat_a_retry_of_the_same_message_replays_the_stored_turn_with_no_read_and_no_call(chatting, sheet, chat_core):
+    first = pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW).body["turn"]
+    again = pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW + timedelta(seconds=5))
+    assert again.replayed is True and again.body["replayed"] is True and again.body["turn"] == first
+    assert again.body["limits"]["used"] == 1, "nothing counted twice"
+    assert len(chat_core.asked) == 1 and len(sheet.chat_reads) == 1
+
+
+@pytest.mark.parametrize("change, code", [
+    (lambda doc: doc.update(gmail={"connected": False}), "not_connected"),
+    (lambda doc: doc.pop("gmail"), "not_connected"),
+    (lambda doc: doc.update(sheet={}), "no_sheet"),
+    (lambda doc: doc["sheet"].update(check="not_shared"), "no_sheet"),
+])
+def test_chat_without_gmail_or_a_checked_sheet_is_refused_before_anything_is_held(chatting, sheet, chat_core, change, code):
+    change(chatting.connections[UID])
+    with pytest.raises(pipeline.ChatRefused) as refused:
+        pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    assert refused.value.code == code and refused.value.counted is False
+    assert UID not in chatting.chats and sheet.chat_reads == [] and chat_core.asked == []
+
+
+@pytest.mark.parametrize("text, code", [("", "empty"), ("   \n ", "empty"), ("x" * 1001, "too_long")])
+def test_chat_text_rules_refuse_before_the_store_is_read(chatting, chat_core, text, code):
+    with pytest.raises(pipeline.ChatRefused) as refused:
+        pipeline.chat_send(UID, text, CHAT_CID, now=NOW)
+    assert refused.value.code == code and UID not in chatting.chats
+    assert pipeline.chat_send(UID, "y" * 1000, CHAT_CID, now=NOW).body["turn"]["question"]["text"] == "y" * 1000
+
+
+def test_chat_with_the_switch_off_or_not_covering_her_refuses_every_entry(chatting, chat_core, monkeypatch):
+    for value in ("", "off", "users:zzzzzzzzzzzz", "users:short"):
+        monkeypatch.setenv("INBOX_CHAT", value)
+        assert pipeline.chat_status_block(UID) == {"state": "off", "cap": 30}
+        for call in (lambda: pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW),
+                     lambda: pipeline.chat_report(UID, "broken", CHAT_CID, sender=dict, now=NOW),
+                     lambda: pipeline.chat_history(UID, now=NOW),
+                     lambda: pipeline.chat_clear(UID, now=NOW)):
+            with pytest.raises(pipeline.ChatRefused) as refused:
+                call()
+            assert refused.value.code == "off"
+    assert chatting.chats == {} and chatting.asks == {} and chat_core.asked == []
+    staged = "user-aaaabbbbcccc"
+    monkeypatch.setenv("INBOX_CHAT", f"users:{staged[:12]}")
+    assert pipeline.chat_status_block(staged) == {"state": "on", "cap": 30}
+    assert pipeline.chat_status_block(UID)["state"] == "off"
+
+
+def test_chat_a_second_question_while_one_is_answered_is_busy_and_the_hold_lapses(chatting, sheet, chat_core):
+    chatting.chats[UID] = {"day": "2026-09-18", "used": 0, "tickets_today": 0, "turns": [],
+                           "in_flight": {"client_id": "other-cid-1", "until": (NOW + timedelta(seconds=30)).isoformat()}}
+    with pytest.raises(pipeline.ChatRefused) as refused:
+        pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    assert refused.value.code == "busy" and sheet.chat_reads == []
+    assert chatting.chats[UID]["in_flight"]["client_id"] == "other-cid-1", "not taken from the other request"
+    later = pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW + timedelta(seconds=31))
+    assert later.body["limits"]["used"] == 1
+
+
+def test_chat_at_the_days_cap_is_refused_with_when_it_resets_and_the_next_india_day_starts_over(chatting, chat_core):
+    chatting.chats[UID] = {"day": "2026-09-18", "used": 30, "tickets_today": 0, "turns": []}
+    with pytest.raises(pipeline.ChatRefused) as refused:
+        pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    assert refused.value.code == "daily_cap"
+    assert refused.value.body()["resets_at"] == "2026-09-18T18:30:00+00:00"
+    assert chat_core.asked == []
+    after_midnight_ist = datetime(2026, 9, 18, 18, 31, tzinfo=timezone.utc)
+    reply = pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=after_midnight_ist)
+    assert reply.body["limits"] == {"used": 1, "cap": 30, "resets_at": "2026-09-19T18:30:00+00:00"}
+
+
+def test_chat_with_the_model_breaker_open_or_unreadable_reads_nothing_calls_nothing_and_counts_nothing(
+    chatting, sheet, chat_core, monkeypatch
+):
+    chatting.model_breaker = {"open": True, "open_until": (NOW + timedelta(minutes=10)).isoformat()}
+    with pytest.raises(pipeline.ChatRefused) as refused:
+        pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    assert refused.value.code == "model_paused" and refused.value.counted is False
+    assert sheet.chat_reads == [] and chat_core.asked == []
+    assert chatting.chats[UID]["in_flight"] is None and chatting.chats[UID]["used"] == 0, "hold released, uncounted"
+    assert chatting.chats[UID]["turns"] == []
+
+    def unreadable():
+        raise RuntimeError("firestore down")
+    monkeypatch.setattr(firestore_repo, "get_inbox_model_breaker", unreadable)
+    with pytest.raises(pipeline.ChatRefused) as refused:
+        pipeline.chat_send(UID, CHAT_Q, "cid-0000-bbbb", now=NOW)
+    assert refused.value.code == "model_paused" and sheet.chat_reads == []
+
+
+def test_chat_with_the_sheet_breaker_open_does_not_read_the_sheet(chatting, sheet, chat_core):
+    chatting.connections[UID]["sheet_breaker"] = {"open_until": (NOW + timedelta(minutes=5)).isoformat()}
+    with pytest.raises(pipeline.ChatRefused) as refused:
+        pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    assert refused.value.code == "sheet_unreachable" and sheet.chat_reads == []
+
+
+@pytest.mark.parametrize("error, code", [
+    (sheet_writer.SheetsUnreachable("Sheets chat read failed after 1 attempt (timed out)"), "sheet_unreachable"),
+    (sheet_writer.SheetsRefused("no access", status=403), "sheet_unreachable"),
+    (_LayoutMismatch("the Inbox header has changed"), "sheet_layout"),
+    (_InboxOffline("offline"), "offline"),
+])
+def test_chat_a_sheet_that_cannot_be_read_is_an_honest_refusal_that_counts_nothing(chatting, sheet, chat_core, error, code):
+    sheet.chat_error = error
+    with pytest.raises(pipeline.ChatRefused) as refused:
+        pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    assert refused.value.code == code and refused.value.counted is False and chat_core.asked == []
+    stored = chatting.chats[UID]
+    assert stored["used"] == 0 and stored["turns"] == [] and stored["in_flight"] is None
+
+
+@pytest.mark.parametrize("result, code, counted", [
+    (_Unavailable("timeout", True, 1, usage={"input_tokens": 900, "output_tokens": 0, "calls": 1}), "model_failed", True),
+    (_Unavailable("ungrounded", False, 2, usage={"input_tokens": 1800, "output_tokens": 90, "calls": 2}), "model_failed", True),
+    (_Unavailable("no_time", True, 0), "model_failed", False),
+    (_Unavailable("no_model", True, 0), "offline", False),
+    (_Unavailable("breaker_open", True, 0), "model_paused", False),
+])
+def test_chat_no_answer_stores_no_turn_and_counts_only_what_reached_the_model(chatting, chat_core, result, code, counted, caplog):
+    chat_core.result = result
+    with caplog.at_level(_logging.INFO, logger="agentos.inbox.pipeline"), pytest.raises(pipeline.ChatRefused) as refused:
+        pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    assert refused.value.code == code and refused.value.counted is counted
+    assert refused.value.cause == result.code and refused.value.message == pipeline.CHAT_MESSAGES[code]
+    stored = chatting.chats[UID]
+    assert stored["turns"] == [] and stored["used"] == (1 if counted else 0) and stored["in_flight"] is None
+    [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("a12 chat: user=")]
+    assert f"kind=unavailable:{result.code}" in line and CHAT_Q not in line and "NDA" not in line
+
+
+@pytest.mark.parametrize("bad", ["unknown id", "gap in numbers", "marker past the citations", "cites out of step"])
+def test_chat_an_answer_whose_citations_do_not_match_what_was_read_is_not_shown(chatting, chat_core, bad, caplog):
+    def answer(inputs):
+        mid = inputs.recent[0].message_id
+        cite = _Citation(1, mid, "t", "s", None, "inbox")
+        text, cites, citations = "Done [1].", [mid], (cite,)
+        if bad == "unknown id":
+            cites, citations = ["18c2ffff9999"], (dataclasses.replace(cite, message_id="18c2ffff9999"),)
+        elif bad == "gap in numbers":
+            citations = (dataclasses.replace(cite, n=2),)
+        elif bad == "marker past the citations":
+            text = "Done [1] and [2]."
+        else:
+            cites = []
+        return _Answered("answer", text, cites, None, {"input_tokens": 5, "output_tokens": 5, "calls": 1}, citations)
+    chat_core.result = answer
+    with caplog.at_level(_logging.ERROR), pytest.raises(pipeline.ChatRefused) as refused:
+        pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    assert refused.value.code == "model_failed" and refused.value.counted is True
+    assert refused.value.cause == "bad_citations" and chatting.chats[UID]["turns"] == []
+    assert any("do not match what was read" in r.getMessage() for r in caplog.records)
+
+
+def test_chat_hands_the_model_her_last_three_turns_and_the_ops_line_carries_no_words(chatting, chat_core, caplog):
+    for n in range(4):
+        pipeline.chat_send(UID, f"question {n}", f"cid-0000-000{n}", now=NOW + timedelta(minutes=n))
+    with caplog.at_level(_logging.INFO, logger="agentos.inbox.pipeline"):
+        pipeline.chat_send(UID, "the fifth", "cid-0000-0005", now=NOW + timedelta(minutes=9))
+    assert [t["question"]["text"] for t in chat_core.asked[-1]["history"]] == ["question 1", "question 2", "question 3"]
+    [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("a12 chat: user=")]
+    assert line.startswith(f"a12 chat: user={user_label(UID)} kind=answer facts=4 cites=1 calls=1 in_tok=900 out_tok=60 ")
+    for word in ("fifth", "NDA", "Rathore", "her@firm.com", UID):
+        assert word not in line
+
+
+def test_chat_with_her_own_worktree_tab_reads_only_the_inbox_and_says_so(chatting, sheet, chat_core):
+    chatting.connections[UID]["sheet"]["worktree"] = "claimed"
+    body = pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW).body
+    assert sheet.chat_reads[0]["worktree"] is False
+    scope = chat_core.asked[0]["inputs"].scope
+    assert scope.worktree_state == "claimed" and scope.open_shown == 0 and scope.open_total == 0
+    assert body["turn"]["answer"]["scope"]["open_seen"] == 0
+
+
+def test_chat_leaves_out_yesterdays_plan_and_rows_whose_message_id_is_not_a_mail(chatting, sheet, chat_core):
+    chatting.connections[UID]["plan"]["date"] = "2026-09-17"
+    _chat_row(sheet, "see row 4", at="2026-09-15 08:00", subject="She typed this")
+    sheet.worktree.append(_worktree_row("x", title="Her own row") [:7] + ["not a link"])
+    pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    inputs = chat_core.asked[0]["inputs"]
+    assert inputs.plan == [] and len(inputs.open) == 1
+    assert [r.message_id for r in inputs.recent] == ["18c2aaaa0001", "18c2aaaa0002"]
+
+
+def test_chat_an_answer_that_could_not_be_stored_is_still_hers(chatting, chat_core, caplog):
+    chatting.finish_error = RuntimeError("firestore down")
+    with caplog.at_level(_logging.ERROR):
+        reply = pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    assert reply.body["turn"]["answer"]["kind"] == "answer" and reply.body["limits"]["used"] == 1
+    assert any("was made but not stored" in r.getMessage() for r in caplog.records)
+
+
+def test_chat_history_is_hers_oldest_first_bounded_and_one_read(chatting, chat_core):
+    for n in range(3):
+        pipeline.chat_send(UID, f"q{n}", f"cid-0000-000{n}", now=NOW + timedelta(minutes=n))
+    chatting.events.clear()
+    got = pipeline.chat_history(UID, limit=2, now=NOW + timedelta(minutes=5))
+    assert [t["question"]["text"] for t in got["turns"]] == ["q1", "q2"]
+    assert got["state"] == "on" and got["tickets_left"] == 5
+    assert got["limits"] == {"used": 3, "cap": 30, "resets_at": "2026-09-18T18:30:00+00:00"}
+    assert chatting.events == ["chat:get"]
+    assert pipeline.chat_history("user-zzzz", now=NOW)["turns"] == [], "nobody else's"
+
+
+def test_chat_clear_drops_every_turn_and_keeps_the_days_counts(chatting, chat_core):
+    pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    pipeline.chat_report(UID, "Upcoming shows done items", "cid-rep-0001", sender=dict, now=NOW)
+    body, cleared = pipeline.chat_clear(UID, now=NOW)
+    assert cleared == 2 and body == {"turns": [], "limits": {"used": 1, "cap": 30, "resets_at": "2026-09-18T18:30:00+00:00"}}
+    assert chatting.chats[UID]["tickets_today"] == 1 and chatting.chats[UID]["turns"] == []
+    assert len(chatting.asks) == 1, "a filed report stays with the team"
+    assert pipeline.chat_clear("user-zzzz", now=NOW)[1] == 0 and "user-zzzz" not in chatting.chats
+
+
+def test_a_disconnect_deletes_her_chat_history_and_an_answer_in_flight_does_not_bring_it_back(chatting, chat_core, monkeypatch):
+    pipeline.chat_send(UID, CHAT_Q, CHAT_CID, now=NOW)
+    assert UID in chatting.chats
+    monkeypatch.setattr(gmail_oauth, "revoke", lambda plain: True)
+
+    def disconnect_mid_answer(inputs):
+        pipeline.disconnect(UID)
+        return FakeChatCore.answer(FakeChatCore(), "q", inputs, [], until=0)
+    chat_core.result = disconnect_mid_answer
+    pipeline.chat_send(UID, "another", "cid-0000-cccc", now=NOW)
+    assert UID not in chatting.chats, "deleted, and the finishing write found nothing to write to"
+
+
+# -- reports ---------------------------------------------------------------- #
+
+REPORT = "Upcoming tab mein done cheezein dikh rahi hain, jo maine Done mark ki thi — please dekh lo"
+
+
+def _sender():
+    return {"user_id": UID, "email": EMAIL, "name": "Her"}
+
+
+def test_chat_report_files_one_ask_with_her_words_verbatim_and_no_mail_words_in_the_health_line(chatting, caplog):
+    chatting.connections[UID]["last_poll"] = {"at": (NOW - timedelta(minutes=4)).isoformat(), "ok": True}
+    with caplog.at_level(_logging.INFO):
+        filed = pipeline.chat_report(UID, f" {REPORT} ", CHAT_CID, sender=_sender, now=NOW)
+
+    [(ask_id, ask)] = chatting.asks.items()
+    assert ask_id == pipeline._chat_ask_id(UID, CHAT_CID) and len(ask_id) == 32
+    assert ask["kind"] == "issue" and ask["page"] == "Inbox Triage chat" and ask["status"] == "new"
+    assert ask["fields"]["note"] == REPORT, "her words, verbatim"
+    assert len(REPORT) > 80
+    assert ask["fields"]["where"] == "Inbox Triage chat: " + REPORT[:79].rstrip() + "…"
+    health = ask["fields"]["health"]
+    assert health.startswith("gmail=connected; sheet=ok; last_read=ok 4m ago; backfill=running; worktree=ours; focus=")
+    for word in ("her@firm.com", "NDA", "Rathore", SID, UID):
+        assert word not in health
+    assert ask["from"] == _sender() and ask["source"] == "a12_chat" and ask["client_id"] == CHAT_CID
+    assert ask["expire_at"] == NOW + timedelta(days=180)
+
+    turn = filed.body["turn"]
+    assert filed.filed is True and filed.replayed is False and filed.body["replayed"] is False
+    assert turn["kind"] == "report" and turn["question"] == {"text": REPORT} and turn["answer"] is None
+    assert turn["id"] == ask["turn_id"]
+    assert turn["ticket"] == {"ref": "A12-" + ask_id[:6].upper(), "filed_at": ask["created_at"]}
+    assert filed.ref == turn["ticket"]["ref"] and filed.body["tickets_left"] == 4
+    assert chatting.chats[UID]["turns"] == [turn] and chatting.chats[UID]["tickets_today"] == 1
+    assert chatting.chats[UID]["used"] == 0, "a report is not a question"
+    lines = [r for r in caplog.records if "chat ticket filed" in r.getMessage()]
+    assert [(r.levelname, r.getMessage()) for r in lines] == [
+        ("WARNING", f"a12 chat ticket filed: ask={ask_id} user={user_label(UID)}")]
+
+
+def test_chat_report_twice_with_the_same_message_files_one_ask_and_says_so_once(chatting, caplog):
+    with caplog.at_level(_logging.INFO):
+        first = pipeline.chat_report(UID, REPORT, CHAT_CID, sender=_sender, now=NOW)
+        again = pipeline.chat_report(UID, REPORT, CHAT_CID, sender=_sender, now=NOW + timedelta(seconds=3))
+    assert again.replayed is True and again.body["turn"] == first.body["turn"] and again.body["tickets_left"] == 4
+    assert len(chatting.asks) == 1 and chatting.events.count("ask") == 1
+    assert sum("chat ticket filed" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_chat_report_whose_ask_landed_but_whose_answer_was_lost_is_stored_once_and_not_announced_again(chatting, caplog):
+    chatting.finish_error = RuntimeError("firestore blip")
+    with caplog.at_level(_logging.INFO):
+        lost = pipeline.chat_report(UID, REPORT, CHAT_CID, sender=_sender, now=NOW)
+    assert lost.filed is True and chatting.chats[UID]["turns"] == [], "filed; her history missed it"
+    chatting.finish_error = None
+    chatting.chats[UID]["report_in_flight"] = None     # the hold has lapsed
+    with caplog.at_level(_logging.INFO):
+        retry = pipeline.chat_report(UID, REPORT, CHAT_CID, sender=_sender, now=NOW + timedelta(minutes=2))
+    assert retry.filed is False and retry.replayed is False
+    assert retry.body["turn"]["ticket"]["ref"] == lost.body["turn"]["ticket"]["ref"]
+    assert retry.body["turn"]["id"] == lost.body["turn"]["id"], "the ask's own turn id"
+    assert len(chatting.asks) == 1 and chatting.chats[UID]["tickets_today"] == 1
+    assert sum("chat ticket filed" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_chat_report_that_could_not_be_saved_is_ticket_not_saved_and_stores_nothing(chatting):
+    chatting.ask_error = RuntimeError("deadline exceeded")
+    with pytest.raises(pipeline.ChatRefused) as refused:
+        pipeline.chat_report(UID, REPORT, CHAT_CID, sender=_sender, now=NOW)
+    assert refused.value.code == "ticket_not_saved"
+    assert refused.value.message == "The report could not be saved, so the team has not been told. Please try again."
+    stored = chatting.chats[UID]
+    assert stored["turns"] == [] and stored["tickets_today"] == 0 and stored["report_in_flight"] is None
+
+
+def test_chat_reports_have_their_own_cap_and_work_while_answers_are_paused_or_capped(chatting, chat_core):
+    chatting.model_breaker = {"open": True, "open_until": (NOW + timedelta(minutes=10)).isoformat()}
+    chatting.chats[UID] = {"day": "2026-09-18", "used": 30, "tickets_today": 0, "turns": []}
+    for n in range(5):
+        pipeline.chat_report(UID, f"problem {n}", f"cid-rep-000{n}", sender=_sender, now=NOW)
+    with pytest.raises(pipeline.ChatRefused) as refused:
+        pipeline.chat_report(UID, "problem 6", "cid-rep-0006", sender=_sender, now=NOW)
+    assert refused.value.code == "ticket_cap" and refused.value.body()["resets_at"] == "2026-09-18T18:30:00+00:00"
+    assert len(chatting.asks) == 5 and chat_core.asked == []
+    assert pipeline.chat_history(UID, now=NOW)["tickets_left"] == 0
+
+
+def test_chat_report_needs_no_connection_and_the_sender_is_asked_for_only_when_it_files(chatting):
+    chatting.connections.clear()
+    asked: list[int] = []
+    pipeline.chat_report(UID, REPORT, CHAT_CID, sender=lambda: asked.append(1) or _sender(), now=NOW)
+    pipeline.chat_report(UID, REPORT, CHAT_CID, sender=lambda: asked.append(1) or _sender(), now=NOW)
+    assert asked == [1]
+    [ask] = chatting.asks.values()
+    assert ask["fields"]["health"].startswith("gmail=not connected; sheet=none; last_read=none never")
+
+
+# -- the store's chat section over the in-memory Firestore ------------------ #
+
+def test_store_chat_begin_finish_replay_through_real_transactions_written_whole(mem_db):
+    key = (firestore_repo.INBOX_CHAT, UID)
+    begun = firestore_repo.begin_inbox_chat_turn(UID, client_id=CHAT_CID, now=NOW, cap=30)
+    assert begun.outcome == firestore_repo.CHAT_GO and begun.used == 0
+    assert mem_db.docs[key]["in_flight"] == {"client_id": CHAT_CID, "until": (NOW + timedelta(seconds=60)).isoformat()}
+    assert [op[3] for op in mem_db.commits[-1]] == [False], "the document is written whole, never merged"
+    turn = {"id": "c_1", "client_id": CHAT_CID, "at": NOW.isoformat(), "kind": "question"}
+    written = firestore_repo.finish_inbox_chat_turn(UID, client_id=CHAT_CID, turn=turn, counted=True, now=NOW)
+    assert written["used"] == 1 and written["in_flight"] is None and written["turns"] == [turn]
+    assert mem_db.docs[key]["user_id"] == UID and mem_db.docs[key]["expire_at"] == NOW + timedelta(days=30)
+    again = firestore_repo.begin_inbox_chat_turn(UID, client_id=CHAT_CID, now=NOW, cap=30)
+    assert again.outcome == firestore_repo.CHAT_REPLAY and again.turn == turn and again.used == 1
+    assert firestore_repo.get_inbox_chat(UID)["turns"] == [turn]
+
+
+def test_store_chat_hold_lapses_after_a_minute_and_only_its_owner_releases_it(mem_db):
+    firestore_repo.begin_inbox_chat_turn(UID, client_id="cid-a-0001", now=NOW, cap=30)
+    assert firestore_repo.begin_inbox_chat_turn(UID, client_id="cid-b-0001", now=NOW + timedelta(seconds=59), cap=30).outcome == "busy"
+    late = NOW + timedelta(seconds=61)
+    assert firestore_repo.begin_inbox_chat_turn(UID, client_id="cid-b-0001", now=late, cap=30).outcome == "go"
+    firestore_repo.finish_inbox_chat_turn(UID, client_id="cid-a-0001", turn=None, counted=False, now=late)
+    assert firestore_repo.get_inbox_chat(UID)["in_flight"]["client_id"] == "cid-b-0001", "A's late finish keeps B's hold"
+    report = firestore_repo.begin_inbox_chat_turn(UID, client_id="cid-r-0001", now=late, cap=5,
+                                                  kind=firestore_repo.CHAT_REPORT)
+    assert report.outcome == "go", "a report never waits on a question"
+
+
+def test_store_chat_prunes_to_fifty_turns_and_thirty_days(mem_db):
+    old = [{"id": f"o{n}", "client_id": f"old-{n:04d}", "at": (NOW - timedelta(days=31)).isoformat()} for n in range(3)]
+    new = [{"id": f"n{n}", "client_id": f"new-{n:04d}", "at": (NOW - timedelta(minutes=60 - n)).isoformat()} for n in range(55)]
+    mem_db.docs[(firestore_repo.INBOX_CHAT, UID)] = {"day": "2026-09-18", "used": 0, "turns": old + new + [{"bad": 1}]}
+    written = firestore_repo.finish_inbox_chat_turn(
+        UID, client_id="new-0099", turn={"id": "last", "client_id": "new-0099", "at": NOW.isoformat()},
+        counted=False, now=NOW)
+    assert len(written["turns"]) == 50 and written["turns"][-1]["id"] == "last"
+    assert [t["id"] for t in written["turns"][:2]] == ["n6", "n7"]
+
+
+def test_store_chat_clear_keeps_the_day_and_the_counts_and_disconnect_deletes_the_document(mem_db):
+    mem_db.docs[(firestore_repo.INBOX_CHAT, UID)] = {
+        "day": "2026-09-18", "used": 7, "tickets_today": 2,
+        "turns": [{"id": "c_1", "client_id": "cid-0001", "at": NOW.isoformat()}]}
+    doc, cleared = firestore_repo.clear_inbox_chat(UID, now=NOW)
+    assert cleared == 1 and doc["turns"] == [] and (doc["used"], doc["tickets_today"]) == (7, 2)
+    firestore_repo.delete_inbox_messages(UID)
+    assert (firestore_repo.INBOX_CHAT, UID) not in mem_db.docs
+    assert firestore_repo.finish_inbox_chat_turn(UID, client_id="cid-0001", turn={"id": "x", "client_id": "cid-0001",
+                                                 "at": NOW.isoformat()}, counted=True, now=NOW) == {}
+    assert (firestore_repo.INBOX_CHAT, UID) not in mem_db.docs, "a late finish does not bring it back"
+    firestore_repo.delete_inbox_chat(UID)  # nothing there is not an error
+
+
+def test_store_create_ask_with_an_id_files_once_and_a_second_write_raises_with_the_stored_ask(mem_db):
+    expire = NOW + timedelta(days=180)
+    kwargs = dict(kind="issue", fields={"note": "n"}, sender={"user_id": UID, "email": EMAIL, "name": ""},
+                  page="Inbox Triage chat", ask_id="a" * 32, extra={"source": "a12_chat", "id": "forged"},
+                  expire_at=expire)
+    first = firestore_repo.create_ask(**kwargs)
+    assert first["id"] == "a" * 32 and first["source"] == "a12_chat" and first["expire_at"] == expire
+    with pytest.raises(firestore_repo.AskExists) as exists:
+        firestore_repo.create_ask(**{**kwargs, "fields": {"note": "a retry"}})
+    assert exists.value.doc["fields"] == {"note": "n"} and exists.value.doc["id"] == "a" * 32
+    assert mem_db.docs[(firestore_repo.ASKS_COLLECTION, "a" * 32)]["fields"] == {"note": "n"}
+    plain = firestore_repo.create_ask(kind="feedback", fields={"note": "x"}, sender={}, page="p")
+    assert len(plain["id"]) == 32 and "expire_at" not in plain, "the console's forms file as before"

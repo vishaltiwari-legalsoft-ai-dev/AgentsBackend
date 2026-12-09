@@ -136,11 +136,13 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import time
 import traceback
 import uuid
 from collections import Counter
 from dataclasses import asdict, dataclass, field
+from datetime import date as date_type
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -149,7 +151,7 @@ from googleapiclient.errors import HttpError
 from app.services import firestore_repo
 
 from . import (
-    ROLLOUT_PREFIX_CHARS, closer, daily_plan, dashboard, focus_tabs, gmail_client, gmail_oauth, rollout,
+    ROLLOUT_PREFIX_CHARS, chat, closer, daily_plan, dashboard, focus_tabs, gmail_client, gmail_oauth, rollout,
     sheet_writer, sorter, summarise, user_label, work_tabs, work_views, worktree,
 )
 # As ``profiler``: ``connect`` has a local called ``profile`` (Gmail's).
@@ -159,7 +161,8 @@ from .gmail_oauth import (
     ExchangeFailed, RevokedGrant, SealedTokenUnreadable, TokenKeyMissing, TokenRefreshFailed,
 )
 from .sheet_layout import (
-    WORK_SHEET_NAME_KEPT, RowFacts, agent_values, parse_sheet_ref, sheet_url, worktree_requests,
+    MESSAGE_URL, WORK_SHEET_NAME_KEPT, WORKTREE_HEADERS, RowFacts, agent_values, parse_sheet_ref,
+    sheet_url, worktree_requests,
 )
 from .sheet_writer import (
     CHECK_MR_SOURCE, CHECK_OK, ORDER_BLOCKED, ORDER_FILTERED, ORDER_RETRY_SECONDS,
@@ -1209,6 +1212,10 @@ def status_payload(user_id: str, *, now: datetime | None = None) -> dict:
         # does not cover the caller) / waiting / requested / ready /
         # not_enough / unavailable. Never an example subject or a signal.
         "profile": _profile_status(user_id, doc, now=now),
+        # Added 2026-12-09 (chat P1), read with a default on the console: no
+        # ``chat`` key, or ``state`` "off", and the panel draws no chat.
+        # ``cap`` is questions a day; the chat routes' own ``limits`` win.
+        "chat": chat_status_block(user_id),
         "rows_24h": rows_in_window(doc.get("recent_fires") or [], now),
         "needs_review": int(doc.get("needs_review") or 0),
         "generated_at": _iso(now),
@@ -5485,3 +5492,654 @@ def _closer_judged(record: dict, items: list, result, now: datetime) -> list[str
             record["seen"].pop(key, None)
             record["seen"][key] = item.fingerprint
     return fresh
+
+
+# --------------------------------------------------------------------------- #
+# Chat — "Ask about your mail" (P1: read-only, behind INBOX_CHAT)
+# --------------------------------------------------------------------------- #
+#
+# The router's four chat routes call these and nothing else. Everything one
+# request touches is the caller's own: her connection document (READ, never
+# written — a fire's lease lives on it), her ``inbox_chat/{uid}`` record
+# (``firestore_repo``'s chat section: replay, hold, cap, history), her sheet
+# (one ``values.batchGet``) and, for a report, one ``asks`` row. The model is
+# the chat core's (``chat.answer``), which reads the global model breaker and
+# never opens it; the core also owns the input and output types and the
+# citation link (``chat.citation_link``). No failure stores a turn or answers
+# with canned text.
+
+#: off / users:<12-char uid prefix>,… / on; off by default.
+CHAT_SWITCH = "INBOX_CHAT"
+CHAT_ON, CHAT_OFF_STATE = "on", "off"
+#: Questions a day, and problem reports a day, per Asia/Kolkata day.
+CHAT_DAILY_CAP = 30
+CHAT_TICKET_CAP = 5
+CHAT_MAX_CHARS = 1000
+CHAT_HISTORY_DEFAULT = 20
+CHAT_HISTORY_MAX = 50
+#: Wall clock one question may take, end to end; the panel waits 90 s.
+CHAT_DEADLINE_SECONDS = 28.0
+#: The sheet read is not RETRIED past this (``time.monotonic()`` from the
+#: start); its one attempt is bounded by ``sheet_writer``'s 15 s socket
+#: deadline, so the model keeps at least 28 - 15 - 2 seconds.
+CHAT_SHEET_SECONDS = 18.0
+#: Kept back after the model for the transaction that stores the turn.
+CHAT_FINISH_RESERVE_SECONDS = 2.0
+#: Turns of her history handed to the model (the core trims them again).
+CHAT_HISTORY_TURNS = 3
+CHAT_TICKET_TTL_DAYS = 180
+CHAT_WHERE_CHARS = 80
+CHAT_TITLE_CHARS = 120
+CHAT_FROM_CHARS = 80
+CHAT_TEXT_CHARS = 1200
+CHAT_PAGE = "Inbox Triage chat"
+CHAT_WHERE_PREFIX = "Inbox Triage chat: "
+CHAT_ASK_SOURCE = "a12_chat"
+CHAT_REF_PREFIX = "A12-"
+CHAT_SOURCES = ("plan", "open", "inbox")
+
+#: Refusal codes (api-contract.md, decisions.md §1). The router maps each to
+#: its HTTP status; the message is the server's default, written for her.
+CHAT_OFF = "off"
+CHAT_NOT_CONNECTED = "not_connected"
+CHAT_NO_SHEET = "no_sheet"
+CHAT_SHEET_LAYOUT = "sheet_layout"
+CHAT_BUSY = "busy"
+CHAT_EMPTY = "empty"
+CHAT_TOO_LONG = "too_long"
+CHAT_DAILY_CAP_CODE = "daily_cap"
+CHAT_MODEL_PAUSED = "model_paused"
+CHAT_SHEET_UNREACHABLE = "sheet_unreachable"
+CHAT_MODEL_FAILED = "model_failed"
+CHAT_OFFLINE = "offline"
+CHAT_TICKET_CAP_CODE = "ticket_cap"
+CHAT_TICKET_NOT_SAVED = "ticket_not_saved"
+
+CHAT_MESSAGES: dict[str, str] = {
+    CHAT_OFF: "Chat is not switched on for this account.",
+    CHAT_NOT_CONNECTED: "Connect your Gmail first, then ask again.",
+    CHAT_NO_SHEET: "Connect a sheet that passes the check first, then ask again.",
+    CHAT_SHEET_LAYOUT: (
+        "The Inbox tab's columns have changed, so the agent cannot read it safely. "
+        "Run the sheet check, then ask again."
+    ),
+    CHAT_BUSY: "Your previous question is still being answered. Wait for it, then ask again.",
+    CHAT_EMPTY: "Type something first.",
+    CHAT_TOO_LONG: f"That is longer than {CHAT_MAX_CHARS} characters. Please shorten it.",
+    CHAT_DAILY_CAP_CODE: "You have asked today's questions. You can ask again after midnight, India time.",
+    CHAT_MODEL_PAUSED: "Answers are paused for a few minutes because the AI model is unavailable. Try again shortly.",
+    CHAT_SHEET_UNREACHABLE: "The agent could not read your sheet just now. Try again in a minute.",
+    CHAT_MODEL_FAILED: "The agent could not make an answer it can stand behind. Please try again.",
+    CHAT_OFFLINE: "Answers are switched off on this deployment.",
+    CHAT_TICKET_CAP_CODE: "You have sent today's reports. You can send more after midnight, India time.",
+    CHAT_TICKET_NOT_SAVED: "The report could not be saved, so the team has not been told. Please try again.",
+}
+_CHAT_REPORT_BUSY = "Your previous report is still being sent. Wait for it, then try again."
+
+#: The core's ``Unavailable`` codes that are not "the model failed".
+_CHAT_UNAVAILABLE_CODES = {
+    sorter.UNAVAILABLE_BREAKER_OPEN: CHAT_MODEL_PAUSED,
+    sorter.UNAVAILABLE_BREAKER_UNKNOWN: CHAT_MODEL_PAUSED,
+    sorter.UNAVAILABLE_NO_MODEL: CHAT_OFFLINE,
+}
+#: A message id as Gmail writes one. A Message ID cell she typed something
+#: else into is not a mail, and a cited fact must open one.
+_CHAT_MESSAGE_ID = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+_CHAT_MARKER = re.compile(r"\[(\d{1,3})\]")
+#: Control, bidi and zero-width characters: titles and senders are drawn as written.
+_CHAT_INVISIBLE = re.compile(r"[\u0000-\u001f\u007f-\u009f​-‏‪-‮⁠-⁩﻿]")
+
+
+class ChatRefused(Exception):
+    """No answer for this request, and why: ``code`` (the router's status
+    map), ``message`` for her, and ``extra`` keys added to the body
+    (``resets_at`` on a cap). ``counted``: the request was charged against
+    her day — a model call was made. ``usage``: what that call spent, for
+    the trail. ``cause``: the core's code behind a ``model_failed``, for logs."""
+
+    def __init__(self, code: str, message: str | None = None, *, counted: bool = False,
+                 usage: dict | None = None, cause: str = "", **extra):
+        super().__init__(code)
+        self.code = code
+        self.message = message or CHAT_MESSAGES[code]
+        self.counted = counted
+        self.usage = dict(usage or {})
+        self.cause = cause
+        self.extra = extra
+
+    def body(self) -> dict:
+        return {"code": self.code, "message": self.message, **self.extra}
+
+
+@dataclass(frozen=True)
+class ChatReply:
+    """``POST /api/inbox/chat/messages``'s 200 body, and what the trail notes."""
+
+    body: dict
+    kind: str
+    cites: int
+    seconds: float
+    usage: dict
+    replayed: bool
+
+
+@dataclass(frozen=True)
+class ChatReported:
+    """``POST /api/inbox/chat/reports``'s 200 body. ``filed``: this request
+    wrote the ask (``False`` on a replay, or when an earlier attempt already had)."""
+
+    body: dict
+    ref: str
+    filed: bool
+    replayed: bool
+
+
+def chat_state(user_id: str) -> str:
+    """``on`` when :data:`CHAT_SWITCH` covers this user, else ``off``. A
+    defect reading it is ``off``: fail closed."""
+    try:
+        return CHAT_ON if _switch_covers(CHAT_SWITCH, user_id) else CHAT_OFF_STATE
+    except Exception:  # noqa: BLE001 — a gate: never what opens the chat
+        logger.exception("a12: %s could not be read; chat is off", CHAT_SWITCH)
+        return CHAT_OFF_STATE
+
+
+def chat_status_block(user_id: str) -> dict:
+    """``chat`` in the status payload: ``{state, cap}``."""
+    return {"state": chat_state(user_id), "cap": CHAT_DAILY_CAP}
+
+
+def _chat_require_on(user_id: str) -> None:
+    if chat_state(user_id) != CHAT_ON:
+        raise ChatRefused(CHAT_OFF)
+
+
+def _chat_text(text: str) -> str:
+    stripped = str(text or "").strip()
+    if not stripped:
+        raise ChatRefused(CHAT_EMPTY)
+    if len(stripped) > CHAT_MAX_CHARS:
+        raise ChatRefused(CHAT_TOO_LONG)
+    return stripped
+
+
+def _chat_moment(now: datetime) -> str:
+    return now.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _chat_resets(now: datetime) -> str:
+    return _chat_moment(firestore_repo.inbox_chat_resets_at(now))
+
+
+def _chat_limits(used: int, now: datetime) -> dict:
+    return {"used": int(used), "cap": CHAT_DAILY_CAP, "resets_at": _chat_resets(now)}
+
+
+def _chat_wire_turn(turn: dict) -> dict:
+    """A stored turn as the panel reads it: every key present."""
+    return {
+        "id": turn.get("id"), "client_id": turn.get("client_id"), "at": turn.get("at"),
+        "kind": turn.get("kind") or firestore_repo.CHAT_QUESTION,
+        "question": turn.get("question") or {"text": ""},
+        "answer": turn.get("answer"),
+        "ticket": turn.get("ticket"),
+    }
+
+
+def _chat_turn_id() -> str:
+    return "c_" + uuid.uuid4().hex[:10]
+
+
+def _chat_clean(value, limit: int) -> str:
+    text = " ".join(_CHAT_INVISIBLE.sub(" ", str(value or "")).split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def chat_history(user_id: str, *, limit: int = CHAT_HISTORY_DEFAULT, now: datetime | None = None) -> dict:
+    """``GET /api/inbox/chat``: her newest ``limit`` turns, oldest first, the
+    day's count and the reports left. One Firestore read. Not being connected
+    is no refusal here: she can read what she asked before."""
+    _chat_require_on(user_id)
+    now = now or _utcnow()
+    limit = max(1, min(int(limit), CHAT_HISTORY_MAX))
+    doc = firestore_repo.inbox_chat_rolled(firestore_repo.get_inbox_chat(user_id), now)
+    return {
+        "state": CHAT_ON,
+        "turns": [_chat_wire_turn(turn) for turn in doc["turns"][-limit:]],
+        "limits": _chat_limits(doc["used"], now),
+        "tickets_left": max(0, CHAT_TICKET_CAP - doc["tickets_today"]),
+    }
+
+
+def chat_clear(user_id: str, *, now: datetime | None = None) -> tuple[dict, int]:
+    """``DELETE /api/inbox/chat``: every turn goes; the day's counts stay.
+    ``(body, how many turns went)``."""
+    _chat_require_on(user_id)
+    now = now or _utcnow()
+    doc, cleared = firestore_repo.clear_inbox_chat(user_id, now=now)
+    return {"turns": [], "limits": _chat_limits(int(doc.get("used") or 0), now)}, cleared
+
+
+def _chat_gates(doc: dict) -> None:
+    """Gmail connected and a sheet whose last check is ``ok``, from her
+    connection document as stored. The Inbox header itself is checked on the
+    read (``sheet_layout``)."""
+    if not (doc.get("gmail") or {}).get("connected"):
+        raise ChatRefused(CHAT_NOT_CONNECTED)
+    sheet = doc.get("sheet") or {}
+    if not sheet.get("id") or sheet.get("check") != CHECK_OK:
+        raise ChatRefused(CHAT_NO_SHEET)
+
+
+def _chat_message_id(link: str) -> str:
+    """The message id in a link of the shape code writes
+    (``sheet_layout.MESSAGE_URL``), or ``""``."""
+    prefix = MESSAGE_URL.split("{", 1)[0]
+    link = str(link or "").strip()
+    if not link.startswith(prefix):
+        return ""
+    found = link[len(prefix):]
+    return found if _CHAT_MESSAGE_ID.match(found) else ""
+
+
+def _chat_open_fact(cells: list[str]):
+    """One Worktree row (``WORKTREE_HEADERS`` order) as an ``OpenFact``, or
+    ``None`` when its Latest cell is not a link the agent wrote."""
+    cell = {name: (str(cells[i]).strip() if i < len(cells) else "") for i, name in enumerate(WORKTREE_HEADERS)}
+    message_id = _chat_message_id(cell["Latest"])
+    if not message_id:
+        return None
+    try:
+        due = date_type.fromisoformat(cell["Due"]) if cell["Due"] else None
+    except ValueError:
+        due = None
+    try:
+        mails = max(0, int(cell["Mails"] or 0))
+    except ValueError:
+        mails = 0
+    return chat.OpenFact(
+        title=cell["Process"], type=cell["Type"], status=cell["Status"], next_action=cell["Next action"],
+        waiting=cell["Waiting since"], due=due, mails=mails, message_id=message_id,
+    )
+
+
+def _chat_plan_facts(doc: dict, today) -> list:
+    """Today's plan rows (``plan.rows``), only when the plan is dated today
+    and is a plan; a row whose link is not one code wrote is left out."""
+    plan = doc.get("plan") or {}
+    if not isinstance(plan, dict) or str(plan.get("date") or "") != today.isoformat():
+        return []
+    if plan.get("state") != dashboard.PLAN_OK:
+        return []
+    facts = []
+    for raw in plan.get("rows") or []:
+        row = dashboard.PlanRow.from_doc(raw) if isinstance(raw, dict) else None
+        message_id = _chat_message_id(row.link) if row else ""
+        if message_id:
+            facts.append(chat.PlanFact(chip=row.chip, text=row.text, why=row.why, message_id=message_id))
+    return facts
+
+
+def _chat_newest_first(recent: list) -> bool:
+    """Do the rows read run newest first (as the agent inserts them)? From
+    the cells, not from the stored ordering state: she can sort her tab."""
+    stamps = [fact.received_at for fact in recent if fact.received_at is not None]
+    return all(a >= b for a, b in zip(stamps, stamps[1:]))
+
+
+_CHAT_WORKTREE_STATES = {
+    sheet_writer.CHAT_WORKTREE_READ: WORKTREE_OURS,
+    sheet_writer.CHAT_WORKTREE_LAYOUT: "layout",
+}
+
+
+def _chat_inputs(doc: dict, window, *, now: datetime) -> "chat.ChatInputs":
+    """What was read → the core's ``ChatInputs``. Pure. Thread ids are not
+    read for the chat (that is a Firestore read per question): recent rows
+    carry none."""
+    sheet = doc.get("sheet") or {}
+    today = now.astimezone(_sheet_zone(sheet)).date()
+    address = str((doc.get("gmail") or {}).get("address") or "")
+    recent = [
+        fact for fact in (
+            chat.recent_fact_from_row(cells, connected_address=address) for cells in window.inbox
+        ) if fact is not None and _CHAT_MESSAGE_ID.match(fact.message_id)
+    ]
+    open_facts = [fact for fact in (_chat_open_fact(cells) for cells in window.worktree or []) if fact]
+    state = _CHAT_WORKTREE_STATES.get(window.worktree_state) or str(sheet.get("worktree") or "none")
+    stored_total = int((doc.get("worktree") or {}).get("total") or 0) if state == WORKTREE_OURS else 0
+    days = [fact.received_at.date() for fact in recent if fact.received_at is not None]
+    scope = chat.Scope(
+        as_of=_parse_iso((doc.get("checkpoint") or {}).get("updated_at")),
+        open_total=max(stored_total, len(open_facts)),
+        open_shown=len(open_facts),
+        window_from=min(days) if days else None,
+        window_to=max(days) if days else None,
+        rows=len(recent),
+        ordered=_chat_newest_first(recent),
+        reading_history=(doc.get("backfill") or {}).get("state") == BACKFILL_RUNNING,
+        worktree_state=state,
+    )
+    return chat.ChatInputs(
+        today=today, plan=_chat_plan_facts(doc, today), open=open_facts, recent=recent, scope=scope,
+    )
+
+
+def _chat_scope(scope) -> dict:
+    """The answer's ``scope`` (decisions.md §5): what was really searched."""
+    return {
+        "as_of": _chat_moment(scope.as_of) if scope.as_of else None,
+        "rows_searched": int(scope.rows),
+        "rows_since": scope.window_from.isoformat() if scope.window_from else None,
+        "open_seen": int(scope.open_shown) if scope.worktree_state == WORKTREE_OURS else 0,
+        "open_total": int(scope.open_total),
+        "backfill_running": bool(scope.reading_history),
+    }
+
+
+def _chat_known_ids(inputs) -> set[str]:
+    return ({fact.message_id for fact in inputs.plan} | {fact.message_id for fact in inputs.open}
+            | {fact.message_id for fact in inputs.recent})
+
+
+def _chat_citations(result, inputs, address: str) -> list[dict] | None:
+    """The answer's citations as the panel draws them, each link built here
+    from the message id with ``authuser`` = her connected address — or
+    ``None`` when they do not check out against what was read: numbered
+    ``1..n`` in ``cites`` order, every id one of the facts read, every
+    ``[n]`` in the text one of them, the text within its bound."""
+    citations = list(getattr(result, "citations", ()) or ())
+    known = _chat_known_ids(inputs)
+    text = str(result.text or "")
+    numbers = list(range(1, len(citations) + 1))
+    if (
+        [c.n for c in citations] != numbers
+        or [c.message_id for c in citations] != list(result.cites or [])
+        or any(c.message_id not in known for c in citations)
+        or any(int(m) not in numbers for m in _CHAT_MARKER.findall(text))
+        or not text.strip() or len(text) > CHAT_TEXT_CHARS
+    ):
+        return None
+    out = []
+    for c in citations:
+        link = chat.citation_link(c.message_id, address or None)
+        out.append({
+            "n": c.n, "message_id": c.message_id, "url": link, "link": link,
+            "title": _chat_clean(c.title, CHAT_TITLE_CHARS),
+            "from": _chat_clean(c.sender, CHAT_FROM_CHARS),
+            "date": c.date.isoformat() if c.date else None,
+            "source": c.source if c.source in CHAT_SOURCES else "inbox",
+        })
+    return out
+
+
+def _chat_ops_line(user_id: str, kind: str, *, facts: int = 0, cites: int = 0, usage: dict | None = None,
+                   ctx_ms: int = 0, model_ms: int = 0, started: float) -> None:
+    """The one log line per message. Codes and counts: never a word of hers
+    or of her mail."""
+    usage = usage or {}
+    logger.info(
+        "a12 chat: user=%s kind=%s facts=%d cites=%d calls=%d in_tok=%d out_tok=%d ctx_ms=%d model_ms=%d "
+        "total_ms=%d",
+        user_label(user_id), kind, facts, cites, int(usage.get("calls") or 0),
+        int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0), ctx_ms, model_ms,
+        int((time.monotonic() - started) * 1000),
+    )
+
+
+def _chat_answer_turn(user_id: str, doc: dict, question: str, client_id: str, history: list[dict], *,
+                      now: datetime, started: float) -> tuple[dict, dict]:
+    """Read, ask, check: ``(turn, usage)``, or :class:`ChatRefused`. Called
+    with the hold taken; the caller finishes it either way."""
+    try:
+        breaker = firestore_repo.inbox_model_breaker_state(firestore_repo.get_inbox_model_breaker(), now)
+    except Exception:  # noqa: BLE001 — no read of her sheet, and no call, on a guess
+        logger.exception("a12 chat: the model breaker could not be read for user %s", user_label(user_id))
+        raise ChatRefused(CHAT_MODEL_PAUSED) from None
+    if breaker != firestore_repo.MODEL_BREAKER_CLOSED:
+        raise ChatRefused(CHAT_MODEL_PAUSED)
+    open_until = _breaker_open_until(doc)
+    if open_until is not None and now < open_until:
+        raise ChatRefused(CHAT_SHEET_UNREACHABLE)
+
+    sheet = doc.get("sheet") or {}
+    address = str((doc.get("gmail") or {}).get("address") or "")
+    read_from = time.monotonic()
+    try:
+        window = sheet_writer.read_chat_window(
+            str(sheet["id"]), worktree=str(sheet.get("worktree") or "") == WORKTREE_OURS,
+            deadline=started + CHAT_SHEET_SECONDS,
+        )
+    except LayoutMismatch:
+        raise ChatRefused(CHAT_SHEET_LAYOUT) from None
+    except SheetsUnavailable as exc:
+        logger.warning("a12 chat: the sheet of user %s could not be read: %s", user_label(user_id), exc)
+        raise ChatRefused(CHAT_SHEET_UNREACHABLE) from None
+    inputs = _chat_inputs(doc, window, now=now)
+    ctx_ms = int((time.monotonic() - read_from) * 1000)
+
+    asked_at = time.monotonic()
+    result = chat.answer(
+        question, inputs, history[-CHAT_HISTORY_TURNS:],
+        until=started + CHAT_DEADLINE_SECONDS - CHAT_FINISH_RESERVE_SECONDS,
+    )
+    model_ms = int((time.monotonic() - asked_at) * 1000)
+    usage = dict(getattr(result, "usage", None) or {})
+    facts = len(inputs.plan) + len(inputs.open) + len(inputs.recent)
+    if isinstance(result, chat.Unavailable):
+        calls = int(result.calls or 0)
+        usage.setdefault("calls", calls)
+        _chat_ops_line(user_id, f"unavailable:{result.code}", facts=facts, usage=usage, ctx_ms=ctx_ms,
+                       model_ms=model_ms, started=started)
+        code = _CHAT_UNAVAILABLE_CODES.get(result.code, CHAT_MODEL_FAILED)
+        raise ChatRefused(code, counted=calls > 0, usage=usage, cause=result.code)
+    citations = _chat_citations(result, inputs, address)
+    if citations is None:
+        # The core's own checks passed and ours did not: a defect, said loudly
+        # once in the log, and to her as the honest "no answer".
+        logger.error("a12 chat: an answer for user %s carried citations that do not match what was read; "
+                     "not shown", user_label(user_id))
+        _chat_ops_line(user_id, "unavailable:bad_citations", facts=facts, usage=usage, ctx_ms=ctx_ms,
+                       model_ms=model_ms, started=started)
+        raise ChatRefused(CHAT_MODEL_FAILED, counted=int(usage.get("calls") or 0) > 0, usage=usage,
+                          cause="bad_citations")
+    _chat_ops_line(user_id, str(result.kind), facts=facts, cites=len(citations), usage=usage, ctx_ms=ctx_ms,
+                   model_ms=model_ms, started=started)
+    turn = {
+        "id": _chat_turn_id(), "client_id": client_id, "at": _chat_moment(now),
+        "kind": firestore_repo.CHAT_QUESTION, "question": {"text": question},
+        "answer": {
+            "kind": str(result.kind), "text": str(result.text), "citations": citations,
+            # Reserved for P2; P1 files a report through its own route.
+            "proposals": [], "ticket": None, "scope": _chat_scope(inputs.scope),
+        },
+        "ticket": None,
+    }
+    return turn, usage
+
+
+def _chat_release(user_id: str, client_id: str, *, counted: bool, now: datetime,
+                  kind: str = firestore_repo.CHAT_QUESTION) -> None:
+    """Finish a turn that stored nothing: release the hold, count it when a
+    model call was made. A failure here is logged — the refusal already in
+    hand is still the true answer, and the hold lapses on its own."""
+    try:
+        firestore_repo.finish_inbox_chat_turn(user_id, client_id=client_id, turn=None, counted=counted,
+                                              now=now, kind=kind)
+    except Exception:  # noqa: BLE001 — see the docstring
+        logger.exception("a12 chat: the hold of user %s could not be released; it lapses on its own",
+                         user_label(user_id))
+
+
+def chat_send(user_id: str, text: str, client_id: str, *, now: datetime | None = None) -> ChatReply:
+    """``POST /api/inbox/chat/messages``: one question, answered whole.
+
+    In order: the switch; the text (``empty`` / ``too_long``); Gmail and the
+    sheet (``not_connected`` / ``no_sheet``); one transaction that replays a
+    stored turn for this ``client_id``, refuses a second question in flight
+    (``busy``) or one past the day's cap (``daily_cap``), or takes the hold;
+    the model breaker (``model_paused``) and the sheet breaker
+    (``sheet_unreachable``) before anything is read; the read; the answer.
+    Every way out after the hold finishes it: a turn is stored only for an
+    answer, and the day's count goes up only when a model call was made."""
+    _chat_require_on(user_id)
+    started = time.monotonic()
+    question = _chat_text(text)
+    now = now or _utcnow()
+    doc = firestore_repo.get_inbox_connection(user_id) or {}
+    _chat_gates(doc)
+    begun = firestore_repo.begin_inbox_chat_turn(user_id, client_id=client_id, now=now, cap=CHAT_DAILY_CAP)
+    if begun.outcome == firestore_repo.CHAT_REPLAY:
+        _chat_ops_line(user_id, "replay", started=started)
+        return ChatReply(
+            body={"turn": _chat_wire_turn(begun.turn or {}), "limits": _chat_limits(begun.used, now),
+                  "replayed": True},
+            kind="replay", cites=0, seconds=time.monotonic() - started, usage={}, replayed=True,
+        )
+    if begun.outcome == firestore_repo.CHAT_BUSY:
+        raise ChatRefused(CHAT_BUSY)
+    if begun.outcome == firestore_repo.CHAT_CAP:
+        raise ChatRefused(CHAT_DAILY_CAP_CODE, resets_at=_chat_resets(now))
+
+    try:
+        history = firestore_repo.inbox_chat_turns(firestore_repo.get_inbox_chat(user_id))
+        turn, usage = _chat_answer_turn(user_id, doc, question, client_id, history, now=now, started=started)
+    except ChatRefused as refusal:
+        _chat_release(user_id, client_id, counted=refusal.counted, now=now)
+        raise
+    except InboxOffline:
+        _chat_release(user_id, client_id, counted=False, now=now)
+        raise ChatRefused(CHAT_OFFLINE) from None
+    except Exception:
+        _chat_release(user_id, client_id, counted=False, now=now)
+        raise
+    used = begun.used + 1
+    try:
+        stored = firestore_repo.finish_inbox_chat_turn(
+            user_id, client_id=client_id, turn=turn, counted=True, now=now)
+        used = int(stored.get("used") or used) if stored else used
+    except Exception:  # noqa: BLE001 — the answer is real and paid for: she gets it
+        logger.exception("a12 chat: an answer for user %s was made but not stored; it is not in her history",
+                         user_label(user_id))
+    return ChatReply(
+        body={"turn": _chat_wire_turn(turn), "limits": _chat_limits(used, now), "replayed": False},
+        kind=turn["answer"]["kind"], cites=len(turn["answer"]["citations"]),
+        seconds=time.monotonic() - started, usage=usage, replayed=False,
+    )
+
+
+def _chat_ask_id(user_id: str, client_id: str) -> str:
+    """The ask a report files, named by what makes it unique — her and the
+    message the panel made once — so a retry names the same ask."""
+    return hashlib.sha256(f"{user_id}:chat-report:{client_id}".encode()).hexdigest()[:32]
+
+
+def chat_ref(ask_id: str) -> str:
+    """The reference she is shown: ``A12-`` and the ask id's first six characters."""
+    return CHAT_REF_PREFIX + str(ask_id)[:6].upper()
+
+
+def _chat_health(user_id: str, now: datetime) -> str:
+    """One operational line for the team, from her connection document:
+    codes, ages and switches only — never an address, a subject or a word
+    of mail. A defect here is a line that says so, never a lost report."""
+    try:
+        doc = firestore_repo.get_inbox_connection(user_id) or {}
+        sheet = doc.get("sheet") or {}
+        last_poll = doc.get("last_poll") or {}
+        read_at = _parse_iso(last_poll.get("at"))
+        age = f"{max(0, int((now - read_at).total_seconds() // 60))}m ago" if read_at else "never"
+        read_ok = {True: "ok", False: "failed"}.get(last_poll.get("ok"), "none")
+        breaker = _breaker_open_until(doc)
+        focus = ",".join(
+            f"{tab.key}:{_focus_record(doc, tab.key).get('state') or 'none'}" for tab in focus_tabs.TABS)
+        return "; ".join((
+            f"gmail={'connected' if (doc.get('gmail') or {}).get('connected') else 'not connected'}",
+            f"sheet={sheet.get('check') or 'none'}",
+            f"last_read={read_ok} {age}",
+            f"backfill={(doc.get('backfill') or {}).get('state') or 'none'}",
+            f"worktree={sheet.get('worktree') or 'none'}",
+            f"focus={focus}",
+            f"sorter={_sorter_mode(user_id)}",
+            f"closer={'on' if _switch_covers(CLOSER_SWITCH, user_id) else 'off'}",
+            f"sheet_breaker={'open' if breaker is not None and now < breaker else 'closed'}",
+        ))
+    except Exception:  # noqa: BLE001 — see the docstring
+        logger.exception("a12 chat: the health line for user %s could not be read", user_label(user_id))
+        return "health: could not be read (logged)"
+
+
+def chat_report(user_id: str, text: str, client_id: str, *, sender, now: datetime | None = None) -> ChatReported:
+    """``POST /api/inbox/chat/reports``: her problem report to the team, as
+    she wrote it. No model call — it works while answers are paused or her
+    questions are used up.
+
+    One transaction replays a report already stored for this ``client_id``,
+    refuses a second report in flight (``busy``) or one past the day's
+    :data:`CHAT_TICKET_CAP` (``ticket_cap``), or takes the report hold. The
+    ask is written with ``create()`` under an id derived from (her,
+    ``client_id``): a retry after a lost answer finds it filed and says so
+    once — the WARNING line the alert policy matches is logged only by the
+    request that wrote it. A failed write is ``ticket_not_saved`` and stores
+    nothing. ``sender`` is called — once, only when the ask is written — for
+    the ask's ``from``."""
+    _chat_require_on(user_id)
+    note = _chat_text(text)
+    now = now or _utcnow()
+    begun = firestore_repo.begin_inbox_chat_turn(
+        user_id, client_id=client_id, now=now, cap=CHAT_TICKET_CAP, kind=firestore_repo.CHAT_REPORT)
+    if begun.outcome == firestore_repo.CHAT_REPLAY:
+        turn = _chat_wire_turn(begun.turn or {})
+        return ChatReported(
+            body={"turn": turn, "tickets_left": max(0, CHAT_TICKET_CAP - begun.tickets_today), "replayed": True},
+            ref=str((turn.get("ticket") or {}).get("ref") or ""), filed=False, replayed=True,
+        )
+    if begun.outcome == firestore_repo.CHAT_BUSY:
+        raise ChatRefused(CHAT_BUSY, _CHAT_REPORT_BUSY)
+    if begun.outcome == firestore_repo.CHAT_CAP:
+        raise ChatRefused(CHAT_TICKET_CAP_CODE, resets_at=_chat_resets(now))
+
+    ask_id = _chat_ask_id(user_id, client_id)
+    turn_id = _chat_turn_id()
+    try:
+        fields = {
+            "where": CHAT_WHERE_PREFIX + _chat_clean(note, CHAT_WHERE_CHARS),
+            "note": note,
+            "health": _chat_health(user_id, now),
+        }
+        try:
+            ask = firestore_repo.create_ask(
+                kind="issue", fields=fields, sender=sender(), page=CHAT_PAGE, ask_id=ask_id,
+                extra={"source": CHAT_ASK_SOURCE, "turn_id": turn_id, "client_id": client_id},
+                expire_at=now + timedelta(days=CHAT_TICKET_TTL_DAYS),
+            )
+            filed = True
+        except firestore_repo.AskExists as exc:
+            ask, filed = exc.doc, False
+    except Exception:  # noqa: BLE001 — the reason to the log, the fact to her
+        logger.warning("a12 chat: a report from user %s was not saved", user_label(user_id), exc_info=True)
+        _chat_release(user_id, client_id, counted=False, now=now, kind=firestore_repo.CHAT_REPORT)
+        raise ChatRefused(CHAT_TICKET_NOT_SAVED) from None
+    if filed:
+        logger.warning("a12 chat ticket filed: ask=%s user=%s", ask_id, user_label(user_id))
+    else:
+        logger.info("a12 chat: report ask=%s of user %s was already filed; not announced again",
+                    ask_id, user_label(user_id))
+    turn = {
+        "id": str(ask.get("turn_id") or turn_id), "client_id": client_id, "at": _chat_moment(now),
+        "kind": firestore_repo.CHAT_REPORT, "question": {"text": note}, "answer": None,
+        "ticket": {"ref": chat_ref(ask_id), "filed_at": str(ask.get("created_at") or _chat_moment(now))},
+    }
+    tickets = begun.tickets_today + 1
+    try:
+        stored = firestore_repo.finish_inbox_chat_turn(
+            user_id, client_id=client_id, turn=turn, counted=True, now=now, kind=firestore_repo.CHAT_REPORT)
+        tickets = int(stored.get("tickets_today") or tickets) if stored else tickets
+    except Exception:  # noqa: BLE001 — it IS filed: the team has it; only her history missed it
+        logger.exception("a12 chat: report ask=%s of user %s is filed but not in her history",
+                         ask_id, user_label(user_id))
+    return ChatReported(
+        body={"turn": _chat_wire_turn(turn), "tickets_left": max(0, CHAT_TICKET_CAP - tickets),
+              "replayed": False},
+        ref=turn["ticket"]["ref"], filed=filed, replayed=False,
+    )

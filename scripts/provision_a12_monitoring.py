@@ -27,6 +27,17 @@ Two tiers, same channels as before:
   autoClose 24h, so a seven-hour episode is one email, not ten. Its
   documentation says plainly what it is and what to look at.
 
+And a third a12 policy, which is not about the cron at all:
+
+* **TICKET** - ``a12 chat ticket filed`` (added 2026-12-09, chat P1). A
+  *log-match* policy on the line ``a12 chat ticket filed: ask=<id> user=<hash>``
+  that ``POST /api/inbox/chat/reports`` logs at WARNING once per problem report
+  a user sends from the Inbox Triage chat. The backend sends no e-mail; this is
+  how the team hears. Filtered to ``service_name="agentsbackend"`` exactly, so
+  staging stays quiet; at most one e-mail per 5 minutes (two reports in that
+  window are one e-mail; the Asks badge shows both). The line carries no words
+  of hers and no subject - the report itself is in Admin -> Asks.
+
 And one shared policy, folded in because the same incident exposed it:
 
 * ``AgentOS cron - a scheduled job logged an error`` now needs 2 ERROR log
@@ -54,7 +65,7 @@ Usage (from ``backend/``, needs GOOGLE_APPLICATION_CREDENTIALS)::
     .venv/Scripts/python scripts/provision_a12_monitoring.py --delete   # a12 policies gone
     .venv/Scripts/python scripts/provision_a12_monitoring.py --restore <snapshot.json>
 
-``--disable`` and ``--delete`` touch only the two a12 policies (label
+``--disable`` and ``--delete`` touch only the three a12 policies (label
 ``managed_by=provision_a12_monitoring``, ``agent=a12``). The shared Scheduler
 policy and all log metrics are left alone - say so, do not delete silently.
 """
@@ -81,6 +92,15 @@ CHANNEL_ONCALL = "AgentOS oncall"
 PAGE_POLICY = "a12 Inbox Triage cron failing"
 WARN_POLICY = "a12 Inbox Triage cron degraded (some users)"
 SCHED_POLICY = "AgentOS cron - a scheduled job logged an error"
+TICKET_POLICY = "a12 chat ticket filed"
+
+#: ``pipeline.chat_report`` logs exactly ``a12 chat ticket filed: ask=<id> user=<hash>``
+#: at WARNING; Cloud Run carries a stdlib log line as textPayload. The
+#: jsonPayload arm keeps the policy right if logging ever becomes structured.
+TICKET_LOG = (
+    f'resource.type="cloud_run_revision" AND resource.labels.service_name="{SERVICE}" '
+    'AND (textPayload:"a12 chat ticket filed: ask=" OR jsonPayload.message:"a12 chat ticket filed: ask=")'
+)
 
 REQUEST_LOG = (
     f'resource.type="cloud_run_revision" AND resource.labels.service_name="{SERVICE}" '
@@ -216,6 +236,19 @@ WARN_DOC = (
     "Provisioned by backend/scripts/provision_a12_monitoring.py.\n"
 )
 
+TICKET_DOC = (
+    "Someone sent a problem report from the Inbox Triage chat (\"Report a problem\" ->\n"
+    "\"Send to the team\"). Their words are in the console: open Admin -> Asks. The row\n"
+    "reads \"Inbox Triage chat: ...\" and carries a health line (last read, Worktree,\n"
+    "switches) - codes only, no mail.\n"
+    "\n"
+    "This e-mail carries no words of theirs on purpose: the log line it matches is\n"
+    "`a12 chat ticket filed: ask=<ask id> user=<hash>`. At most one e-mail per 5\n"
+    "minutes; the Asks badge counts every report.\n"
+    "\n"
+    "Provisioned by backend/scripts/provision_a12_monitoring.py.\n"
+)
+
 SCHED_DOC = (
     "A Cloud Scheduler job logged ERROR twice within 15 minutes (same job). A single\n"
     "entry does not page: a one-off GFE-side 502 or a timeout on an otherwise healthy\n"
@@ -263,6 +296,23 @@ def desired_policies(channels: dict[str, str]) -> dict[str, dict]:
             "userLabels": {"managed_by": MANAGED_BY, "agent": "a12", "tier": "warn"},
             "enabled": True,
             "alertStrategy": {"autoClose": "86400s"},
+            "severity": "WARNING",
+        },
+        TICKET_POLICY: {
+            "displayName": TICKET_POLICY,
+            "combiner": "OR",
+            "conditions": [
+                {"displayName": "a12 chat ticket filed (log line)",
+                 "conditionMatchedLog": {"filter": TICKET_LOG}},
+            ],
+            "documentation": {"content": TICKET_DOC, "mimeType": "text/markdown",
+                              "subject": "[a12] Problem reported from Inbox Triage chat - open Admin -> Asks"},
+            "notificationChannels": [channels[CHANNEL_ALERTS]],
+            "userLabels": {"managed_by": MANAGED_BY, "agent": "a12", "tier": "ticket"},
+            "enabled": True,
+            # A log-match policy must say how often it may notify; autoClose
+            # ends each incident so the next report opens a fresh one.
+            "alertStrategy": {"notificationRateLimit": {"period": "300s"}, "autoClose": "1800s"},
             "severity": "WARNING",
         },
         SCHED_POLICY: {
@@ -402,8 +452,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--apply", action="store_true", help="write the diff shown by a dry run")
-    g.add_argument("--disable", action="store_true", help="set enabled=false on the two a12 policies")
-    g.add_argument("--delete", action="store_true", help="delete the two a12 policies (metrics + shared policy kept)")
+    g.add_argument("--disable", action="store_true", help="set enabled=false on the three a12 policies")
+    g.add_argument("--delete", action="store_true", help="delete the three a12 policies (metrics + shared policy kept)")
     g.add_argument("--restore", metavar="SNAPSHOT_JSON", help="put policies back exactly as a snapshot recorded them")
     args = ap.parse_args()
 

@@ -355,6 +355,15 @@ ROUTE_LEDGER: dict[tuple[str, str], tuple[str, str]] = {
     ("POST", "/api/inbox/tabs/suggest"): (TENANT_SCOPED, INTERNAL_ONLY),
     ("POST", "/api/inbox/tabs/dismiss"): (TENANT_SCOPED, INTERNAL_ONLY),
     ("GET", "/api/inbox/tabs/examples"): (TENANT_SCOPED, INTERNAL_ONLY),
+    # The chat (P1, 2026-12-09), behind INBOX_CHAT. No route takes a user id
+    # or a turn id: each reads her own connection document and her own
+    # ``inbox_chat/{caller's user id}``, and nothing else of anyone's.
+    ("GET", "/api/inbox/chat"): (TENANT_SCOPED, INTERNAL_ONLY),
+    ("POST", "/api/inbox/chat/messages"): (TENANT_SCOPED, INTERNAL_ONLY),
+    ("DELETE", "/api/inbox/chat"): (TENANT_SCOPED, INTERNAL_ONLY),
+    # Writes one ``asks`` row whose ``from`` is the token identity — the same
+    # rule as ``POST /api/asks`` — under an id derived from (caller, client id).
+    ("POST", "/api/inbox/chat/reports"): (TENANT_SCOPED, INTERNAL_ONLY),
     # The MR routes that stay PRIVATE to the caller after the shared workspace
     # (2026-09-21): a report a person builds, their list of them, their schedule
     # runs and their targets. Every one is keyed on ``user["id"]`` — the run a
