@@ -5514,6 +5514,20 @@ CHAT_ON, CHAT_OFF_STATE = "on", "off"
 #: Questions a day, and problem reports a day, per Asia/Kolkata day.
 CHAT_DAILY_CAP = 30
 CHAT_TICKET_CAP = 5
+#: Questions a day that may reach her sheet, however they end (security
+#: review F3, 2026-12-09). Each is one ``values.batchGet`` as the hub's
+#: service account, whose read quota (60 a minute by default) every a12
+#: user's fire and Marketing Research share; a failure after the read is not
+#: charged to ``used``, so without this a sheet she keeps breaking was an
+#: unmetered read loop. Twice the answer cap: honest failures never cost her
+#: an answer.
+CHAT_DAILY_READ_CAP = 60
+#: After a read finds the Inbox header changed, questions read nothing for
+#: this long: a fire (every 5 min) puts the agent's header back meanwhile.
+CHAT_LAYOUT_COOLOFF_SECONDS = 300
+#: After a read that failed (unshared, tab gone, timed out), the same for a
+#: minute — what ``sheet_unreachable`` already tells her to wait.
+CHAT_UNREACHABLE_COOLOFF_SECONDS = 60
 CHAT_MAX_CHARS = 1000
 CHAT_HISTORY_DEFAULT = 20
 CHAT_HISTORY_MAX = 50
@@ -5548,6 +5562,7 @@ CHAT_BUSY = "busy"
 CHAT_EMPTY = "empty"
 CHAT_TOO_LONG = "too_long"
 CHAT_DAILY_CAP_CODE = "daily_cap"
+CHAT_READ_CAP_CODE = "read_cap"
 CHAT_MODEL_PAUSED = "model_paused"
 CHAT_SHEET_UNREACHABLE = "sheet_unreachable"
 CHAT_MODEL_FAILED = "model_failed"
@@ -5567,6 +5582,10 @@ CHAT_MESSAGES: dict[str, str] = {
     CHAT_EMPTY: "Type something first.",
     CHAT_TOO_LONG: f"That is longer than {CHAT_MAX_CHARS} characters. Please shorten it.",
     CHAT_DAILY_CAP_CODE: "You have asked today's questions. You can ask again after midnight, India time.",
+    CHAT_READ_CAP_CODE: (
+        "The agent has looked at your sheet as many times as it can today. "
+        "You can ask again after midnight, India time."
+    ),
     CHAT_MODEL_PAUSED: "Answers are paused for a few minutes because the AI model is unavailable. Try again shortly.",
     CHAT_SHEET_UNREACHABLE: "The agent could not read your sheet just now. Try again in a minute.",
     CHAT_MODEL_FAILED: "The agent could not make an answer it can stand behind. Please try again.",
@@ -5742,6 +5761,7 @@ def _chat_message_id(link: str) -> str:
     return found if _CHAT_MESSAGE_ID.match(found) else ""
 
 
+
 def _chat_open_fact(cells: list[str]):
     """One Worktree row (``WORKTREE_HEADERS`` order) as an ``OpenFact``, or
     ``None`` when its Latest cell is not a link the agent wrote."""
@@ -5887,10 +5907,10 @@ def _chat_ops_line(user_id: str, kind: str, *, facts: int = 0, cites: int = 0, u
     )
 
 
-def _chat_answer_turn(user_id: str, doc: dict, question: str, client_id: str, history: list[dict], *,
-                      now: datetime, started: float) -> tuple[dict, dict]:
-    """Read, ask, check: ``(turn, usage)``, or :class:`ChatRefused`. Called
-    with the hold taken; the caller finishes it either way."""
+def _chat_before_read(user_id: str, doc: dict, now: datetime) -> None:
+    """The gates that refuse before her sheet is read: the model breaker
+    (``model_paused``) and her sheet breaker (``sheet_unreachable``). Called
+    with the hold taken; nothing past here is free."""
     try:
         breaker = firestore_repo.inbox_model_breaker_state(firestore_repo.get_inbox_model_breaker(), now)
     except Exception:  # noqa: BLE001 — no read of her sheet, and no call, on a guess
@@ -5902,6 +5922,28 @@ def _chat_answer_turn(user_id: str, doc: dict, question: str, client_id: str, hi
     if open_until is not None and now < open_until:
         raise ChatRefused(CHAT_SHEET_UNREACHABLE)
 
+
+#: A refusal that came from the read itself → how long questions read nothing after it.
+_CHAT_COOLOFFS = {
+    CHAT_SHEET_LAYOUT: CHAT_LAYOUT_COOLOFF_SECONDS,
+    CHAT_SHEET_UNREACHABLE: CHAT_UNREACHABLE_COOLOFF_SECONDS,
+}
+
+
+def _chat_cooloff(code: str, now: datetime) -> dict | None:
+    """The cool-off a read that ended in ``code`` leaves, ``None`` for any
+    other ending (an answer, or the model's own failure)."""
+    seconds = _CHAT_COOLOFFS.get(code)
+    if not seconds:
+        return None
+    return {"code": code, "until": (now + timedelta(seconds=seconds)).isoformat()}
+
+
+def _chat_answer_turn(user_id: str, doc: dict, question: str, client_id: str, history: list[dict], *,
+                      now: datetime, started: float) -> tuple[dict, dict]:
+    """Read, ask, check: ``(turn, usage)``, or :class:`ChatRefused`. Called
+    with the hold taken and :func:`_chat_before_read` passed; it reads her
+    sheet first thing, so every way out of it has spent a read."""
     sheet = doc.get("sheet") or {}
     address = str((doc.get("gmail") or {}).get("address") or "")
     read_from = time.monotonic()
@@ -5911,6 +5953,8 @@ def _chat_answer_turn(user_id: str, doc: dict, question: str, client_id: str, hi
             deadline=started + CHAT_SHEET_SECONDS,
         )
     except LayoutMismatch:
+        # Said once per read (a cool-off follows): the loop this used to be was silent.
+        _chat_ops_line(user_id, "refused:sheet_layout", started=started)
         raise ChatRefused(CHAT_SHEET_LAYOUT) from None
     except SheetsUnavailable as exc:
         logger.warning("a12 chat: the sheet of user %s could not be read: %s", user_label(user_id), exc)
@@ -5959,13 +6003,15 @@ def _chat_answer_turn(user_id: str, doc: dict, question: str, client_id: str, hi
 
 
 def _chat_release(user_id: str, client_id: str, *, counted: bool, now: datetime,
-                  kind: str = firestore_repo.CHAT_QUESTION) -> None:
+                  kind: str = firestore_repo.CHAT_QUESTION, read: bool = False,
+                  cooloff: dict | None = None) -> None:
     """Finish a turn that stored nothing: release the hold, count it when a
-    model call was made. A failure here is logged — the refusal already in
+    model call was made, count the read (and leave ``cooloff``) when it
+    reached her sheet. A failure here is logged — the refusal already in
     hand is still the true answer, and the hold lapses on its own."""
     try:
         firestore_repo.finish_inbox_chat_turn(user_id, client_id=client_id, turn=None, counted=counted,
-                                              now=now, kind=kind)
+                                              now=now, kind=kind, read=read, cooloff=cooloff)
     except Exception:  # noqa: BLE001 — see the docstring
         logger.exception("a12 chat: the hold of user %s could not be released; it lapses on its own",
                          user_label(user_id))
@@ -5977,18 +6023,23 @@ def chat_send(user_id: str, text: str, client_id: str, *, now: datetime | None =
     In order: the switch; the text (``empty`` / ``too_long``); Gmail and the
     sheet (``not_connected`` / ``no_sheet``); one transaction that replays a
     stored turn for this ``client_id``, refuses a second question in flight
-    (``busy``) or one past the day's cap (``daily_cap``), or takes the hold;
-    the model breaker (``model_paused``) and the sheet breaker
-    (``sheet_unreachable``) before anything is read; the read; the answer.
-    Every way out after the hold finishes it: a turn is stored only for an
-    answer, and the day's count goes up only when a model call was made."""
+    (``busy``), one past the day's cap (``daily_cap``), one past the day's
+    sheet reads (``read_cap``) or one inside the last read's cool-off (that
+    read's ``sheet_layout`` / ``sheet_unreachable``, with ``retry_at``), or
+    takes the hold; the model breaker (``model_paused``) and the sheet
+    breaker (``sheet_unreachable``) before anything is read; the read; the
+    answer. Every way out after the hold finishes it: a turn is stored only
+    for an answer, the day's count goes up only when a model call was made,
+    and the day's reads whenever the read was reached — an unexpected
+    failure after it included."""
     _chat_require_on(user_id)
     started = time.monotonic()
     question = _chat_text(text)
     now = now or _utcnow()
     doc = firestore_repo.get_inbox_connection(user_id) or {}
     _chat_gates(doc)
-    begun = firestore_repo.begin_inbox_chat_turn(user_id, client_id=client_id, now=now, cap=CHAT_DAILY_CAP)
+    begun = firestore_repo.begin_inbox_chat_turn(
+        user_id, client_id=client_id, now=now, cap=CHAT_DAILY_CAP, read_cap=CHAT_DAILY_READ_CAP)
     if begun.outcome == firestore_repo.CHAT_REPLAY:
         _chat_ops_line(user_id, "replay", started=started)
         return ChatReply(
@@ -6000,23 +6051,34 @@ def chat_send(user_id: str, text: str, client_id: str, *, now: datetime | None =
         raise ChatRefused(CHAT_BUSY)
     if begun.outcome == firestore_repo.CHAT_CAP:
         raise ChatRefused(CHAT_DAILY_CAP_CODE, resets_at=_chat_resets(now))
+    if begun.outcome == firestore_repo.CHAT_READ_CAP:
+        _chat_ops_line(user_id, "refused:read_cap", started=started)
+        raise ChatRefused(CHAT_READ_CAP_CODE, resets_at=_chat_resets(now))
+    if begun.outcome == firestore_repo.CHAT_COOLOFF:
+        cooloff = begun.cooloff or {}
+        code = cooloff.get("code") if cooloff.get("code") in _CHAT_COOLOFFS else CHAT_SHEET_UNREACHABLE
+        raise ChatRefused(code, retry_at=_chat_moment(datetime.fromisoformat(cooloff["until"])))
 
+    reached_read = False
     try:
         history = firestore_repo.inbox_chat_turns(firestore_repo.get_inbox_chat(user_id))
+        _chat_before_read(user_id, doc, now)
+        reached_read = True
         turn, usage = _chat_answer_turn(user_id, doc, question, client_id, history, now=now, started=started)
     except ChatRefused as refusal:
-        _chat_release(user_id, client_id, counted=refusal.counted, now=now)
+        _chat_release(user_id, client_id, counted=refusal.counted, now=now, read=reached_read,
+                      cooloff=_chat_cooloff(refusal.code, now) if reached_read else None)
         raise
     except InboxOffline:
-        _chat_release(user_id, client_id, counted=False, now=now)
+        _chat_release(user_id, client_id, counted=False, now=now, read=reached_read)
         raise ChatRefused(CHAT_OFFLINE) from None
     except Exception:
-        _chat_release(user_id, client_id, counted=False, now=now)
+        _chat_release(user_id, client_id, counted=False, now=now, read=reached_read)
         raise
     used = begun.used + 1
     try:
         stored = firestore_repo.finish_inbox_chat_turn(
-            user_id, client_id=client_id, turn=turn, counted=True, now=now)
+            user_id, client_id=client_id, turn=turn, counted=True, now=now, read=True)
         used = int(stored.get("used") or used) if stored else used
     except Exception:  # noqa: BLE001 — the answer is real and paid for: she gets it
         logger.exception("a12 chat: an answer for user %s was made but not stored; it is not in her history",

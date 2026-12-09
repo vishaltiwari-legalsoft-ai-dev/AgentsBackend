@@ -3255,12 +3255,22 @@ def delete_inbox_routes(user_id: str) -> None:
 # ---- the chat (P1): her questions, the answers, and her problem reports ----
 #
 # ``inbox_chat/{user_id}`` — ONE document per user, keyed by the token's id:
-#   {user_id, day, used, tickets_today, in_flight, report_in_flight, turns,
-#    expire_at, updated_at}
-#   day               "YYYY-MM-DD" in Asia/Kolkata: the day the two counts are for
+#   {user_id, day, used, tickets_today, reads_today, in_flight,
+#    report_in_flight, cooloff, turns, expire_at, updated_at}
+#   day               "YYYY-MM-DD" in Asia/Kolkata: the day the counts are for
 #   used              questions charged that day (an answer, or a failed answer
 #                     that spent a model call)
 #   tickets_today     problem reports filed that day
+#   reads_today       questions that reached her sheet that day, however they
+#                     ended: the shared service account's Sheets read quota is
+#                     every a12 user's and Marketing Research's, so a read that
+#                     failed is spent all the same (security review F3,
+#                     2026-12-09). Its own budget, so honest failures never
+#                     eat her answers
+#   cooloff           {code, until} or None: the last read failed in a way a
+#                     retry inside ``until`` cannot fix (a changed Inbox
+#                     header, an unreadable sheet); a question before then is
+#                     refused with ``code`` and reads nothing. Not per day
 #   in_flight         {client_id, until}: a question being answered right now;
 #                     ``until`` is when the hold lapses on its own
 #   report_in_flight  the same for a report, so a report never waits on a question
@@ -3275,8 +3285,8 @@ def delete_inbox_routes(user_id: str) -> None:
 #
 # Access patterns — the only ones, all by id, no query, no composite index:
 #   * open the panel:   one read (:func:`get_inbox_chat`)
-#   * ask / report:     one transaction to begin (replay, lock, cap) and one to
-#                       finish (append, count, release)
+#   * ask / report:     one transaction to begin (replay, lock, caps, cool-off)
+#                       and one to finish (append, count, release)
 #   * clear:            one transaction; the day's counts stay
 #   * disconnect:       one delete, inside :func:`delete_inbox_messages`
 # ``turns`` holds mail-derived text and nothing queries it: it wants a
@@ -3306,6 +3316,8 @@ CHAT_GO = "go"            # the hold is taken: do the work, then finish
 CHAT_REPLAY = "replay"    # this client_id has a stored turn: answer with it
 CHAT_BUSY = "busy"        # another of hers of this kind is in flight
 CHAT_CAP = "cap"          # the day's count of this kind is at the cap
+CHAT_READ_CAP = "read_cap"  # a question: the day's sheet reads are at their cap
+CHAT_COOLOFF = "cooloff"  # a question: the last read's cool-off is still running
 
 
 @dataclass(frozen=True)
@@ -3315,6 +3327,9 @@ class ChatBegin:
     turn: Optional[dict[str, Any]]
     used: int
     tickets_today: int
+    reads_today: int = 0
+    #: ``{code, until}``, on :data:`CHAT_COOLOFF`.
+    cooloff: Optional[dict[str, Any]] = None
 
 
 def inbox_chat_day(now: datetime) -> str:
@@ -3355,9 +3370,10 @@ def inbox_chat_rolled(current: Optional[dict[str, Any]], now: datetime) -> dict[
     doc["turns"] = inbox_chat_turns(doc)
     today = inbox_chat_day(now)
     if doc.get("day") != today:
-        doc.update(day=today, used=0, tickets_today=0)
+        doc.update(day=today, used=0, tickets_today=0, reads_today=0)
     doc["used"] = _chat_count(doc.get("used"))
     doc["tickets_today"] = _chat_count(doc.get("tickets_today"))
+    doc["reads_today"] = _chat_count(doc.get("reads_today"))
     return doc
 
 
@@ -3368,31 +3384,52 @@ def _chat_lock_live(lock: Any, now: datetime) -> bool:
     return until is not None and until > now
 
 
+def _chat_cooloff_live(cooloff: Any, now: datetime) -> Optional[dict[str, Any]]:
+    """The stored cool-off as ``{code, until}`` while it runs, else ``None``.
+    One whose time or code cannot be read is not running: it never refuses
+    on a guess (the read budget still bounds her)."""
+    if not isinstance(cooloff, dict) or not cooloff.get("code"):
+        return None
+    until = _parse_moment(cooloff.get("until"))
+    if until is None or until <= now:
+        return None
+    return {"code": str(cooloff["code"]), "until": until.isoformat()}
+
+
 def inbox_chat_begun(
     current: Optional[dict[str, Any]], *, client_id: str, now: datetime, cap: int,
-    lock_s: int = INBOX_CHAT_LOCK_SECONDS, kind: str = CHAT_QUESTION,
+    lock_s: int = INBOX_CHAT_LOCK_SECONDS, kind: str = CHAT_QUESTION, read_cap: Optional[int] = None,
 ) -> tuple[Optional[dict[str, Any]], ChatBegin]:
     """``(document to write or None, what was found)``, in this order: a turn
     with this ``client_id`` → replay (nothing written); another hold of this
     kind still live → busy; the day's count of this kind at ``cap`` → cap;
-    else the hold ``{client_id, until: now + lock_s}`` is taken. A hold of
-    the same ``client_id`` still live is busy too: that request is still
-    running, and a second model call would answer the same message twice."""
+    for a question, the day's sheet reads at ``read_cap`` (when given) →
+    read_cap, and a cool-off still running → cooloff; else the hold
+    ``{client_id, until: now + lock_s}`` is taken. A hold of the same
+    ``client_id`` still live is busy too: that request is still running, and
+    a second model call would answer the same message twice. Every refusal
+    is decided before the hold, so it costs her sheet nothing."""
     if kind not in _CHAT_LOCKS:
         raise ValueError(f"a12 chat: unknown turn kind {kind!r}")
     doc = inbox_chat_rolled(current, now)
-    used, tickets = doc["used"], doc["tickets_today"]
+    used, tickets, reads = doc["used"], doc["tickets_today"], doc["reads_today"]
     for turn in doc["turns"]:
         if turn.get("client_id") == client_id:
-            return None, ChatBegin(CHAT_REPLAY, dict(turn), used, tickets)
+            return None, ChatBegin(CHAT_REPLAY, dict(turn), used, tickets, reads)
     lock_key = _CHAT_LOCKS[kind]
     if _chat_lock_live(doc.get(lock_key), now):
-        return None, ChatBegin(CHAT_BUSY, None, used, tickets)
+        return None, ChatBegin(CHAT_BUSY, None, used, tickets, reads)
     if doc[_CHAT_COUNTS[kind]] >= cap:
-        return None, ChatBegin(CHAT_CAP, None, used, tickets)
+        return None, ChatBegin(CHAT_CAP, None, used, tickets, reads)
+    if kind == CHAT_QUESTION:
+        if read_cap is not None and reads >= read_cap:
+            return None, ChatBegin(CHAT_READ_CAP, None, used, tickets, reads)
+        cooloff = _chat_cooloff_live(doc.get("cooloff"), now)
+        if cooloff is not None:
+            return None, ChatBegin(CHAT_COOLOFF, None, used, tickets, reads, cooloff)
     doc[lock_key] = {"client_id": client_id, "until": (now + timedelta(seconds=lock_s)).isoformat()}
     doc["expire_at"] = now + timedelta(days=INBOX_CHAT_TTL_DAYS)
-    return doc, ChatBegin(CHAT_GO, None, used, tickets)
+    return doc, ChatBegin(CHAT_GO, None, used, tickets, reads)
 
 
 def _chat_pruned(turns: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
@@ -3405,15 +3442,17 @@ def _chat_pruned(turns: list[dict[str, Any]], now: datetime) -> list[dict[str, A
 
 def inbox_chat_finished(
     current: Optional[dict[str, Any]], *, client_id: str, turn: Optional[dict[str, Any]],
-    counted: bool, now: datetime, kind: str = CHAT_QUESTION,
+    counted: bool, now: datetime, kind: str = CHAT_QUESTION, read: bool = False,
+    cooloff: Optional[dict[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
     """The document after a turn of ``kind`` ends, or ``None`` — write
     nothing — when there is no document (a disconnect deleted it while the
     work ran: it is not brought back). ``turn`` is appended unless a turn with
     its ``client_id`` is already there (``None``: a failure, nothing stored);
     the history is pruned; the day's count of this kind goes up by one when
-    ``counted``; the hold is released only if it is still this
-    ``client_id``'s."""
+    ``counted``; ``read`` — the turn reached her sheet — adds one to the
+    day's reads and sets the cool-off to ``cooloff`` (``None`` ends any);
+    the hold is released only if it is still this ``client_id``'s."""
     if kind not in _CHAT_LOCKS:
         raise ValueError(f"a12 chat: unknown turn kind {kind!r}")
     if current is None:
@@ -3425,6 +3464,9 @@ def inbox_chat_finished(
     doc["turns"] = _chat_pruned(turns, now)
     if counted:
         doc[_CHAT_COUNTS[kind]] += 1
+    if read:
+        doc["reads_today"] += 1
+        doc["cooloff"] = dict(cooloff) if cooloff else None
     lock_key = _CHAT_LOCKS[kind]
     if isinstance(doc.get(lock_key), dict) and doc[lock_key].get("client_id") == client_id:
         doc[lock_key] = None
@@ -3436,7 +3478,8 @@ def inbox_chat_cleared(
     current: Optional[dict[str, Any]], *, now: datetime,
 ) -> tuple[Optional[dict[str, Any]], int]:
     """``(document to write or None, how many turns went)``: every turn goes;
-    the day, both counts and any hold stay — clearing never resets a cap."""
+    the day, the counts, the cool-off and any hold stay — clearing never
+    resets a cap."""
     if current is None:
         return None, 0
     doc = inbox_chat_rolled(current, now)
@@ -3469,18 +3512,19 @@ def get_inbox_chat(user_id: str) -> Optional[dict[str, Any]]:
 
 def begin_inbox_chat_turn(
     user_id: str, *, client_id: str, now: datetime, cap: int,
-    lock_s: int = INBOX_CHAT_LOCK_SECONDS, kind: str = CHAT_QUESTION,
+    lock_s: int = INBOX_CHAT_LOCK_SECONDS, kind: str = CHAT_QUESTION, read_cap: Optional[int] = None,
 ) -> ChatBegin:
     """Begin a question or a report in ONE transaction — roll the day, replay,
-    busy, cap, take the hold — by :func:`inbox_chat_begun`, against what is
-    stored at commit time. Same caveat as :func:`take_inbox_lease`: not
+    busy, cap, read cap, cool-off, take the hold — by :func:`inbox_chat_begun`,
+    against what is stored at commit time. Same caveat as :func:`take_inbox_lease`: not
     emulator-tested; the offline tests drive it through the in-memory
     transaction."""
     ref = _inbox_chat_ref(user_id)
 
     def _apply(txn) -> ChatBegin:
         doc, result = inbox_chat_begun(
-            _inbox_chat_read(txn, ref), client_id=client_id, now=now, cap=cap, lock_s=lock_s, kind=kind)
+            _inbox_chat_read(txn, ref), client_id=client_id, now=now, cap=cap, lock_s=lock_s, kind=kind,
+            read_cap=read_cap)
         if doc is not None:
             _inbox_chat_write(txn, ref, user_id, doc)
         return result
@@ -3490,7 +3534,7 @@ def begin_inbox_chat_turn(
 
 def finish_inbox_chat_turn(
     user_id: str, *, client_id: str, turn: Optional[dict[str, Any]], counted: bool,
-    now: datetime, kind: str = CHAT_QUESTION,
+    now: datetime, kind: str = CHAT_QUESTION, read: bool = False, cooloff: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """End a question or a report in ONE transaction (:func:`inbox_chat_finished`).
     Returns the document as written — ``{}`` when there was none to write to."""
@@ -3498,7 +3542,8 @@ def finish_inbox_chat_turn(
 
     def _apply(txn) -> dict[str, Any]:
         doc = inbox_chat_finished(
-            _inbox_chat_read(txn, ref), client_id=client_id, turn=turn, counted=counted, now=now, kind=kind)
+            _inbox_chat_read(txn, ref), client_id=client_id, turn=turn, counted=counted, now=now, kind=kind,
+            read=read, cooloff=cooloff)
         if doc is None:
             return {}
         _inbox_chat_write(txn, ref, user_id, doc)
