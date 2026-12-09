@@ -83,6 +83,11 @@ MIGRATION_INSERTS: tuple[tuple[int, str], ...] = ((AGENT_COLUMNS.index("Action")
 STATUS_OPTIONS: tuple[str, ...] = ("New", "In progress", "Done", "Ignore")
 STATUS_DONE = "Done"
 STATUS_IN_PROGRESS = "In progress"
+#: Every note the Closer (``closer.py``) writes into a Notes cell starts with
+#: this: ``Looks done — <why> (<date>). Email: <link>. ...``. Defined here,
+#: not in ``closer``, because the sheet's own formulas must read the same
+#: words (:func:`looks_done`) and ``closer`` already imports this module.
+LOOKS_DONE_PREFIX = "Looks done"
 
 
 def column_letter(col: int) -> str:
@@ -103,6 +108,7 @@ COL_DEADLINE = AGENT_COLUMNS.index("Deadline") + 1  # G
 COL_LINK = AGENT_COLUMNS.index("Link") + 1  # H
 COL_MESSAGE_ID = AGENT_COLUMNS.index("Message ID") + 1  # I
 COL_STATUS = len(AGENT_COLUMNS) + USER_COLUMNS.index("Status") + 1  # J
+COL_NOTES = len(AGENT_COLUMNS) + USER_COLUMNS.index("Notes") + 1  # K
 LAST_COL = column_letter(len(HEADERS))  # K
 LAST_AGENT_COL = column_letter(len(AGENT_COLUMNS))  # I
 
@@ -412,11 +418,33 @@ def _whole(col: int) -> str:
     return f"{INBOX_TAB}!{letter}:{letter}"
 
 
+def looks_done(status: str, notes: str) -> str:
+    """A formula term that is 1 on a row the Closer closed and she has left
+    as it wrote it, 0 on every other row — ``closer.ours`` read by Sheets:
+    Status blank AND Notes starting with :data:`LOOKS_DONE_PREFIX`. ``status``
+    and ``notes`` are references (``Inbox!J:J``) or ``LET`` names.
+
+    * Her undo holds: a Status she types (any value) or a Note she edits away
+      makes it 0, exactly as ``closer.reconcile`` reads her cells.
+    * Case counts (``EXACT``), as ``str.startswith`` does: Sheets' ``=`` and
+      ``<>`` ignore case, so "looks done, thanks" of her own would otherwise
+      hide a row the agent's tabs show open.
+    * A Notes cell holding an error (a note typed as ``- called them`` or
+      ``+91 …`` is parsed as a formula) reads as "" — never an error that
+      would take down the whole view or count around it.
+
+    Use it as ``…=0`` for "still open"."""
+    prefix = LOOKS_DONE_PREFIX.replace('"', '""')
+    return f'(({status}="")*EXACT(IFERROR(LEFT({notes},{len(LOOKS_DONE_PREFIX)}),""),"{prefix}"))'
+
+
 #: One formula in Upcoming!A2. Whole-column references only: a row-numbered
 #: one (``Inbox!A2:J``) is shifted by Sheets every time the agent's append
 #: inserts rows, and drifted to ``A85`` on the first live sheet. The header
 #: row is dropped by ``ROW()>1`` instead. FILTER keeps rows with a deadline
-#: that are not Done.
+#: that are not Done and that the Closer has not marked "Looks done"
+#: (:func:`looks_done`): the agent's own tabs already read such a row as Done
+#: (``closer.overlay``), and this view must not list it as open beside them.
 #:
 #: Overdue deadlines are kept, not hidden — an unfinished obligation that has
 #: passed is still hers to close or mark Done — but they no longer sit on top:
@@ -430,7 +458,8 @@ UPCOMING_FORMULA = (
     f"CHOOSECOLS({INBOX_TAB}!A:{LAST_COL}, {', '.join(str(c) for _, c in UPCOMING_COLUMNS)})), "
     f"ROW({_whole(COL_DATE)})>1, "
     f'{_whole(COL_DEADLINE)}<>"", '
-    f'{_whole(COL_STATUS)}<>"{STATUS_DONE}"), 1, FALSE, 2, TRUE), '
+    f'{_whole(COL_STATUS)}<>"{STATUS_DONE}", '
+    f"{looks_done(_whole(COL_STATUS), _whole(COL_NOTES))}=0), 1, FALSE, 2, TRUE), "
     f'"No open deadlines"))'
 )
 

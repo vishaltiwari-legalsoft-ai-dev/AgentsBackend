@@ -58,9 +58,9 @@ from datetime import date, datetime
 
 from . import daily_plan
 from .sheet_layout import (
-    CATEGORY_LABELS, COL_CATEGORY, COL_DATE, COL_DEADLINE, COL_FROM, COL_MESSAGE_ID, COL_STATUS,
-    INBOX_TAB, MESSAGE_URL, STATUS_DONE, UPCOMING_TAB, WORKTREE_HEADERS, WORKTREE_TAB,
-    column_letter, same_formula,
+    CATEGORY_LABELS, COL_CATEGORY, COL_DATE, COL_DEADLINE, COL_FROM, COL_MESSAGE_ID, COL_NOTES,
+    COL_STATUS, INBOX_TAB, MESSAGE_URL, STATUS_DONE, UPCOMING_TAB, WORKTREE_HEADERS, WORKTREE_TAB,
+    column_letter, looks_done, same_formula,
 )
 from . import sheet_style as _midnight
 from .sheet_style import Classic, is_agent_rule, rgb, tagged
@@ -536,6 +536,7 @@ _IN_CATEGORY = _whole(INBOX_TAB, COL_CATEGORY)
 _IN_DEADLINE = _whole(INBOX_TAB, COL_DEADLINE)
 _IN_ID = _whole(INBOX_TAB, COL_MESSAGE_ID)
 _IN_STATUS = _whole(INBOX_TAB, COL_STATUS)
+_IN_NOTES = _whole(INBOX_TAB, COL_NOTES)
 _WT_PROCESS = _worktree("Process")
 _WT_STATUS = _worktree("Status")
 _WT_NEXT = _worktree("Next action")
@@ -561,10 +562,16 @@ def _iso_day(offset: int = 0) -> str:
 _DATE_KEY = f"IF(ISNUMBER(a),TEXT(a,{_ISO}),LEFT(a,10))"
 #: The same for a Deadline cell, which is ISO text unless she typed a date.
 _DEADLINE_KEY = f'ARRAYFORMULA(IF(ISNUMBER(dl),TEXT(dl,{_ISO}),dl&""))'
-_DEADLINES = f"LET(dl,{_IN_DEADLINE},st,{_IN_STATUS},k,{_DEADLINE_KEY},"
-#: An open deadline: a data row, a deadline, not marked Done — Upcoming's own
-#: rule, so the count matches the rows the link opens.
-_OPEN_DEADLINE = f'(ROW(dl)>1)*(k<>"")*(st<>{_q(STATUS_DONE)})'
+_DEADLINES = f"LET(dl,{_IN_DEADLINE},st,{_IN_STATUS},nt,{_IN_NOTES},k,{_DEADLINE_KEY},"
+#: A row the Closer marked "Looks done" and she left so (``sheet_layout.looks_done``).
+#: Written inline where it is used, not bound as a ``LET`` name: a binding is
+#: not array-evaluated on its own (``k`` needs its ARRAYFORMULA for that),
+#: while SUMPRODUCT and FILTER array-evaluate the terms written into them.
+_LOOKS_DONE = looks_done("st", "nt")
+#: An open deadline: a data row, a deadline, not marked Done, not marked
+#: "Looks done" by the Closer — Upcoming's own rule, so the count matches the
+#: rows the link opens.
+_OPEN_DEADLINE = f'(ROW(dl)>1)*(k<>"")*(st<>{_q(STATUS_DONE)})*({_LOOKS_DONE}=0)'
 
 
 #: A Worktree row that asks something of her — ``worktree.Process.asks`` read
@@ -619,7 +626,8 @@ def formula_cells(
     )
     cells[(_NOTE, _OVERDUE_ROW)] = _f(
         f"=IFERROR(IF({g8}=0,{fills},IF(N({b13})=0,\"Nothing is past its deadline\","
-        f'{_DEADLINES}o,INDEX(SORT(FILTER(k,ROW(dl)>1,k<>"",st<>{_q(STATUS_DONE)},k<{today})),1),'
+        f'{_DEADLINES}o,INDEX(SORT(FILTER(k,ROW(dl)>1,k<>"",st<>{_q(STATUS_DONE)},{_LOOKS_DONE}=0,'
+        f'k<{today})),1),'
         f'"Not marked Done; the oldest was due "'
         f'&TEXT(DATE(LEFT(o,4),MID(o,6,2),RIGHT(o,2)),"d mmm")))),{_q(CANT_READ_INBOX)})'
     )

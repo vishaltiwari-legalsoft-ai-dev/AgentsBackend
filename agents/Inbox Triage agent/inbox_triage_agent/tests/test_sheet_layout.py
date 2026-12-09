@@ -22,7 +22,8 @@ def test_the_columns_and_their_indexes():
         "Message ID", "Status", "Notes",
     )
     assert sl.AGENT_COLUMNS.index("Action") == sl.AGENT_COLUMNS.index("Summary") + 1
-    assert (sl.COL_ACTION, sl.COL_DEADLINE, sl.COL_MESSAGE_ID, sl.COL_STATUS) == (6, 7, 9, 10)  # F G I J
+    assert (sl.COL_ACTION, sl.COL_DEADLINE, sl.COL_MESSAGE_ID, sl.COL_STATUS, sl.COL_NOTES) == (
+        6, 7, 9, 10, 11)  # F G I J K
     assert sl.MESSAGE_ID_RANGE == "Inbox!I:I" and sl.DATE_RANGE == "Inbox!A:A"
     assert sl.LEGACY_AGENT_COLUMNS + ("Status", "Notes") == (
         "Date", "From", "Subject", "Category", "Summary", "Deadline", "Link", "Message ID",
@@ -63,6 +64,76 @@ def test_same_formula_ignores_spacing_and_case_only():
     assert sl.same_formula(sl.UPCOMING_FORMULA.replace(", ", ",").lower())
     assert not sl.same_formula("")
     assert not sl.same_formula(sl.UPCOMING_FORMULA.replace("Inbox!G:G", "Inbox!G85:G"))
+
+
+def test_the_upcoming_formula_whole_as_it_is_entered():
+    """The exact text Upcoming!A2 holds. A Closer "Looks done" row is the
+    fourth FILTER condition (2026-12-09): before it, a request a later email
+    had closed stayed on Upcoming while every tab the agent writes read it as
+    Done."""
+    assert sl.UPCOMING_FORMULA == (
+        '=ARRAYFORMULA(IFERROR(SORT(FILTER(HSTACK('
+        'IF(Inbox!G:G<TEXT(TODAY(), "yyyy-mm-dd"), "Overdue", "Upcoming"), '
+        'CHOOSECOLS(Inbox!A:K, 7, 6, 2, 3, 5, 1, 10, 8)), '
+        'ROW(Inbox!A:A)>1, Inbox!G:G<>"", Inbox!J:J<>"Done", '
+        '((Inbox!J:J="")*EXACT(IFERROR(LEFT(Inbox!K:K,10),""),"Looks done"))=0), '
+        '1, FALSE, 2, TRUE), "No open deadlines"))'
+    )
+    assert f"{sl.looks_done('Inbox!J:J', 'Inbox!K:K')}=0), 1, FALSE" in sl.UPCOMING_FORMULA, \
+        "built from the one term the Dashboard uses too"
+
+
+#: ``sheet_layout.looks_done`` exactly as built: Status blank times a
+#: case-sensitive prefix test on Notes, an error in Notes read as "".
+_LOOKS_DONE_TERM = re.compile(
+    r'^\(\((?P<status>[^=()]+)=""\)\*EXACT\(IFERROR\(LEFT\((?P<notes>[^,()]+),(?P<n>\d+)\),""\),'
+    r'"(?P<prefix>[^"]*)"\)\)$'
+)
+
+
+def _sheets_reads(term: str, status: str, note: str) -> bool:
+    """The term on one row as Sheets evaluates it: ``x=""`` is a blank test,
+    LEFT(x, n) the first n characters, EXACT a case-sensitive equality, and
+    the product of the two is 1 only when both hold. The regex refuses any
+    other shape, so a reworded term fails here rather than being read
+    wrongly."""
+    match = _LOOKS_DONE_TERM.match(term)
+    assert match, f"not the shape this reading knows: {term}"
+    return status == "" and note[: int(match["n"])] == match["prefix"]
+
+
+def test_a_looks_done_row_is_excluded_and_a_row_with_any_other_note_is_not():
+    """The formula and the Closer agree row by row: a row is hidden from
+    Upcoming and the Dashboard's deadline counts exactly when
+    ``closer.ours`` honours it (Status blank, Note still the Closer's), so
+    her undo — typing any Status, or editing the note away — brings it back
+    on every surface at once."""
+    from inbox_triage_agent import closer
+
+    assert closer.NOTE_PREFIX is sl.LOOKS_DONE_PREFIX, "one prefix, read by the Closer and the formulas"
+    term = sl.looks_done("Inbox!J:J", "Inbox!K:K")
+    match = _LOOKS_DONE_TERM.match(term)
+    assert match and (match["status"], match["notes"]) == ("Inbox!J:J", "Inbox!K:K")
+    assert (int(match["n"]), match["prefix"]) == (len(sl.LOOKS_DONE_PREFIX), "Looks done")
+
+    granted_at = datetime(2026, 12, 1, 9, 30, tzinfo=sl_triage.TEAM_TIMEZONE)
+    written = closer.note_text("Approval was granted", granted_at, "m9")
+    assert written.startswith("Looks done — Approval was granted (Tue 1 Dec). Email: ")
+    rows = {
+        "the Closer's note, as written": ("", written),
+        "the bare prefix": ("", "Looks done"),
+        "her own note": ("", "Called them, waiting on a reply"),
+        "her note that mentions it later": ("", "Vendor says it looks done"),
+        "her note in lower case": ("", "looks done to me, check Friday"),
+        "a near miss": ("", "Looks fine, chase Friday"),
+        "no note at all": ("", ""),
+        "the Closer's note, then her Status": ("In progress", written),
+        "the Closer's note, Status New": ("New", written),
+    }
+    hidden = {name for name, (status, note) in rows.items() if _sheets_reads(term, status, note)}
+    assert hidden == {"the Closer's note, as written", "the bare prefix"}
+    for name, (status, note) in rows.items():
+        assert _sheets_reads(term, status, note) is closer.ours(status, note), name
 
 
 @pytest.mark.parametrize("head, state", [
