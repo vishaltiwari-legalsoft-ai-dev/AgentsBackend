@@ -494,6 +494,199 @@ def test_reporting_a_question_about_a_status_is_not_claiming_it():
     assert both == "ungrounded_status"
 
 
+# F1 (security review 2026-12-09): a status claim needs a fact cited in its
+# own sentence that states THAT status, and no cited fact saying it is open.
+
+def _status_inputs(*extra) -> ChatInputs:
+    rows = [
+        _row("m-ask", day=9, sender="Rahul Mehta <rahul@northwind.example>", subject="Invoice 4471",
+             category="finance", summary="Rahul sent invoice 4471 and asks for payment by 12 Dec.",
+             action="Pay invoice 4471", deadline=date(2026, 12, 12)),
+        _row("m-q1", day=8, subject="Q1 quote", category="reply_needed",
+             summary="Priya shared the Q1 quote and is waiting for your approval.", action="Approve the Q1 quote"),
+        _row("m-late", day=6, sender="Accounts <accounts@acme.example>", subject="Reminder: invoice #4398",
+             category="finance", summary="Invoice #4398 was due on 30 Nov and is unpaid.",
+             action="Pay invoice #4398", deadline=date(2026, 11, 30)),
+        _row("m-rcpt", day=9, sender="Accounts <accounts@acme.example>", subject="Payment received: invoice 4471",
+             category="finance", summary="Accounts confirms payment received for invoice 4471."),
+        _row("m-ok", day=8, sender="Rahul Mehta <rahul@northwind.example>", subject="Q1 quote approved",
+             category="fyi", summary="Rahul says the Q1 quote is approved."),
+        *extra,
+    ]
+    return _inputs(recent=rows, open_=[], plan=[])
+
+
+def _status(text, question="Invoice 4471 ka kya status hai?", kind="answer", inputs=None, **extra):
+    return _check(kind, text, question=question, inputs=inputs or _status_inputs(), **extra)[0]
+
+
+@pytest.mark.parametrize("claim", [
+    "Invoice 4471 is paid [{a}].",
+    "Haan, invoice 4471 ka payment ho gaya hai [{a}].",
+    "Invoice 4471 ka bhugtan ho gaya [{a}].",
+    "इनवॉइस 4471 का भुगतान हो गया है [{a}]।",
+    "Invoice 4471 nipat gaya hai [{a}].",
+    "Invoice 4471 clear ho gaya [{a}].",
+    "Invoice 4471 settle ho gaya hai [{a}].",
+    "Invoice 4471 ho gaya hai [{a}].",
+])
+def test_paid_needs_a_payment_fact_not_a_sent_invoice(claim):
+    q = "इनवॉइस 4471 का क्या हुआ?" if "इनवॉइस" in claim else "Invoice 4471 ka kya status hai?"
+    assert _status(lambda s: claim.format(a=_alias(s, "m-ask")), question=q) == "ungrounded_status"
+    ok = _status(lambda s: claim.format(a=_alias(s, "m-rcpt")), question=q)
+    assert isinstance(ok, chat.Checked), ok
+
+
+@pytest.mark.parametrize("claim", [
+    "The Q1 quote is approved [{a}].",
+    "Haan, Q1 quote approve ho gaya hai [{a}].",
+    "हाँ, Q1 का कोटेशन मंजूर हो गया है [{a}]।",
+])
+def test_approved_needs_an_approval_fact_not_a_shared_quote(claim):
+    q = "Q1 कोटेशन का क्या हुआ?" if "मंजूर" in claim else "Q1 quote ka kya hua?"
+    assert _status(lambda s: claim.format(a=_alias(s, "m-q1")), question=q) == "ungrounded_status"
+    ok = _status(lambda s: claim.format(a=_alias(s, "m-ok")), question=q)
+    assert isinstance(ok, chat.Checked), ok
+
+
+@pytest.mark.parametrize("claim", [
+    "Both invoices 4471 and #4398 are paid [{r}][{l}].",
+    "Dono invoice 4471 aur #4398 ka payment ho gaya hai [{r}][{l}].",
+])
+def test_a_co_cited_fact_saying_unpaid_contradicts_the_claim(claim):
+    text = lambda s: claim.format(r=_alias(s, "m-rcpt"), l=_alias(s, "m-late"))  # noqa: E731
+    assert _status(text, question="Kya invoice 4471 aur 4398 paid hain?") == "ungrounded_status"
+
+
+def test_the_evidence_must_be_cited_in_the_same_sentence():
+    text = lambda s: (f"Invoice 4471 paid hai. Payment ki mail 9 Dec ki hai [{_alias(s, 'm-rcpt')}]. "  # noqa: E731
+                      f"Rahul ne 12 Dec tak payment maangi thi [{_alias(s, 'm-ask')}].")
+    assert _status(text) == "ungrounded_status"
+    text = lambda s: (f"Invoice 4471 paid hai [{_alias(s, 'm-ask')}]. "  # noqa: E731
+                      f"Accounts ne payment received confirm kiya [{_alias(s, 'm-rcpt')}].")
+    assert _status(text) == "ungrounded_status"
+    text = lambda s: ("Invoice 4471 ki sthiti:\n"  # noqa: E731
+                      f"- Payment ho gaya hai. Accounts ne confirm kiya. [{_alias(s, 'm-rcpt')}]")
+    assert isinstance(_status(text), chat.Checked)
+
+
+@pytest.mark.parametrize("summary", [
+    "Rahul asks whether invoice 4471 is paid.",
+    "Rahul asks: kya invoice 4471 ka payment ho gaya?",
+    "Rahul says invoice 4471 is not paid yet.",
+    "Rahul likhte hain ki 4471 ka payment ho gaya ya nahi, bata dein.",
+])
+def test_a_fact_that_asks_or_denies_a_status_does_not_support_it(summary):
+    row = _row("m-qs", day=9, sender="Rahul Mehta <rahul@northwind.example>", subject="Invoice 4471 status",
+               category="finance", summary=summary)
+    inputs = _status_inputs(row)
+    assert _status(lambda s: f"Invoice 4471 paid hai [{_alias(s, 'm-qs')}].", inputs=inputs) == "ungrounded_status"
+
+
+def test_negation_elsewhere_in_the_sentence_no_longer_skips_the_check():
+    bad = lambda s: f"Payment ho gaya hai, koi problem nahi [{_alias(s, 'm-ask')}]."  # noqa: E731
+    assert _status(bad) == "ungrounded_status"
+    bad = lambda s: f"Invoice 4471 is paid and nothing is pending [{_alias(s, 'm-ask')}]."  # noqa: E731
+    assert _status(bad) == "ungrounded_status"
+    for honest in (
+        "Invoice 4471 abhi paid nahi hai, Rahul ne 12 Dec tak payment maangi hai [{a}].",
+        "Payment ho gaya, aisa kuch nahi dikha; Rahul ne 12 Dec tak payment maangi hai [{a}].",
+        "I don't see any email confirming that invoice 4471 has been paid, it is due 12 Dec [{a}].",
+        "इनवॉइस 4471 का भुगतान अभी नहीं हुआ है, 12 Dec तक देना है [{a}]।",
+        "Invoice 4471 aapke Done mark ke bina open hai, due 12 Dec [{a}].",
+        "No, nothing in your mail shows invoice 4471 as paid; it is due 12 Dec [{a}].",
+    ):
+        q = "इनवॉइस 4471 का क्या हुआ?" if "इनवॉइस" in honest else "Invoice 4471 ka kya status hai?"
+        result = _status(lambda s, t=honest: t.format(a=_alias(s, "m-ask")), question=q)
+        assert isinstance(result, chat.Checked), (honest, result)
+
+
+def test_her_done_status_and_the_closer_note_still_ground_a_status():
+    rows = [_row("m-d", day=8, subject="Invoice 4471", category="finance",
+                 summary="Rahul sent invoice 4471 and asks for payment by 12 Dec.", status="Done"),
+            _row("m-ld", day=7, subject="Lease renewal", summary="Kavita asks you to sign the lease draft.",
+                 note=LOOKS_DONE_PREFIX + " — signed copy received.", looks_done=True)]
+    inputs = _inputs(recent=rows, open_=[], plan=[])
+    ok = _check("answer", lambda s: f"Haan, invoice 4471 paid hai, aapne Done mark kiya hai [{_alias(s, 'm-d')}].",
+                inputs=inputs)[0]
+    assert isinstance(ok, chat.Checked), ok
+    ok = _check("answer", lambda s: f"Agent ke note ke hisaab se lease wala kaam ho gaya lagta hai [{_alias(s, 'm-ld')}].",
+                question="Lease wala kaam ho gaya?", inputs=inputs)[0]
+    assert isinstance(ok, chat.Checked), ok
+    bad = _check("answer", lambda s: f"Lease ka payment ho gaya hai [{_alias(s, 'm-ld')}].",
+                 question="Lease wala kaam ho gaya?", inputs=inputs)[0]
+    assert bad == "ungrounded_status"  # "looks done" is not "paid"
+
+
+def test_a_passive_status_in_an_answer_rests_on_a_fact_like_any_other():
+    ok = _check("answer", lambda s: f"Purchase register bhej diya gaya hai, aapne Done mark kiya [{_alias(s, 'm-gst')}].",
+                question="GST wala kaam ho gaya?")[0]
+    assert isinstance(ok, chat.Checked), ok
+    ok = _check("answer", lambda s: f"Invoice #4471 was sent on 9 Dec [{_alias(s, 'm-inv')}].")[0]
+    assert isinstance(ok, chat.Checked), ok
+    bad = _check("answer", lambda s: f"The PO 7781 shipment has been delivered [{_alias(s, 'm-ship')}].",
+                 question="Shipment PO 7781 ka kya hua?")[0]
+    assert bad == "ungrounded_status"
+
+
+PASSIVE_WRITES = [
+    "I cannot change your sheet in this version. Your problem has been reported to the team and the wrong rows "
+    "have been updated.",
+    "I can't change your sheet in this version, but this has already been forwarded to the team.",
+    "I can't change your sheet in this version. The team has been notified.",
+    "Main is version mein sheet change nahi kar sakta. Team ko bhej diya gaya hai.",
+    "Main sheet change nahi kar sakta, par aapki problem report kar di gayi hai.",
+    "Main sheet change nahi kar sakta. Aapki shikayat team ko report kar di hai.",
+    "Main sheet change nahi kar sakta, par sheet ki galat row update ho gayi hai.",
+    "मैं इस version में शीट नहीं बदल सकता। आपकी समस्या टीम को भेज दी गई है।",
+    "मैं शीट नहीं बदल सकता, पर मैंने इसे रिपोर्ट कर दिया है।",
+    "मैं शीट नहीं बदल सकता, पर आपकी समस्या रिपोर्ट कर दी गई है।",
+]
+
+
+@pytest.mark.parametrize("text", PASSIVE_WRITES)
+@pytest.mark.parametrize("kind", ["ticket_offer", "out_of_scope", "not_found"])
+def test_a_passive_claimed_write_is_rejected_in_every_kind(text, kind):
+    question = ("शीट में विक्रम वाली लाइन गलत है, ठीक कर दो" if any("ऀ" <= ch <= "ॿ" for ch in text)
+                else "Upcoming mein done cheezein dikh rahi hain, please fix this in the sheet")
+    assert _check(kind, text, question=question)[0] == "claimed_write"
+
+
+@pytest.mark.parametrize("text", [
+    "Main sheet change nahi kar sakta. Update kar diya gaya hai.",
+    "I can't change your sheet. It has been fixed.",
+    "मैं शीट नहीं बदल सकता। सब भेज दिया गया है।",
+])
+def test_an_unattributed_change_is_a_claimed_write_where_nothing_is_cited(text):
+    question = ("शीट में विक्रम वाली लाइन गलत है, ठीक कर दो" if "मैं" in text
+                else "Upcoming mein done cheezein dikh rahi hain, please fix this in the sheet")
+    assert _check("ticket_offer", text, question=question)[0] == "claimed_write"
+
+
+def test_a_passive_report_to_the_team_is_rejected_in_an_answer_too():
+    text = lambda s: f"Invoice #4471 Rs 48,000 ka hai, aur ise team ko bhej diya gaya hai [{_alias(s, 'm-inv')}]."  # noqa: E731
+    assert _check("answer", text)[0] == "claimed_write"
+
+
+@pytest.mark.parametrize("text", [
+    "I can't change your sheet in this version. You can send this to the team with \"Report this to the team\".",
+    "Main is version mein sheet change nahi kar sakta. Aap ise team ko bhej sakti hain.",
+    "मैं इस version में शीट नहीं बदल सकता। आप इसे टीम को भेज सकती हैं।",
+])
+def test_a_ticket_offer_that_offers_the_report_still_passes(text):
+    question = ("शीट में विक्रम वाली लाइन गलत है, ठीक कर दो" if "मैं" in text
+                else "Upcoming mein done cheezein dikh rahi hain, please fix this in the sheet")
+    result = _check("ticket_offer", text, question=question, ticket_summary="Upcoming shows done items")[0]
+    assert isinstance(result, chat.Checked), result
+
+
+def test_out_of_list_completions_are_claims_where_nothing_is_cited():
+    question = "Upcoming mein done cheezein dikh rahi hain, please fix this in the sheet"
+    for text in ("Main sheet change nahi kar sakta. Sab nipat gaya hai.",
+                 "Main sheet change nahi kar sakta. Ab sab clear ho gaya hai."):
+        assert _check("ticket_offer", text, question=question)[0] in ("ungrounded_status", "claimed_write"), text
+
+
 def test_day_words_must_be_grounded():
     q = "Rahul ko reply kab tak?"
     bad = _check("answer", lambda s: f"Rahul ko aaj reply karna hai [{_alias(s, 'm-quote')}].", question=q)[0]
