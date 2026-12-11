@@ -188,6 +188,24 @@ def test_every_when_and_every_model_reason_is_in_the_prompt_and_nothing_else():
     assert all(REASONS[code] in WHENS for code in REASONS)
 
 
+def test_no_work_tab_name_or_description_reaches_the_sorter_so_her_long_descriptions_cost_it_nothing():
+    """2026-12-11: a description she writes for a work tab may be 1,000
+    characters (``work_tabs.ABOUT_MAX_CHARS``), seven tabs at most. Work tabs
+    are routed by code (``work_views.best_tab``), never by this model: an
+    item carries the conversation's own facts and nothing of her tabs, and
+    a prompt is built of at most MAX_BATCH items — so it is bounded whatever
+    she writes. Putting tab text into this prompt means budgeting for
+    7 x 1,000 characters first, and changing this test."""
+    import inspect
+
+    assert set(_conv("t1").payload("c01")) == {
+        "id", "title", "next_action", "asked_by", "ask", "latest", "latest_from", "your_move", "waiting_days", "kind"}
+    assert list(inspect.signature(build_prompt).parameters) == ["batch", "nonce"]
+    assert list(inspect.signature(sort).parameters)[0] == "conversations"
+    system, _ = build_prompt([("c01", _conv("t1"))], nonce="n0nce")
+    assert system == sorter.SYSTEM_PROMPT, "the system prompt is a constant: nothing of hers is in it"
+
+
 def test_the_prompts_own_example_passes_the_validator():
     example = sorter.SYSTEM_PROMPT.rsplit("\n", 1)[-1]
     kept, dropped = parse_reply(example, {"c01", "c02"})
