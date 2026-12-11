@@ -11101,6 +11101,33 @@ def test_on_a_midnight_sheet_her_work_tab_is_made_and_filled_in_midnight(working
     assert sheet.focus_row(WORK_ID, 4)[4] == "Your move"
 
 
+def test_her_1000_character_description_is_written_nowhere_in_her_sheet(working, mailbox, sheet):
+    """2026-12-11: her description may be 1,000 characters
+    (``work_tabs.ABOUT_MAX_CHARS``). It is hers to route by and the panel's
+    to show; the sheet's look is not at its mercy, because nothing of it is
+    written there — not the S7 band on row 1, not row 2, not the Dashboard.
+    Pinned on a real fire that makes and fills her tab on a Midnight sheet:
+    no write of either fake carries a word of it, and her tab's name, the
+    control, is in them."""
+    from inbox_triage_agent import sheet_style, work_tabs
+
+    grid = sheet.grid_sheet
+    grid.metadata.append({"metadataId": 2, "metadataKey": sheet_style.THEME_MARKER_KEY,
+                          "metadataValue": sheet_style.THEME_VERSION})
+    working.connections[UID]["sheet"]["themed"] = True
+    about = ("Zanzibarquill retainers and engagement letters for new clients. " * 20)[:work_tabs.ABOUT_MAX_CHARS]
+    assert len(about) == 1000
+    _tabs(working, _work_item(WORK_A, "Paralegals", about=about))
+    _asks(mailbox, "a")
+
+    assert pipeline.fire(UID, email=EMAIL, now=NOW).ok
+
+    assert sheet.view_writes, "her tab was made and filled"
+    sent = repr([grid.calls, {name: value for name, value in vars(sheet).items() if name != "grid_sheet"}]).casefold()
+    assert "paralegals" in sent, "the control: her tab's own writes are in what was looked at"
+    assert "zanzibarquill" not in sent and "engagement letters" not in sent
+
+
 def test_a_work_tabs_build_on_a_midnight_sheet_has_a_hash_of_its_own_so_a_restyle_rewrites_it():
     """The classic tab was written five minutes ago and says the same words
     now: classic sends nothing; once the sheet wears Midnight the very same
