@@ -41,13 +41,19 @@ from datetime import datetime
 
 from . import focus_tabs
 from .profile import (
-    ABOUT_MAX_CHARS, NAME_FORBIDDEN, NAME_LEADS, NAME_MAX_CHARS, NAME_MIN_CHARS, PROFILE_VERSION,
-    clean_for_display,
+    NAME_FORBIDDEN, NAME_LEADS, NAME_MAX_CHARS, NAME_MIN_CHARS, PROFILE_VERSION, clean_for_display,
 )
 from .sorter import _clean
 
 #: The most work tabs she keeps on at once (the card's ``max_tabs``).
 MAX_TABS = 7
+#: The longest description she may write for a tab, counted after
+#: :func:`clean` (120 until 2026-12-11; raised so she can say in detail what
+#: belongs in each tab). Hers only: the Profiler's own about line keeps its
+#: shorter cap (``profile.SUGGESTED_ABOUT_MAX_CHARS``). Every word of it is
+#: a routing word of a tab of her own (``work_views.own_words``, all of
+#: them); it is shown in the panel and written nowhere in her sheet.
+ABOUT_MAX_CHARS = 1000
 #: The most rows a single PUT may carry before it is refused as malformed.
 MAX_REQUEST_ITEMS = 50
 #: The most tabs the record keeps, off ones included. Past it, the oldest
@@ -86,7 +92,7 @@ MSG_DUPLICATE = "Two tabs can't share a name. “{name}” is already in this li
 MSG_RESERVED = "“{name}” is one of the agent's own tabs. Choose another name."
 MSG_IN_SHEET = ("Your sheet already has a tab named “{name}”. Choose another name, "
                 "or rename that tab in your sheet.")
-MSG_ABOUT_LONG = f"Keep the description to {ABOUT_MAX_CHARS} characters. This one has {{n}}."
+MSG_ABOUT_LONG = f"Keep the description to {ABOUT_MAX_CHARS:,} characters. This one has {{n:,}}."
 MSG_TOO_MANY = f"{MAX_TABS} work tabs is the most the agent keeps. Untick one to add another."
 MSG_STALE = "This list was changed somewhere else since you opened it, so nothing was saved."
 MSG_LIMIT = f"Asked {SUGGESTS_PER_DAY} times today. You can ask again tomorrow."

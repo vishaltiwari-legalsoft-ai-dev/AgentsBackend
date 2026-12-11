@@ -216,10 +216,13 @@ NAME_WORD_MIN_REPLIED = 2
 KEYWORD_MIN_CHARS = 2
 KEYWORD_MAX_CHARS = 40
 
-#: The panel's name rules (UX spec section 4) and the about line's cap.
+#: The panel's name rules (UX spec section 4).
 NAME_MIN_CHARS = 2
 NAME_MAX_CHARS = 30
-ABOUT_MAX_CHARS = 120
+#: The cap on the about line the PROFILER writes for a tab it suggests (its
+#: prompt asks for at most 100). Not the panel's rule for a description she
+#: writes herself: that is ``work_tabs.ABOUT_MAX_CHARS`` (1,000, 2026-12-11).
+SUGGESTED_ABOUT_MAX_CHARS = 120
 #: Characters a tab name may not hold (Excel's sheet-name rule).
 NAME_FORBIDDEN = frozenset("\\/?*[]:")
 #: What makes Sheets read a cell as a formula, plus the apostrophe Sheets
@@ -1126,14 +1129,14 @@ def name_problem(name: str) -> str | None:
 def neutralise_about(value) -> tuple[str, bool]:
     """``(about, cleared)``: made safe to show (:func:`_display_text` — no
     formula lead however it is hidden, no tag) and capped at
-    :data:`ABOUT_MAX_CHARS`; blanked (``cleared``) when it holds a link, an
-    address, a long digit run or a credential word (:func:`display_hazard`):
-    a model that writes "call 1-888-… to confirm" was steered, and the panel
-    must not say it in the agent's voice."""
+    :data:`SUGGESTED_ABOUT_MAX_CHARS`; blanked (``cleared``) when it holds a
+    link, an address, a long digit run or a credential word
+    (:func:`display_hazard`): a model that writes "call 1-888-… to confirm"
+    was steered, and the panel must not say it in the agent's voice."""
     text = _display_text(value)
     if text and display_hazard(text):
         return "", True
-    return _strip_leads(daily_plan._cap(text, ABOUT_MAX_CHARS)), False
+    return _strip_leads(daily_plan._cap(text, SUGGESTED_ABOUT_MAX_CHARS)), False
 
 
 def _keyword(value) -> str:

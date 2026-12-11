@@ -2520,6 +2520,63 @@ def test_a_tab_of_her_own_is_matched_by_the_whole_content_words_of_its_name_and_
     assert wk.own_word_pattern("boxes").search("one box") and not wk.own_word_pattern("class").search("clas")
 
 
+def test_the_routing_matcher_answers_exactly_as_the_per_word_definition_does():
+    """Routing asks one compiled :class:`work_views.OwnMatcher` per tab
+    (2026-12-11); :func:`work_views.own_word_pattern` stays THE definition.
+    Same words found for every subject: case, plural endings, two words one
+    spelling serves ("Planes": plan and plane), whole words only, and the
+    Unicode case rules (dotless ı, long ſ, Kelvin sign, final ς, ß) the
+    per-word patterns follow — plus a seeded sample for breadth."""
+    import random
+
+    words = wk.own_words("Plans", "plane class clas boxes agencies kızlar ſtatement naïve straße σοφία invoice "
+                                  "KELVIN")
+    subjects = ["PLANES and Plan", "Class clas", "one BOX", "Agency", "KIZLAR kizlar", "Statement STATEMENTS",
+                "NAÏVE naive", "STRASSE straße", "ΣΟΦΊΑ σοφίας σοφίαs", "invoiced planet", "Kelvin",
+                "plan_b plan1 plan-b", "", "Ίσως"]
+    rng = random.Random(1211)
+    letters = "abcdefghijklmnopqrstuvwxyzıſςσßéK" + "sy" * 4
+    for _ in range(300):
+        subjects.append(rng.choice([" ", "-", ": ", "_", "/"]).join(
+            "".join(ch.upper() if rng.random() < 0.3 else ch for ch in
+                    (rng.choice(words) if rng.random() < 0.6 else "".join(rng.choices(letters, k=rng.randint(3, 8)))))
+            + rng.choice(["", "s", "es", "ies", "ed"]) for _ in range(rng.randint(1, 6))))
+    matcher = wk.own_matcher(words)
+    for subject in subjects:
+        expected = frozenset(word for word in words if wk.own_word_pattern(word).search(subject))
+        assert matcher.matched((subject,)) == expected, subject
+    assert matcher.matched(("Planes",)) == {"plans", "plane"}, "one spelling, two of her words: both count"
+    assert matcher.matched(("Invoice", "Boxes")) == {"invoice", "boxes"}, "any subject of the conversation"
+
+
+def test_a_1000_character_description_routes_by_every_word_at_a_cost_that_does_not_grow_with_it(monkeypatch):
+    """2026-12-11: her description may be 1,000 characters, and every word of
+    it is a routing word — none dropped or capped. Seven such tabs can hold
+    ~1,400 distinct words; one cached pattern per word thrashed past its
+    1,024 (155 s for 2,000 conversations, measured that day). Routing builds
+    one matcher per tab per word list and never asks for a pattern per word."""
+    alphabet = "abcdefghijklmnopqrstuvwxyz"
+
+    def word(n: int) -> str:
+        return "".join(alphabet[(n // 26 ** k) % 26] for k in range(3)) + "zq"
+
+    items = [_item(f"t_{tab:08x}", f"Tab {alphabet[tab]}xyz", about=" ".join(word(tab * 200 + n) for n in range(200))[:1000],
+                   order=tab) for tab in range(7)]
+    assert all(len(item.about) == 1000 for item in items)
+    rules = wk.rules_for(items)
+    assert sum(len(rule.words) for rule in rules) > 1024, "past the old per-word cache"
+    last = rules[6].words[-1]
+    assert items[6].about.endswith(last), "the last word of the last tab's description is a routing word"
+    monkeypatch.setattr(wk, "own_word_pattern", lambda *_: pytest.fail("a pattern per word while routing"))
+    wk.own_matcher.cache_clear()
+    convs = [_conv(str(n), f"Re: {last.upper()}S, week {n}") for n in range(40)]
+    convs += [_conv("x", f"{rules[3].words[0]} and {rules[3].words[-1]} with {rules[5].words[50]}"), _conv("y", "Lunch?")]
+    routed = wk.route(convs, rules, own_domain="")
+    assert {routed[str(n)] for n in range(40)} == {"t_00000006"} and routed["y"] is None
+    assert routed["x"] == "t_00000003", "two of her words (1.0) beat one (0.5), wherever they sit in the text"
+    assert wk.own_matcher.cache_info().misses == 7, "one matcher per tab, built once for the whole pass"
+
+
 def test_her_own_words_weigh_an_even_chance_against_a_measured_signal():
     rules = wk.rules_for([
         _item("t_sug", "Hiring", key="k", signals=[("keyword", "interview", 0.9)]),

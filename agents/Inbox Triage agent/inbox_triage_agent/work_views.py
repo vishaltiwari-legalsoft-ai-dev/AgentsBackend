@@ -336,18 +336,99 @@ def _singular(word: str) -> str:
     return word
 
 
+def own_forms(word: str) -> frozenset[str]:
+    """The spellings a word of her own is matched in: its singular, ``-s``,
+    ``-es``, and ``-ies`` for a ``-y`` word."""
+    stem = _singular(word)
+    forms = {stem, stem + "s", stem + "es"}
+    if stem.endswith("y") and len(stem) > 3:
+        forms.add(stem[:-1] + "ies")
+    return frozenset(forms)
+
+
+def _whole_words(forms) -> re.Pattern:
+    body = "|".join(sorted((re.escape(form) for form in forms), key=lambda f: (-len(f), f)))
+    return re.compile(rf"(?<!\w)(?:{body})(?!\w)", re.IGNORECASE)
+
+
 @functools.lru_cache(maxsize=1024)
 def own_word_pattern(word: str) -> re.Pattern:
     """A word of her own as a WHOLE word, any case, singular or plural and
     nothing else: ``invoice`` takes "Invoices" and never "invoiced";
     ``agency`` takes "agencies" and ``agencies`` takes "agency"; ``plan``
-    never takes "planet"."""
-    stem = _singular(word)
-    forms = {stem, stem + "s", stem + "es"}
-    if stem.endswith("y") and len(stem) > 3:
-        forms.add(stem[:-1] + "ies")
-    body = "|".join(sorted((re.escape(form) for form in forms), key=len, reverse=True))
-    return re.compile(rf"(?<!\w)(?:{body})(?!\w)", re.IGNORECASE)
+    never takes "planet". THE definition of a match: :class:`OwnMatcher`,
+    which routing uses, gives the same answer for every word and subject."""
+    return _whole_words(own_forms(word))
+
+
+@dataclass(frozen=True)
+class OwnMatcher:
+    """A tab of her own's words, compiled once, telling which of them a
+    subject carries — the same answer as asking :func:`own_word_pattern` of
+    each word, at a cost that does not grow with how many words she wrote.
+
+    Why it exists: routing asks every open conversation about every word of
+    every tab. With 1,000-character descriptions (seven tabs, up to ~1,400
+    distinct words) one pattern per word was ~8x slower on real prose, and
+    past :func:`own_word_pattern`'s 1,024 cached patterns every search
+    recompiled — 155 s for 2,000 conversations, measured 2026-12-11.
+
+    How: a whole-word match is always one whole run of word characters, so
+    each subject is split into those runs once. A plain-ASCII run is looked
+    up (``by_form``) among the plain-ASCII spellings — for ASCII, "any case"
+    is exactly ``str.lower``. Any other run, and the words whose spellings
+    are not plain ASCII (``odd``: Unicode's case rules may match them), are
+    asked of the words' own patterns (``patterns``), as
+    :func:`own_word_pattern` has it — and only for a run that is some
+    spelling at all (``any_word``)."""
+
+    words: tuple[str, ...]
+    #: Every spelling of every word, as one whole-word any-case pattern.
+    any_word: re.Pattern
+    #: A plain-ASCII spelling, lower-cased → the words it is a spelling of.
+    by_form: dict
+    #: The words with a spelling that is not plain ASCII, by index.
+    odd: tuple[int, ...]
+    patterns: tuple[re.Pattern, ...]
+
+    def matched(self, subjects: tuple[str, ...]) -> frozenset[str]:
+        """The words any of ``subjects`` carries, as whole words."""
+        found: set[int] = set()
+        for subject in subjects:
+            for token in _WORD_RUN.findall(subject):
+                if token.isascii():
+                    found.update(self.by_form.get(token.lower(), ()))
+                    rest = self.odd
+                else:
+                    rest = range(len(self.words))
+                if rest and self.any_word.fullmatch(token):
+                    found.update(index for index in rest
+                                 if index not in found and self.patterns[index].fullmatch(token))
+        return frozenset(self.words[index] for index in found)
+
+
+#: A run of word characters: what a whole-word match can only ever be.
+_WORD_RUN = re.compile(r"\w+")
+
+
+@functools.lru_cache(maxsize=64)
+def own_matcher(words: tuple[str, ...]) -> OwnMatcher:
+    """The :class:`OwnMatcher` of one tab's words (:attr:`Rule.words`),
+    made once per word list — a routing pass asks for at most
+    :data:`work_tabs.MAX_TABS`."""
+    forms = [own_forms(word) for word in words]
+    by_form: dict[str, tuple[int, ...]] = {}
+    odd: list[int] = []
+    for index, spellings in enumerate(forms):
+        if all(form.isascii() for form in spellings):
+            for form in spellings:
+                by_form[form.lower()] = (*by_form.get(form.lower(), ()), index)
+        else:
+            odd.append(index)
+    return OwnMatcher(
+        words=words, any_word=_whole_words({form for spellings in forms for form in spellings}),
+        by_form=by_form, odd=tuple(odd), patterns=tuple(_whole_words(spellings) for spellings in forms),
+    )
 
 
 def _precision(value) -> float | None:
@@ -385,11 +466,11 @@ def rules_for(items: list[Item]) -> list[Rule]:
 
 def score(rule: Rule, subjects: tuple[str, ...], domain: str) -> tuple[int, float, float]:
     """``(signals matched, sum of their precisions, the highest one)`` of one
-    conversation against one tab."""
+    conversation against one tab. Every word of a tab of her own counts, a
+    1,000-character description's too: none is dropped or capped."""
     weights: list[float] = []
     if rule.by_words:
-        weights += [OWN_WORD_PRECISION for word in rule.words
-                    if any(own_word_pattern(word).search(subject) for subject in subjects)]
+        weights += [OWN_WORD_PRECISION] * len(own_matcher(rule.words).matched(subjects))
     for value, precision in rule.keywords:
         if any(keyword_matches(value, subject) for subject in subjects):
             weights.append(precision)

@@ -1634,7 +1634,7 @@ def test_every_name_rule_is_the_servers_too_with_the_specs_own_words(tabs_on, tr
 def test_duplicates_titles_in_her_sheet_long_descriptions_and_an_eighth_tab_are_refused_together(tabs_on, trail):
     tabs_on.connections[OWNER["id"]]["sheet"]["tab_titles"] = [{"title": "Clients", "id": 42}]
     items = [{"name": "Hiring"}, {"name": " hiring  "}, {"name": "CLIENTS"},
-             {"name": "Board prep", "about": "x" * 121}] + [{"name": f"Kind {n}"} for n in range(5)]
+             {"name": "Board prep", "about": "x" * 1001}] + [{"name": f"Kind {n}"} for n in range(5)]
     resp = client.put("/api/inbox/tabs", json={"version": 0, "items": items})
     assert resp.status_code == 422, resp.text
     assert resp.json()["errors"] == [
@@ -1643,13 +1643,102 @@ def test_duplicates_titles_in_her_sheet_long_descriptions_and_an_eighth_tab_are_
         {"index": 2, "field": "name", "code": "used_in_sheet",
          "message": "Your sheet already has a tab named “CLIENTS”. Choose another name, or rename that tab in your sheet."},
         {"index": 3, "field": "about", "code": "too_long",
-         "message": "Keep the description to 120 characters. This one has 121."},
+         "message": "Keep the description to 1,000 characters. This one has 1,001."},
         {"index": 7, "field": "items", "code": "too_many",
          "message": "7 work tabs is the most the agent keeps. Untick one to add another."},
     ]
     assert trail == [] and "tabs" not in tabs_on.connections[OWNER["id"]]
     resp = client.put("/api/inbox/tabs", json={"version": 0, "items": [{"name": f"Kind {n}"} for n in range(7)]})
     assert resp.status_code == 200 and len(resp.json()["tabs"]["items"]) == 7, "seven is the most, and allowed"
+
+
+def _long_about() -> str:
+    """A description of exactly 1,000 characters, as she might write one."""
+    about = ("Vendor contracts and renewals " * 40)[:999] + "."
+    assert len(about) == 1000 and "  " not in about and about == about.strip()
+    return about
+
+
+def test_her_description_may_be_1000_characters_counted_after_cleaning_and_never_cut(tabs_on, trail):
+    """2026-12-11 (owner, for the CEO): she describes in detail what belongs
+    in each tab. 1,000 characters, counted after the existing cleaning (line
+    breaks and runs of spaces read as one space, zero-width characters gone)
+    and stored and answered whole; 1,001 is the rule's own 422, and so is a
+    paste far past it — her sentence, never a schema error."""
+    about = _long_about()
+    pasted = "\n " + "\n\n".join(about.split(" ")).replace("Vendor", "Ven​dor", 3) + " \t"
+    assert len(pasted) > 1000
+    resp = client.put("/api/inbox/tabs", json={"version": 0, "items": [{"name": "Board prep", "about": pasted}]})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["tabs"]["items"][0]["about"] == about, "cleaned as before, and every character kept"
+    assert tabs_on.connections[OWNER["id"]]["tabs"]["items"][0]["about"] == about
+    assert client.get("/api/inbox/status").json()["tabs"]["items"][0]["about"] == about
+
+    before = copy.deepcopy(tabs_on.connections[OWNER["id"]])
+    for text, n in ((about + "!", "1,001"), ("y" * 4000, "4,000")):
+        resp = client.put("/api/inbox/tabs", json={"version": 1, "items": [{"name": "Board prep", "about": text}]})
+        assert resp.status_code == 422, resp.text
+        assert resp.json() == {"errors": [{"index": 0, "field": "about", "code": "too_long",
+                                           "message": f"Keep the description to 1,000 characters. This one has {n}."}]}
+    assert tabs_on.connections[OWNER["id"]] == before and [row["action"] for row in trail] == ["work_tabs_saved"]
+
+
+_READ_DONE = {"thread_backfill": {"state": "done", "unresolved": 0},
+              "sent_backfill": {"state": "done", "unstamped": 0, "walk": pipeline.SENT_WALK_VERSION}}
+
+#: (her stored Profiler record — "ready" is the fixture's own proposal —,
+#: her 90-day read, the profile state the panel is told). Together they
+#: cover every state the panel can show beside the card.
+EVERY_PROFILE_STATE = [
+    pytest.param(None, "running", "waiting", id="none-while-reading"),
+    pytest.param({"state": "requested"}, "running", "waiting", id="requested-while-reading"),  # the CEO, 12-11
+    pytest.param({"state": "requested"}, "done", "requested", id="requested"),
+    pytest.param(None, "done", "requested", id="none-read-done"),
+    pytest.param("ready", "running", "ready", id="ready-while-reading"),
+    pytest.param({"state": "not_enough", "at": TAB_NOW.isoformat(),
+                  "seen": {"conversations": 12, "days": 5}}, "done", "not_enough", id="not_enough"),
+    pytest.param({"state": "unavailable", "at": TAB_NOW.isoformat(), "reason_code": "model_failed",
+                  "reason": "The model could not be reached."}, "running", "unavailable", id="unavailable"),
+]
+
+
+@pytest.mark.parametrize("stored,read,shown", EVERY_PROFILE_STATE)
+def test_she_can_add_and_edit_her_own_tabs_in_every_profile_state_even_while_her_mail_is_still_read(
+        tabs_on, trail, stored, read, shown):
+    """2026-12-11: the CEO reconnected Gmail; her 90-day read runs and the
+    Profiler has suggested nothing. Her own tabs are hers to add and edit
+    anyway: the card is in the status in every profile state, and a save
+    and an edit go through — refused only for the switch, a missing
+    connection or a moved list (their own tests). A save never moves the
+    Profiler's record, and nothing touches the sheet (the fixture)."""
+    doc = tabs_on.connections[OWNER["id"]]
+    doc["backfill"]["state"] = read
+    if read == "done":
+        doc.update(copy.deepcopy(_READ_DONE))
+    if stored is None:
+        doc.pop("profile")
+    elif stored != "ready":
+        doc["profile"] = copy.deepcopy(stored)
+    profile_before = copy.deepcopy(doc.get("profile"))
+    status = client.get("/api/inbox/status").json()
+    assert status["profile"]["state"] == shown
+    assert (status["tabs"]["items"], status["tabs"]["version"]) == ([], 0), "the card is drawn, with a list to edit"
+
+    resp = client.put("/api/inbox/tabs", json={"version": 0, "items": [{"name": "Board prep", "about": _long_about()}]})
+    assert resp.status_code == 200, resp.text
+    made = resp.json()["tabs"]["items"][0]
+    assert (made["name"], made["about"], made["source"], made["state"]) == ("Board prep", _long_about(), "own", "being_made")
+
+    resp = client.put("/api/inbox/tabs", json={"version": 1, "items": [
+        {"id": made["id"], "name": "Board papers", "about": "Papers and minutes for the board"}, {"name": "Hiring"}]})
+    assert resp.status_code == 200, resp.text
+    tabs = resp.json()["tabs"]
+    assert [(item["id"] == made["id"], item["name"], item["about"]) for item in tabs["items"]] == [
+        (True, "Board papers", "Papers and minutes for the board"), (False, "Hiring", "")]
+    assert tabs["version"] == 2
+    assert doc.get("profile") == profile_before, "her tabs never move the Profiler's record"
+    assert client.get("/api/inbox/status").json()["profile"]["state"] == shown
+    assert [row["action"] for row in trail] == ["work_tabs_saved"] * 2
 
 
 def test_a_moved_list_or_a_key_or_id_that_is_not_hers_is_409_and_nothing_changes_anywhere(tabs_on, trail):
@@ -1719,7 +1808,7 @@ def test_examples_serve_her_own_subjects_only_uncached_unlogged_and_unrecorded(t
 
 
 def test_a_name_description_or_key_far_past_any_rule_is_refused_before_it_is_read(tabs_on, trail):
-    for item in ({"name": "x" * 2001}, {"name": "Fine name", "about": "y" * 2001},
+    for item in ({"name": "x" * 2001}, {"name": "Fine name", "about": "y" * 10_001},
                  {"key": "k" * 65, "name": "Fine name"}, {"id": "t" * 65, "name": "Fine name"}):
         resp = client.put("/api/inbox/tabs", json={"version": 0, "items": [item]})
         assert resp.status_code == 422, (item, resp.text)

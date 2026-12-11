@@ -86,14 +86,18 @@ class WorkTabIn(BaseModel):
     """One row of the list she wants. ``id``: a tab she already has (so a
     rename keeps it). ``key``: a suggestion of her proposal she kept. Neither:
     a tab of her own. ``name`` and ``about`` are checked by the server's own
-    rules (30 / 120 characters, with the sentence that says what to fix); the
-    limit here is only a guard far above those, so a huge body is refused
-    before it is processed character by character (security review S5)."""
+    rules (``work_tabs``: 30 / 1,000 characters after cleaning, with the
+    sentence that says what to fix); the limit here is only a guard far above
+    those, so a huge body is refused before it is processed character by
+    character (security review S5). ``about``'s is ten times its rule, as
+    ``ChatTextIn``'s is: a pasted description whose spacing and line breaks
+    collapse under 1,000 is hers to keep, and any paste a person makes over
+    it gets the rule's own sentence, not this guard's schema error."""
 
     id: Optional[str] = Field(default=None, max_length=64)
     key: Optional[str] = Field(default=None, max_length=64)
     name: Optional[str] = Field(default=None, max_length=2000)
-    about: Optional[str] = Field(default=None, max_length=2000)
+    about: Optional[str] = Field(default=None, max_length=10 * work_tabs.ABOUT_MAX_CHARS)
 
 
 class WorkTabsIn(BaseModel):

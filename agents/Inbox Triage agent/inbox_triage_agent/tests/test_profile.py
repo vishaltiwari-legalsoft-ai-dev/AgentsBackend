@@ -651,7 +651,23 @@ def test_an_about_with_an_address_or_link_is_blanked_and_counted():
     tabs, dropped, _ = validate([item(data, keys, about="Mail from vik@vendorx.example")], data)
     assert tabs[0].about == "" and dropped == {profile.NOTE_ABOUT_CLEARED: 1}
     tabs, _, _ = validate([item(data, keys, about="=" + "long words " * 20)], data)
-    assert not tabs[0].about.startswith("=") and len(tabs[0].about) <= profile.ABOUT_MAX_CHARS
+    assert not tabs[0].about.startswith("=") and len(tabs[0].about) <= profile.SUGGESTED_ABOUT_MAX_CHARS
+
+
+def test_the_profilers_own_about_stays_short_whatever_she_may_write_herself():
+    """2026-12-11: the panel's limit for a description SHE writes went to
+    1,000 (``work_tabs.ABOUT_MAX_CHARS``); the line the Profiler writes for
+    a tab it suggests keeps its own cap, 120, and its cleaning."""
+    from inbox_triage_agent import work_tabs
+
+    assert (profile.SUGGESTED_ABOUT_MAX_CHARS, work_tabs.ABOUT_MAX_CHARS) == (120, 1000)
+    mail = enough()
+    keys = mail.group(6, "Zebra order {i}")
+    data = mail.build()
+    tabs, dropped, _ = validate([item(data, keys, about="+Zebra orders and their delivery notes " * 30)], data)
+    assert len(tabs[0].about) <= 120 and tabs[0].about[0].isalnum() and dropped == {}
+    assert profile.neutralise_about("Zebra orders " * 100)[0] == profile.neutralise_about(("Zebra orders " * 100)[:400])[0]
+    assert len(profile.neutralise_about("Zebra orders " * 100)[0]) <= 120
 
 
 def test_sample_subjects_are_code_picked_neutralised_and_never_carry_an_address():
